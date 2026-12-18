@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Farscreen harness target</title>
+<style>
+  body { margin: 0; background: #285; overflow: hidden }
+  canvas { position: absolute; left: 20px; top: 20px }
+</style>
+<canvas id="c" width="240" height="120"></canvas>
+<script>
+  // Animation can be switched off to test a completely static source.
+  let moving = true
+  let frame = 0
+  const paint = () => {
+    const g = document.getElementById('c').getContext('2d')
+    g.fillStyle = `hsl(${(frame++ * 11) % 360} 90% 50%)`
+    g.fillRect(0, 0, 240, 120)
+  }
+  paint()
+  setInterval(() => moving && paint(), 8)
+  window.setMoving = on => { moving = on }
+  window.setColor = color => { document.body.style.background = color }
+
+  // Quiet stereo test tone: 1 kHz left, 3 kHz right.
+  let audio
+  window.tone = on => {
+    if (audio) { audio.close(); audio = null }
+    if (!on) return
+    audio = new AudioContext()
+    const merge = new ChannelMergerNode(audio, { numberOfInputs: 2 })
+    ;[1000, 3000].forEach((frequency, i) => {
+      const osc = new OscillatorNode(audio, { frequency })
+      osc.connect(new GainNode(audio, { gain: 0.004 })).connect(merge, 0, i)
+      osc.start()
+    })
+    merge.connect(audio.destination)
+  }
+  // Flash and beep at the same moment, for audio/video sync.
+  window.flashes = async count => {
+    const ctx = new AudioContext()
+    await ctx.resume()
+    for (let i = 0; i < count; i++) {
+      const osc = new OscillatorNode(ctx, { frequency: 2000 })
+      osc.connect(new GainNode(ctx, { gain: 0.02 })).connect(ctx.destination)
+      osc.start()
+      osc.stop(ctx.currentTime + 0.2)
+      document.body.style.background = '#fff'
+      await new Promise(r => setTimeout(r, 200))
+      document.body.style.background = '#000'
+      await new Promise(r => setTimeout(r, 800))
+    }
+    const latency = Math.round((ctx.baseLatency + ctx.outputLatency) * 1000)
+    ctx.close()
+    return latency // how late this page itself is heard after it flashed, in ms
+  }
+</script>

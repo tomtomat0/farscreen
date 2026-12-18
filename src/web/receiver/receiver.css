@@ -1,0 +1,192 @@
+/* Receiver page. Written for old TV browsers: no flex gap, inset, clamp, aspect-ratio or :focus-visible. */
+
+* { box-sizing: border-box; }
+
+html { font-size: 18px; }
+@media (min-width: 900px) { html { font-size: 22px; } }
+@media (min-width: 1600px) { html { font-size: 34px; } }
+@media (min-width: 2800px) { html { font-size: 64px; } }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #141a3a;
+  color: #f3f4fb;
+  font-family: "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", Arial, sans-serif;
+  line-height: 1.4;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[hidden] { display: none !important; }
+p, h1 { margin: 0; }
+body.idle-cursor { cursor: none; }
+
+/* ---- buttons ---- */
+
+button, input {
+  font: inherit;
+  font-size: 1rem;
+  border-radius: .5rem;
+  border: .12rem solid transparent;
+  outline: none;
+}
+button {
+  min-height: 2.6rem;
+  padding: .45rem 1.2rem;
+  font-weight: 600;
+  color: #f3f4fb;
+  background: #34478c;
+  cursor: pointer;
+}
+button.quiet { background: transparent; color: #c3cbec; border-color: #4a5da3; }
+button:hover { background: #4058a8; }
+button.quiet:hover { background: #23346e; }
+button:focus { border-color: #ffffff; box-shadow: 0 0 0 .18rem #ffb02e; }
+input {
+  min-height: 2.6rem;
+  padding: .4rem .8rem;
+  width: 14rem;
+  max-width: 100%;
+  color: #f3f4fb;
+  background: #0e1330;
+  border-color: #4a5da3;
+}
+input:focus { border-color: #ffb02e; }
+
+/* ---- waiting ---- */
+
+#wait {
+  position: absolute;
+  top: 0; right: 0; bottom: 0; left: 0;
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5vh 7vw;
+  overflow-y: auto;
+  background: #141a3a;
+  background: linear-gradient(160deg, #23346e 0%, #141a3a 70%);
+}
+.show-wait #wait { display: flex; }
+
+.wait-text { flex: 1 1 auto; max-width: 27rem; }
+.brand { color: #aab5e2; font-weight: 600; margin-bottom: 1.2rem; }
+h1 { font-size: 2.2rem; line-height: 1.15; font-weight: 600; letter-spacing: -.01em; overflow-wrap: break-word; }
+#hint { margin-top: .8rem; color: #d3d9f3; max-width: 24rem; }
+#hint:empty { display: none; }
+#start { margin-top: 1.6rem; background: #ffb02e; color: #1a1430; }
+#start:hover { background: #ffc158; }
+#naming { margin-top: 2rem; }
+.label { display: block; color: #aab5e2; font-size: .85rem; }
+.name-row { display: flex; flex-wrap: wrap; align-items: center; }
+.name-row > * { margin: .4rem .8rem 0 0; }
+#name { font-size: 1.3rem; font-weight: 600; overflow-wrap: anywhere; }
+#rename { min-height: 2rem; padding: .2rem .8rem; font-size: .85rem; }
+#status { margin-top: 1.8rem; color: #aab5e2; font-size: .85rem; }
+.dot { display: inline-block; width: .6em; height: .6em; border-radius: 50%; margin-right: .6em; background: #7c88bd; }
+.online .dot { background: #6fdc9a; }
+
+.mark { flex: 0 1 auto; width: 34vw; max-height: 62vh; margin-left: 5vw; overflow: visible; }
+.mark * { fill: none; }
+.mark-screen { stroke: #4a5da3; stroke-width: 5; stroke-linecap: round; }
+.mark .mark-dot { fill: #ffb02e; }
+.wave { stroke: #ffb02e; stroke-width: 3.5; opacity: .18; }
+.online .wave { animation: breathe 5s ease-in-out infinite; }
+.online .wave-3 { animation-delay: .7s; }
+@keyframes breathe { 0%, 100% { opacity: .12; } 45% { opacity: .75; } }
+
+@media (max-width: 700px), (orientation: portrait) {
+  #wait { flex-direction: column-reverse; justify-content: center; padding: 6vh 7vw; }
+  .wait-text { flex: 0 0 auto; width: 100%; }
+  .mark { width: 9rem; margin: 0 auto 1.5rem 0; }
+  h1 { font-size: 1.8rem; }
+}
+@media (max-height: 520px) {
+  .brand { margin-bottom: .4rem; }
+  h1 { font-size: 1.6rem; }
+  #start, #naming, #status { margin-top: .8rem; }
+}
+
+/* ---- content ---- */
+
+#stage { position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: #000; display: none; }
+.show-video #stage, .show-image #stage, .show-sound #stage { display: block; }
+#video, #image {
+  position: absolute; top: 0; left: 0;
+  width: 100%; height: 100%;
+  object-fit: contain;
+  background: #000;
+  visibility: hidden;
+}
+.show-video #video, .show-image #image { visibility: visible; }
+/* Lifts subtitles out of the edge that many TVs cut off. */
+video::-webkit-media-text-track-container { transform: translateY(-5%); }
+::cue { background: rgba(0, 0, 0, .7); color: #fff; }
+
+#sound-card {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 8vh 8vw;
+  text-align: center;
+  background: #141a3a;
+}
+.show-sound #sound-card { display: flex; }
+#sound-title { margin-top: 2rem; font-size: 1.8rem; font-weight: 600; max-width: 80vw; overflow-wrap: break-word; }
+.bars { display: flex; align-items: center; height: 7rem; }
+.bars i { display: block; width: .8rem; height: 100%; margin: 0 .35rem; border-radius: .4rem; background: #ffb02e; transform: scaleY(.15); }
+.is-playing .bars i { animation: sway 2.6s ease-in-out infinite; }
+.is-playing .bars i:nth-child(2) { animation-delay: -.9s; }
+.is-playing .bars i:nth-child(3) { animation-delay: -1.7s; }
+.is-playing .bars i:nth-child(4) { animation-delay: -.4s; }
+.is-playing .bars i:nth-child(5) { animation-delay: -2.1s; }
+@keyframes sway { 0%, 100% { transform: scaleY(.2); } 50% { transform: scaleY(.85); } }
+
+/* ---- overlays ---- */
+
+#paused, #toast, #unmute, #bar { position: absolute; display: none; }
+
+#paused {
+  left: 50%; top: 50%;
+  transform: translate(-50%, -50%);
+  padding: .7rem 1.8rem;
+  border-radius: .6rem;
+  font-size: 1.5rem;
+  font-weight: 600;
+  background: rgba(20, 26, 58, .88);
+}
+.is-paused #paused { display: block; }
+
+#toast {
+  left: 5vw; top: 5vh;
+  max-width: 80vw;
+  padding: .5rem 1rem;
+  border-radius: .5rem;
+  background: rgba(20, 26, 58, .92);
+}
+.has-toast #toast { display: block; }
+.show-wait #toast { display: none; }
+
+#unmute { right: 5vw; bottom: 6vh; background: #ffb02e; color: #1a1430; font-size: 1.15rem; }
+#unmute:hover { background: #ffc158; }
+.needs-sound #unmute { display: block; }
+.has-bar #unmute, .show-wait #unmute { display: none; }
+
+#bar {
+  left: 0; right: 0; bottom: 0;
+  padding: 1.4rem 5vw 5vh;
+  background: #141a3a;
+  background: rgba(20, 26, 58, .94);
+}
+.has-bar #bar { display: block; }
+.show-wait #bar { display: none; }
+#bar-title { font-size: 1.15rem; font-weight: 600; margin-bottom: .7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-buttons { display: flex; flex-wrap: wrap; }
+.bar-buttons button { margin: 0 .7rem .5rem 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .online .wave, .is-playing .bars i { animation: none; opacity: .5; }
+}

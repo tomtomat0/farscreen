@@ -1,0 +1,181 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { emptyAppState } from '../../src/main/core/state-hub.ts'
+import { capabilities } from '../../src/main/core/types.ts'
+import { isValidShortcut } from '../../src/main/shell/settings.ts'
+import { DEFAULT_SETTINGS } from '../../src/shared/model.ts'
+import type { AppState, MediaItem, PlaybackStatus, Receiver, Session } from '../../src/shared/model.ts'
+import {
+  acceleratorFrom, addressParts, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, fitFor, formatSize,
+  formatTime, groupReceivers, playOnDrop, positionAt, shortcutLabel, showReachable, sourcePhrase, specOf, targetPhrase,
+} from '../../src/ui/logic.ts'
+import { specOf as remoteSpecOf } from '../../src/web/remote/logic.ts'
+
+const root = join(import.meta.dirname, '..', '..')
+
+test('the windows can send every command except remote input', () => {
+  const types = [...readFileSync(join(root, 'src/shared/commands.ts'), 'utf8').matchAll(/^ {2}\| \{ type: '([\w.]+)'/gm)]
+    .map(m => m[1]).filter(t => !t.startsWith('input.'))
+  assert.ok(types.length > 35)
+  const ui = readdirSync(join(root, 'src/ui')).filter(f => /\.tsx?$/.test(f) && f !== 'mock.ts')
+    .map(f => readFileSync(join(root, 'src/ui', f), 'utf8')).join('\n')
+  const missing = types.filter(t => !ui.includes(`'${t}'`))
+  assert.deepEqual(missing, [])
+})
+
+test('every setting can be changed in the settings window', () => {
+  const ui = readFileSync(join(root, 'src/ui/settings.tsx'), 'utf8') + readFileSync(join(root, 'src/ui/sheets.tsx'), 'utf8')
+  const offered = (k: string): boolean => ui.includes(`setting="${k}"`) || new RegExp(`update\\(\\{ ${k}|patch: \\{ ${k}`).test(ui)
+  const missing = Object.keys(DEFAULT_SETTINGS).filter(k => !offered(k))
+  assert.deepEqual(missing, [])
+  // Settings that could not work were removed: Chromium on Windows always draws the pointer into a
+  // captured screen, and nothing implemented a real-time Cast receiver.
+  for (const gone of ['showCursor', 'castRealtimeExperiment']) {
+    assert.ok(!(gone in DEFAULT_SETTINGS), gone)
+    assert.ok(!offered(gone), gone)
+  }
+})
+
+test('the page allows no inline code and only local pictures', () => {
+  const html = readFileSync(join(root, 'src/ui/index.html'), 'utf8')
+  assert.match(html, /default-src 'none'/)
+  assert.ok(!/unsafe|<script>|\son\w+=/.test(html))
+  assert.match(html, /img-src http:\/\/127\.0\.0\.1:\* data:/)
+})
+
+function receiver(id: string, extra: Partial<Receiver> = {}): Receiver {
+  return {
+    id, family: 'cast', name: id, kind: 'tv', host: '10.0.0.9', port: 8009, capabilities: capabilities({ liveVideo: true, liveAudio: true, mediaVideo: true }),
+    auth: 'none', paired: false, source: 'mdns', online: true, lastSeen: 0, meta: {}, ...extra,
+  }
+}
+const session = (receiverId: string, extra: Partial<Session> = {}): Session => ({
+  id: receiverId, receiverId, source: { kind: 'audio' }, state: 'active', transport: 'hls', latency: 'seconds', startedAt: 1, volume: 1, muted: false, ...extra,
+})
+const item = (kind: MediaItem['kind']): MediaItem => ({ id: kind, path: '', name: `${kind}.x`, title: kind, kind, sizeBytes: 1, mime: '', subtitles: [] })
+const withItem = (kind: MediaItem['kind']): AppState['queue'] => ({ ...emptyAppState().queue, items: [item(kind)] })
+
+test('times and sizes', () => {
+  assert.deepEqual([0, 59.9, 61, 3725, null, NaN, -1].map(formatTime), ['0:00', '0:59', '1:01', '1:02:05', '–:––', '–:––', '–:––'])
+  assert.deepEqual([10, 4_100_000, 2_310_000_000].map(formatSize), ['1 KB', '4 MB', '2.3 GB'])
+})
+
+test('the position is carried forward only while playing and never past the end', () => {
+  const p: PlaybackStatus = { state: 'playing', positionSec: 10, durationSec: 20, at: 1000 }
+  assert.equal(positionAt(p, 4000), 13)
+  assert.equal(positionAt(p, 60_000), 20)
+  assert.equal(positionAt(p, 0), 10, 'a clock that went backwards')
+  assert.equal(positionAt({ ...p, state: 'paused' }, 4000), 10)
+  assert.equal(positionAt({ ...p, durationSec: null }, 61_000), 70)
+})
+
+test('the source sentence', () => {
+  const state = emptyAppState()
+  assert.equal(effectiveSource(state), null)
+  state.sources = [
+    { kind: 'window', sourceId: 'window:1:0', name: 'Notes', thumbVersion: 1 },
+    { kind: 'display', sourceId: 'screen:0:0', name: 'Left', thumbVersion: 1 },
+    { kind: 'display', sourceId: 'screen:1:0', name: 'Main', primary: true, thumbVersion: 1 },
+  ]
+  assert.deepEqual(effectiveSource(state), { kind: 'display', sourceId: 'screen:1:0' })
+  assert.equal(sourcePhrase(effectiveSource(state), state), 'Main')
+  // The display id goes along so main can tell when another monitor took the position.
+  state.sources[2] = { ...state.sources[2]!, displayId: '2779098405' }
+  assert.deepEqual(effectiveSource(state), { kind: 'display', sourceId: 'screen:1:0', displayId: '2779098405' })
+  assert.deepEqual(specOf(state.sources[0]!), { kind: 'window', sourceId: 'window:1:0' })
+  assert.deepEqual(remoteSpecOf(state.sources[2]!), { kind: 'display', sourceId: 'screen:1:0', displayId: '2779098405' })
+  assert.equal(sourcePhrase({ kind: 'window', sourceId: 'window:9:0' }, state), 'a window')
+  assert.equal(sourcePhrase({ kind: 'media' }, { ...state, queue: withItem('video') }), '1 file')
+})
+
+test('what a receiver can take', () => {
+  const { queue } = emptyAppState()
+  const speaker = receiver('s', { capabilities: capabilities({ liveAudio: true, mediaAudio: true }) })
+  const filesOnly = receiver('f', { capabilities: capabilities({ mediaVideo: true, mediaAudio: true }) })
+  assert.deepEqual(fitFor(speaker, { kind: 'display', sourceId: 'x' }, queue), { ok: true, note: 'Sound only' })
+  assert.equal(fitFor(filesOnly, { kind: 'window', sourceId: 'x' }, queue).ok, false)
+  assert.equal(fitFor(filesOnly, { kind: 'audio' }, queue).ok, false)
+  assert.equal(fitFor(filesOnly, { kind: 'media' }, queue).ok, true)
+  assert.equal(fitFor(speaker, { kind: 'media' }, withItem('image')).ok, false)
+  assert.equal(fitFor(speaker, { kind: 'media' }, withItem('video')).note, 'Sound only')
+  const locked = receiver('l', { auth: 'unsupported', note: 'Only accepts Apple devices' })
+  assert.deepEqual(fitFor(locked, { kind: 'audio' }, queue), { ok: false, note: 'Only accepts Apple devices' })
+  assert.equal(describeReceiver(locked, fitFor(locked, null, queue), null), 'Google Cast · Only accepts Apple devices')
+  assert.match(describeReceiver(receiver('p', { auth: 'pin' }), { ok: true }, { kind: 'audio' }), /Asks for a code$/)
+})
+
+test('receivers are grouped and connected ones listed first', () => {
+  const receivers = [
+    receiver('TV 10'), receiver('TV 2'), receiver('Pair', { kind: 'group', capabilities: capabilities({ liveAudio: true }) }),
+    receiver('Box', { online: false }), receiver('Busy'),
+  ]
+  const lists = groupReceivers({ receivers, sessions: [session('Gone', { startedAt: 2 }), session('Busy')] })
+  assert.deepEqual(lists.connected.map(c => [c.session.receiverId, c.receiver?.name]), [['Busy', 'Busy'], ['Gone', undefined]])
+  assert.deepEqual(lists.groups.map(g => [g.title, g.receivers.map(r => r.name)]), [['Screens', ['TV 2', 'TV 10']], ['Speakers', ['Pair']], ['Not reachable', ['Box']]])
+  assert.equal(targetPhrase(lists), '2 devices')
+  assert.equal(describeSession(session('a', { stats: { height: 1080, fps: 29.8, bitrateKbps: 4480 } })), 'Playing sound · 1080p · 30 fps · 4.5 Mbit/s')
+})
+
+test('dropped files interrupt only when they should', () => {
+  const state = { ...emptyAppState(), sessions: [session('a')] }
+  const media: AppState = { ...state, selectedSource: { kind: 'media' }, queue: { ...state.queue, playback: { state: 'playing', positionSec: 1, durationSec: 9, at: 1 } } }
+  assert.equal(playOnDrop(state), true)
+  assert.equal(playOnDrop(media), false)
+  assert.equal(playOnDrop({ ...state, sessions: [] }), false)
+})
+
+test('recorded shortcuts are accepted by the store', () => {
+  const press = (key: string, code: string, mods = ''): string | null =>
+    acceleratorFrom({ key, code, ctrlKey: mods.includes('c'), altKey: mods.includes('a'), shiftKey: mods.includes('s'), metaKey: mods.includes('m') })
+  assert.equal(press('%', 'Digit5', 'cs'), 'CommandOrControl+Shift+5')
+  assert.equal(press('f', 'KeyF', ''), null)
+  assert.equal(press('F', 'KeyF', 's'), null)
+  assert.equal(press('Control', 'ControlLeft', 'c'), null)
+  assert.equal(press('F9', 'F9'), 'F9')
+  for (const a of [press('%', 'Digit5', 'cs'), press('F9', 'F9'), press('ArrowUp', 'ArrowUp', 'ca'), press(' ', 'Space', 'c'), press('+', 'Equal', 'c'), press('k', 'KeyK', 'm')]) {
+    assert.ok(a && isValidShortcut(a), String(a))
+  }
+  assert.equal(shortcutLabel('CommandOrControl+Shift+F'), 'Ctrl + Shift + F')
+})
+
+test('the extra screen asks before it disturbs anything that is being sent', () => {
+  const tv = receiver('tv', { name: 'Living room' })
+  const none = { receivers: [tv], sessions: [] }
+  assert.equal(extendedDisplayWarning(none, true), null)
+  assert.equal(extendedDisplayWarning({ receivers: [tv], sessions: [session('tv', { source: { kind: 'audio' } })] }, false), null)
+  assert.equal(extendedDisplayWarning({ receivers: [tv], sessions: [session('tv', { state: 'error', source: { kind: 'display', sourceId: 'screen:1:0' } })] }, false), null)
+  // Not only sessions of a display marked virtual: that mark depends on display ids that may be missing.
+  const screen = { receivers: [tv], sessions: [session('tv', { source: { kind: 'display', sourceId: 'screen:1:0' } })] }
+  assert.match(extendedDisplayWarning(screen, false)!, /Living room may stop/)
+  assert.match(extendedDisplayWarning(screen, true)!, /Living room may restart/)
+  const two = { receivers: [tv], sessions: [session('tv', { source: { kind: 'window', sourceId: 'window:5:0' } }), session('x', { state: 'connecting', source: { kind: 'display', sourceId: 'screen:0:0' } })] }
+  assert.match(extendedDisplayWarning(two, false)!, /2 devices/)
+})
+
+test('the panel keeps the extra screen row short; the install instructions are on the settings page once', () => {
+  const winget = 'Windows needs a display driver ... winget install --id VirtualDrivers.Virtual-Display-Driver -e'
+  const missing = { driverInstalled: false, controllable: false, active: false, hint: winget }
+  assert.doesNotMatch(extendedDisplayNote(missing, 'win32', false), /winget/)
+  assert.equal(extendedDisplayNote(missing, 'win32', true), winget)
+  // Exceptional states keep their hint everywhere.
+  const off = { driverInstalled: true, controllable: true, active: false, hint: 'The Virtual Display Driver is switched off.' }
+  assert.equal(extendedDisplayNote(off, 'win32', false), off.hint)
+  const mac = { driverInstalled: false, controllable: false, active: false, hint: 'Available on Windows only.' }
+  assert.equal(extendedDisplayNote(mac, 'darwin', false), mac.hint)
+  assert.match(extendedDisplayNote({ driverInstalled: false, controllable: false, active: false }, 'win32', true), /virtual display driver/)
+})
+
+test('addresses break between their parts, never inside the port', () => {
+  assert.deepEqual(addressParts('http://192.168.1.76:4811/'), ['http://', '192.168.1.76:4811/'])
+  assert.deepEqual(addressParts('http://[fe80::1]:4747/remote?k=ab#x'), ['http://', '[fe80::1]:4747/', 'remote', '?k=ab', '#x'])
+  assert.equal(addressParts('http://10.0.0.2:4747/a/b').join(''), 'http://10.0.0.2:4747/a/b')
+  for (const part of addressParts('http://192.168.178.123:65535/')) assert.ok(!/^\d+\/?$/.test(part), part)
+})
+
+test('reachability is not claimed while the server is not running', () => {
+  assert.equal(showReachable({ port: 0, firewallBlocked: false }), false)
+  assert.equal(showReachable({ port: 4747, firewallBlocked: true }), false)
+  assert.equal(showReachable({ port: 4747, firewallBlocked: false }), true)
+})

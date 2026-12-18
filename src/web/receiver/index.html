@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#141a3a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>Farscreen</title>
+  <link rel="icon" type="image/png" href="/favicon.png">
+  <link rel="stylesheet" href="/receiver.css">
+</head>
+<body class="show-wait">
+  <div id="stage">
+    <video id="video" playsinline webkit-playsinline disableremoteplayback></video>
+    <img id="image" alt="">
+    <div id="sound-card">
+      <div class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+      <p id="sound-title"></p>
+    </div>
+  </div>
+
+  <main id="wait">
+    <div class="wait-text">
+      <p class="brand">Farscreen</p>
+      <h1 id="headline">Looking for the computer</h1>
+      <p id="hint"></p>
+      <button id="start" type="button">Turn on sound and full screen</button>
+      <div id="naming">
+        <div id="name-view">
+          <p class="label">This screen is called</p>
+          <p class="name-row"><strong id="name"></strong><button id="rename" type="button" class="quiet">Change name</button></p>
+        </div>
+        <form id="name-form" hidden>
+          <label class="label" for="name-input">Name of this screen</label>
+          <p class="name-row">
+            <input id="name-input" type="text" maxlength="48" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="done">
+            <button type="submit">Save</button>
+            <button id="name-cancel" type="button" class="quiet">Cancel</button>
+          </p>
+        </form>
+      </div>
+      <p id="status" role="status"><span class="dot"></span><span id="status-text">Connecting</span></p>
+    </div>
+    <svg class="mark" viewBox="0 0 100 100" aria-hidden="true">
+      <path class="mark-screen" d="M42 36H12a6 6 0 0 0-6 6v36a6 6 0 0 0 6 6h56a6 6 0 0 0 6-6V68"/>
+      <circle class="wave wave-3" cx="74" cy="36" r="31"/>
+      <circle class="wave wave-2" cx="74" cy="36" r="22"/>
+      <circle class="mark-dot" cx="74" cy="36" r="11"/>
+    </svg>
+  </main>
+
+  <div id="paused">Paused</div>
+  <div id="toast" role="status"></div>
+  <button id="unmute" type="button">Turn on sound</button>
+
+  <div id="bar">
+    <p id="bar-title"></p>
+    <div class="bar-buttons">
+      <button id="bar-play" type="button">Pause</button>
+      <button id="bar-sound" type="button">Sound off</button>
+      <button id="bar-full" type="button">Full screen</button>
+      <button id="bar-stop" type="button">Stop</button>
+    </div>
+  </div>
+
+  <noscript>This page needs JavaScript.</noscript>
+  <script src="/receiver.js"></script>
+</body>
+</html>

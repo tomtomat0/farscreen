@@ -1,0 +1,140 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Farscreen harness viewer</title>
+<video id="v" muted autoplay></video>
+<script>
+  const { ipcRenderer } = require('electron')
+  const video = document.getElementById('v')
+  let pc
+  let audioCtx
+  window.rtcStart = () => {
+    pc?.close()
+    pc = new RTCPeerConnection()
+    const stream = new MediaStream()
+    video.srcObject = stream
+    pc.ontrack = e => stream.addTrack(e.track)
+    pc.onicecandidate = e => ipcRenderer.send('viewer:signal', e.candidate
+      ? { type: 'candidate', candidate: e.candidate.candidate, sdpMid: e.candidate.sdpMid, sdpMLineIndex: e.candidate.sdpMLineIndex }
+      : { type: 'end-of-candidates' })
+  }
+  let chain = Promise.resolve()
+  ipcRenderer.on('viewer:signal', (_e, s) => {
+    chain = chain.then(async () => {
+      if (s.type === 'offer') {
+        await pc.setRemoteDescription(s)
+        // A browser only decodes stereo when its own answer says so.
+        const answer = await pc.createAnswer()
+        await pc.setLocalDescription({ type: 'answer', sdp: answer.sdp.replace(/(a=fmtp:\d+ .*useinbandfec=1)/g, '$1;stereo=1') })
+        ipcRenderer.send('viewer:signal', { type: 'answer', sdp: pc.localDescription.sdp })
+      } else if (s.type === 'candidate') await pc.addIceCandidate(s)
+    }).catch(e => console.error('viewer', e.message))
+  })
+  window.rtcStats = async () => {
+    const out = {}
+    const codecs = {}
+    const report = await pc.getStats()
+    report.forEach(s => { if (s.type === 'codec') codecs[s.id] = `${s.mimeType} ${s.channels ?? ''}`.trim() })
+    report.forEach(s => {
+      if (s.type !== 'inbound-rtp') return
+      out[s.kind] = { codec: codecs[s.codecId], width: s.frameWidth, height: s.frameHeight, frames: s.framesDecoded, lost: s.packetsLost, bytes: s.bytesReceived }
+    })
+    return out
+  }
+  // Colour of one spot of the picture, given as fractions.
+  window.pixel = (x, y) => {
+    const c = new OffscreenCanvas(video.videoWidth, video.videoHeight)
+    const g = c.getContext('2d')
+    g.drawImage(video, 0, 0)
+    return [...g.getImageData(Math.floor(x * (c.width - 1)), Math.floor(y * (c.height - 1)), 1, 1).data].slice(0, 3)
+  }
+  const level = (data, rate, freq) => {
+    let s = 0, c = 0
+    for (let i = 0; i < data.length; i++) { const w = 2 * Math.PI * freq * i / rate; s += data[i] * Math.sin(w); c += data[i] * Math.cos(w) }
+    return 2 * Math.hypot(s, c) / data.length
+  }
+  // Left/right levels of the two test tones in the received WebRTC audio.
+  window.rtcTones = async () => {
+    audioCtx ??= new AudioContext({ sinkId: { type: 'none' } })
+    const src = audioCtx.createMediaStreamSource(new MediaStream(video.srcObject.getAudioTracks()))
+    const split = audioCtx.createChannelSplitter(2)
+    src.connect(split)
+    const out = []
+    for (const ch of [0, 1]) {
+      const an = new AnalyserNode(audioCtx, { fftSize: 8192 })
+      split.connect(an, ch)
+      out.push(an)
+    }
+    await new Promise(r => setTimeout(r, 700))
+    const res = out.map(an => { const d = new Float32Array(8192); an.getFloatTimeDomainData(d); return [1000, 3000].map(f => level(d, audioCtx.sampleRate, f)) })
+    src.disconnect()
+    return res
+  }
+  // Plays back a finished recording and measures it.
+  window.inspect = (bytes, mime) => Promise.race([
+    measure(bytes, mime),
+    new Promise(r => setTimeout(() => r({ error: 'timed out', duration: 0, late: { centre: [0, 0, 0], corner: [0, 0, 0] }, early: { centre: [0, 0, 0] }, audio: {} }), 8000)),
+  ])
+  const measure = async (bytes, mime) => {
+    const url = URL.createObjectURL(new Blob([bytes], { type: mime }))
+    const v = document.createElement('video')
+    v.src = url
+    await new Promise((ok, no) => { v.onloadeddata = ok; v.onerror = () => no(new Error('cannot play: ' + v.error?.message)) })
+    v.currentTime = 1e6 // fragmented files only know their length after a seek to the end
+    await new Promise(r => (v.onseeked = r))
+    const duration = v.duration === Infinity ? v.currentTime : v.duration
+    const c = new OffscreenCanvas(v.videoWidth || 1, v.videoHeight || 1)
+    const g = c.getContext('2d', { willReadFrequently: true })
+    const shot = async t => {
+      v.currentTime = t
+      await new Promise(r => (v.onseeked = r))
+      if (!v.videoWidth) return null
+      g.drawImage(v, 0, 0)
+      const p = (x, y) => [...g.getImageData(Math.floor(x * (c.width - 1)), Math.floor(y * (c.height - 1)), 1, 1).data].slice(0, 3)
+      return { corner: p(0, 0), centre: p(0.5, 0.8) }
+    }
+    const early = await shot(Math.min(0.5, duration / 4))
+    const late = await shot(Math.max(0, duration - 0.3))
+    let audio = null
+    try {
+      const ctx = new OfflineAudioContext(2, 48000, 48000)
+      const buf = await ctx.decodeAudioData(bytes.slice().buffer)
+      audio = { duration: buf.duration, channels: buf.numberOfChannels, sampleRate: buf.sampleRate,
+        tones: [0, 1].map(ch => { const d = buf.getChannelData(Math.min(ch, buf.numberOfChannels - 1)); const from = Math.floor(d.length / 2); return [1000, 3000].map(f => level(d.subarray(from, from + 9600), 48000, f)) }) }
+    } catch (e) { audio = { error: e.message } }
+    URL.revokeObjectURL(url)
+    return { duration, width: v.videoWidth, height: v.videoHeight, early, late, audio }
+  }
+  // Offset between flash and beep in a recording, in ms (positive: sound is late).
+  window.syncOffset = async (bytes, mime) => {
+    const ctx = new OfflineAudioContext(1, 48000, 48000)
+    const d = (await ctx.decodeAudioData(bytes.slice().buffer)).getChannelData(0)
+    const beeps = []
+    for (let i = 0; i + 240 < d.length; i += 240) {
+      const l = level(d.subarray(i, i + 240), 48000, 2000)
+      const on = l > 0.004
+      if (on && !beeps.on) beeps.push(i / 48000)
+      beeps.on = on
+    }
+    const v = document.createElement('video')
+    v.src = URL.createObjectURL(new Blob([bytes], { type: mime }))
+    v.muted = true
+    await new Promise(r => (v.onloadeddata = r))
+    const c = new OffscreenCanvas(4, 4)
+    const g = c.getContext('2d', { willReadFrequently: true })
+    const flashes = []
+    let peak = 0
+    // Step through the pictures around every beep: a hidden video does not play back every frame.
+    for (const beep of [...beeps]) {
+      for (let t = beep - 0.2; t < beep + 0.2; t += 1 / 60) {
+        v.currentTime = Math.max(0, t)
+        await new Promise(r => (v.onseeked = r))
+        g.drawImage(v, 0, 0, 4, 4)
+        const green = g.getImageData(2, 3, 1, 1).data[1]
+        peak = Math.max(peak, green)
+        if (green > 128) { flashes.push(t); break }
+      }
+    }
+    const offsets = flashes.map(f => beeps.map(b => b - f).sort((a, b) => Math.abs(a) - Math.abs(b))[0]).filter(x => Math.abs(x) < 0.4)
+    return { peak, flashes, beeps: [...beeps], offsetsMs: offsets.map(x => Math.round(x * 1000)) }
+  }
+</script>
