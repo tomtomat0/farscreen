@@ -1,11 +1,11 @@
 # Farscreen
 
-[![Latest release](https://img.shields.io/github/v/release/tomtomat0/farscreen?include_prereleases&sort=semver&label=release)](https://github.com/tomtomat0/farscreen/releases/latest)
-[![Release build](https://img.shields.io/github/actions/workflow/status/tomtomat0/farscreen/release.yml?label=build)](https://github.com/tomtomat0/farscreen/actions/workflows/release.yml)
-[![Downloads](https://img.shields.io/github/downloads/tomtomat0/farscreen/total)](https://github.com/tomtomat0/farscreen/releases)
-[![License: GPL-3.0](https://img.shields.io/github/license/tomtomat0/farscreen)](LICENSE)
-[![Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)](#install)
-[![Built with Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
+[![Latest release](https://img.shields.io/github/v/release/tomtomat0/farscreen?include_prereleases&sort=semver&label=release&style=flat-square)](https://github.com/tomtomat0/farscreen/releases/latest)
+[![Release build](https://img.shields.io/github/actions/workflow/status/tomtomat0/farscreen/release.yml?label=build&style=flat-square)](https://github.com/tomtomat0/farscreen/actions/workflows/release.yml)
+[![Downloads](https://img.shields.io/github/downloads/tomtomat0/farscreen/total?style=flat-square)](https://github.com/tomtomat0/farscreen/releases)
+[![License: GPL-3.0](https://img.shields.io/github/license/tomtomat0/farscreen?style=flat-square)](LICENSE)
+[![Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square)](#install)
+[![Built with Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white&style=flat-square)](https://www.electronjs.org/)
 
 Send your Windows screen, a single window, your computer's sound or a media file to the TVs, speakers and browsers on your network.
 
