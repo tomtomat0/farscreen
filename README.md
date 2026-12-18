@@ -4,6 +4,14 @@ Send your Windows screen, a single window, your computer's sound or a media file
 
 > **Alpha.** Everything below works against simulated devices and in real runs on one PC, but Apple TV, Chromecast, DLNA and AirPlay have not yet been tried on real hardware. Please report what happens on yours.
 
+<p align="center">
+  <img src="docs/images/panel-sending-dark.png" width="260" alt="The Farscreen panel sending the built-in screen with sound to a living room TV and an iPad">
+  &nbsp;
+  <img src="docs/images/panel-devices.png" width="260" alt="The Farscreen panel listing TVs, an Apple TV, a browser and speakers found on the network">
+  &nbsp;
+  <img src="docs/images/panel-media-dark.png" width="260" alt="The Farscreen panel playing a video file with subtitles on a living room TV">
+</p>
+
 ## What it does
 
 - **Mirror** a whole screen or one window, with sound, to several devices at once.
@@ -15,6 +23,14 @@ Send your Windows screen, a single window, your computer's sound or a media file
 - **Extended desktop:** use a TV as a second screen, with the free [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver).
 - **Phone remote:** a web page on your phone with the play queue, live previews, and mouse and keyboard control. Pair it with a QR code or a six-digit code.
 - **Add by address** for devices discovery doesn't find.
+
+## Settings
+
+<p align="center">
+  <img src="docs/images/settings-picture.png" width="420" alt="Farscreen settings for picture quality, frame rate and sound">
+  &nbsp;
+  <img src="docs/images/settings-remote-dark.png" width="420" alt="Farscreen settings showing the QR code and six-digit code for pairing a phone remote">
+</p>
 
 ## Install
 
@@ -36,6 +52,7 @@ npm start          # build and run
 npm test           # run the test suite
 npm run typecheck
 npm run package    # build the installer into out/
+npm run screenshots  # re-render the README screenshots from the demo data
 ```
 
 The installer build fails if the project folder's path is very long (NSIS cannot open files with paths over 260 characters); build from a short path such as `C:\dev\farscreen`.

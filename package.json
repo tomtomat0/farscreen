@@ -15,7 +15,8 @@
     "start": "npm run build && electron .",
     "dev": "npm run build && electron . --dev",
     "package": "npm run build && electron-builder --win --publish never",
-    "release": "npm run build && electron-builder --win --publish always"
+    "release": "npm run build && electron-builder --win --publish always",
+    "screenshots": "node scripts/build.mjs --dev && electron scripts/screenshots.cjs && node scripts/build.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

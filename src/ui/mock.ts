@@ -24,7 +24,7 @@ function receivers(): Receiver[] {
     receiver({ id: 'cast:living', family: 'cast', name: 'Living room TV', kind: 'tv', model: 'Chromecast with Google TV', capabilities: caps(everything) }),
     receiver({ id: 'browser:ipad', family: 'browser', name: 'iPad in the kitchen', kind: 'phone', host: '', source: 'web', capabilities: caps({ ...everything, liveLatency: 'realtime' }) }),
     receiver({ id: 'dlna:bedroom', family: 'dlna', name: '[TV] Samsung 7 Series (55)', kind: 'tv', model: 'UE55RU7099', source: 'ssdp', capabilities: caps(everything) }),
-    receiver({ id: 'airplay:atv', family: 'airplay', name: 'Apple TV', kind: 'tv', auth: 'pin', model: 'Apple TV 4K', capabilities: caps(everything) }),
+    receiver({ id: 'airplay:atv', family: 'airplay', name: 'Apple TV', kind: 'tv', auth: 'pin', model: 'Apple TV 4K', capabilities: caps({ ...everything, liveLatency: 'realtime' }) }),
     receiver({ id: 'cast:nest', family: 'cast', name: 'Kitchen speaker', kind: 'speaker', model: 'Google Nest Mini', capabilities: caps(audioOnly) }),
     receiver({ id: 'airplay:pod', family: 'airplay', name: 'HomePod', kind: 'speaker', auth: 'unsupported', note: 'Only accepts Apple devices', capabilities: caps(audioOnly) }),
     receiver({ id: 'dlna:office', family: 'dlna', name: 'Office projector', kind: 'tv', host: '192.168.1.77', online: false, pinned: true, source: 'manual', capabilities: caps(everything) }),
@@ -67,7 +67,7 @@ function session(receiverId: string, extra: Partial<Session> = {}): Session {
 
 function initialState(scene: string, theme: string | null): AppState {
   const state: AppState = {
-    appVersion: '0.1.0',
+    appVersion: '0.1.0-alpha.2',
     platform: 'win32',
     settings: { ...DEFAULT_SETTINGS, deviceName: 'DESK-PC', theme: theme === 'dark' || theme === 'light' ? theme : 'system' },
     selectedSource: null,
@@ -86,6 +86,7 @@ function initialState(scene: string, theme: string | null): AppState {
     remotes: 0,
     scanning: false,
     panelPinned: false,
+    update: { status: 'idle', checkedAt: Date.now() },
   }
   const now = Date.now()
   switch (scene) {
