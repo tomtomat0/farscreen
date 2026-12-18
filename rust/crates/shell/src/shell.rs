@@ -1,12 +1,6 @@
 //! The public side of the shell thread: options, the app's callbacks and the message loop.
 
-use std::{
-    cell::RefCell,
-    path::PathBuf,
-    rc::Rc,
-    sync::Arc,
-    time::Duration,
-};
+use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use serde_json::Value;
 use windows::{
@@ -16,8 +10,9 @@ use windows::{
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW, LoadCursorW, MSG, RegisterClassExW,
-                TranslateMessage, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW,
+                LoadCursorW, MSG, RegisterClassExW, TranslateMessage, WNDCLASSEXW,
+                WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -61,11 +56,20 @@ impl From<WindowKind> for Origin {
 pub enum ShellEvent {
     PanelVisible(bool),
     /// `remember` is false when the pin is for this run only.
-    Pinned { pinned: bool, remember: bool },
+    Pinned {
+        pinned: bool,
+        remember: bool,
+    },
     /// A window that was asked for shows its content. `cold` when its page had to be loaded first.
-    Painted { window: WindowKind, after: Duration, cold: bool },
+    Painted {
+        window: WindowKind,
+        after: Duration,
+        cold: bool,
+    },
     /// The last browser process ended, this long after its last page was closed.
-    BrowserGone { after: Duration },
+    BrowserGone {
+        after: Duration,
+    },
     /// Windows is shutting down or signing out: there is no time for the normal quit path.
     SessionEnd,
     /// Something did not work; the shell goes on.
@@ -117,7 +121,11 @@ impl ShellOptions {
         --disable-features=msSmartScreenProtection,msWebOOUI,msPdfOOUI,LocalNetworkAccessChecks \
         --disable-background-networking --disable-component-update --disable-sync --no-first-run";
 
-    pub fn new(instance_name: impl Into<String>, assets: impl Assets, data_folder: impl Into<PathBuf>) -> Self {
+    pub fn new(
+        instance_name: impl Into<String>,
+        assets: impl Assets,
+        data_folder: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             instance_name: instance_name.into(),
             assets: Box::new(assets),
@@ -151,7 +159,8 @@ impl Shell {
         }
         let com = Apartment::enter()?;
         // SAFETY: a process-wide switch. It fails when a manifest already decided, which is fine.
-        let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let control_class = wide(&control_class(&options.instance_name));
         let page_class = wide(&format!("{}.window", options.instance_name));
         register_class(&control_class)?;
@@ -160,11 +169,27 @@ impl Shell {
         // SAFETY: the class name outlives the call.
         let control = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW, PCWSTR(control_class.as_ptr()), w!("Farscreen"), WS_POPUP,
-                0, 0, 0, 0, None, None, Some(instance()?), None,
+                WS_EX_TOOLWINDOW,
+                PCWSTR(control_class.as_ptr()),
+                w!("Farscreen"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance()?),
+                None,
             )?
         };
-        let inner = Rc::new(Inner::new(options, Box::new(handler), control, page_class, com));
+        let inner = Rc::new(Inner::new(
+            options,
+            Box::new(handler),
+            control,
+            page_class,
+            com,
+        ));
         CURRENT.set(Some(inner.clone()));
         Ok(Self(inner))
     }

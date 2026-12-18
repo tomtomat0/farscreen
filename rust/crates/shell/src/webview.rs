@@ -6,17 +6,19 @@
 use std::{cell::Cell, ffi::c_void, path::Path};
 
 use webview2_com::{
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler, BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
-    Microsoft::Web::WebView2::Win32::*,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, BrowserProcessExitedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DownloadStartingEventHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::{
     Win32::{
         Foundation::{E_POINTER, HWND, RECT},
-        System::{
-            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LoadLibraryExW},
+        System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LoadLibraryExW,
         },
         UI::Shell::SHCreateMemStream,
     },
@@ -37,7 +39,8 @@ const BRIDGE: &str = include_str!("bridge.js");
 /// Oldest runtime with every interface that must not fail (drag regions and dropped files).
 const OLDEST_RUNTIME: &str = "123.0.2420.47";
 
-type CreateEnvironment = unsafe extern "system" fn(PCWSTR, PCWSTR, *mut c_void, *mut c_void) -> HRESULT;
+type CreateEnvironment =
+    unsafe extern "system" fn(PCWSTR, PCWSTR, *mut c_void, *mut c_void) -> HRESULT;
 
 /// Starts the browser; `done` runs later from the message loop.
 ///
@@ -48,10 +51,16 @@ pub fn create_environment(
     switches: &str,
     done: impl FnOnce(WinResult<ICoreWebView2Environment>) + 'static,
 ) -> Result<()> {
-    std::fs::create_dir_all(data_folder).map_err(|e| ShellError::DataFolder(data_folder.to_owned(), e))?;
+    std::fs::create_dir_all(data_folder)
+        .map_err(|e| ShellError::DataFolder(data_folder.to_owned(), e))?;
     // SAFETY: the signature is the one in WebView2.h, and the library is never unloaded.
     let create = unsafe {
-        let loader = LoadLibraryExW(w!("WebView2Loader.dll"), None, LOAD_LIBRARY_SEARCH_APPLICATION_DIR).map_err(ShellError::Loader)?;
+        let loader = LoadLibraryExW(
+            w!("WebView2Loader.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+        )
+        .map_err(ShellError::Loader)?;
         let found = GetProcAddress(loader, s!("CreateCoreWebView2EnvironmentWithOptions"))
             .ok_or_else(|| ShellError::Loader(windows::core::Error::from_thread()))?;
         std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateEnvironment>(found)
@@ -64,19 +73,31 @@ pub fn create_environment(
         options.set_enable_tracking_prevention(false);
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
-    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |status, environment| {
-        done(status.and_then(|()| environment.ok_or_else(|| E_POINTER.into())));
-        Ok(())
-    }));
+    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |status, environment| {
+            done(status.and_then(|()| environment.ok_or_else(|| E_POINTER.into())));
+            Ok(())
+        },
+    ));
     let folder = HSTRING::from(data_folder.as_os_str());
     // SAFETY: all pointers are valid for the call; WebView2 takes its own references.
-    unsafe { create(PCWSTR::null(), PCWSTR(folder.as_ptr()), options.as_raw(), handler.as_raw()) }
-        .ok()
-        .map_err(ShellError::WebView)
+    unsafe {
+        create(
+            PCWSTR::null(),
+            PCWSTR(folder.as_ptr()),
+            options.as_raw(),
+            handler.as_raw(),
+        )
+    }
+    .ok()
+    .map_err(ShellError::WebView)
 }
 
 /// `exited` runs when the last browser process of the environment is gone.
-pub fn on_browser_exit(environment: &ICoreWebView2Environment, exited: impl Fn() + 'static) -> WinResult<()> {
+pub fn on_browser_exit(
+    environment: &ICoreWebView2Environment,
+    exited: impl Fn() + 'static,
+) -> WinResult<()> {
     let environment: ICoreWebView2Environment5 = environment.cast()?;
     let handler = BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
         exited();
@@ -92,20 +113,29 @@ pub fn create_controller(
     parent: HWND,
     done: impl FnOnce(WinResult<ICoreWebView2Controller>) + 'static,
 ) -> WinResult<()> {
-    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |status, controller| {
-        done(status.and_then(|()| controller.ok_or_else(|| E_POINTER.into())));
-        Ok(())
-    }));
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |status, controller| {
+            done(status.and_then(|()| controller.ok_or_else(|| E_POINTER.into())));
+            Ok(())
+        },
+    ));
     // SAFETY: WebView2 checks that the parent window still exists.
     unsafe { environment.CreateCoreWebView2Controller(parent, &handler) }
 }
 
 pub enum PageEvent {
     /// JSON of a message from bridge.js, with the paths of the files sent along.
-    Message { json: String, files: Vec<String> },
-    Failed { kind: i32 },
+    Message {
+        json: String,
+        files: Vec<String>,
+    },
+    Failed {
+        kind: i32,
+    },
     /// index.html could not be loaded.
-    NotLoaded { status: i32 },
+    NotLoaded {
+        status: i32,
+    },
 }
 
 /// The web content of one window. Closed on drop.
@@ -128,13 +158,24 @@ impl WebView {
         // SAFETY (whole function): COM calls on the thread that created the objects, with
         // pointers to locals that outlive each call.
         let view = unsafe { controller.CoreWebView2()? };
-        let this = Self { controller, view, size: Cell::default(), revealed: Cell::new(false) };
+        let this = Self {
+            controller,
+            view,
+            size: Cell::default(),
+            revealed: Cell::new(false),
+        };
         this.set_theme(theme)?;
         this.lock_down(dev)?;
         this.serve(environment, assets)?;
         this.listen(event)?;
-        let added = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|status, _| status));
-        unsafe { this.view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(BRIDGE), &added)? };
+        let added =
+            AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|status, _| {
+                status
+            }));
+        unsafe {
+            this.view
+                .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(BRIDGE), &added)?
+        };
         Ok(this)
     }
 
@@ -148,15 +189,25 @@ impl WebView {
             settings.SetAreHostObjectsAllowed(false)?;
             settings.SetIsBuiltInErrorPageEnabled(false)?;
             // Reload, print, find and zoom keys; copy and paste stay.
-            settings.cast::<ICoreWebView2Settings3>()?.SetAreBrowserAcceleratorKeysEnabled(dev)?;
+            settings
+                .cast::<ICoreWebView2Settings3>()?
+                .SetAreBrowserAcceleratorKeysEnabled(dev)?;
             let autofill: ICoreWebView2Settings4 = settings.cast()?;
             autofill.SetIsGeneralAutofillEnabled(false)?;
             autofill.SetIsPasswordAutosaveEnabled(false)?;
-            settings.cast::<ICoreWebView2Settings5>()?.SetIsPinchZoomEnabled(false)?;
-            settings.cast::<ICoreWebView2Settings6>()?.SetIsSwipeNavigationEnabled(false)?;
-            settings.cast::<ICoreWebView2Settings8>()?.SetIsReputationCheckingRequired(false)?;
+            settings
+                .cast::<ICoreWebView2Settings5>()?
+                .SetIsPinchZoomEnabled(false)?;
+            settings
+                .cast::<ICoreWebView2Settings6>()?
+                .SetIsSwipeNavigationEnabled(false)?;
+            settings
+                .cast::<ICoreWebView2Settings8>()?
+                .SetIsReputationCheckingRequired(false)?;
             // `app-region: drag` in app.css moves the pinned panel.
-            settings.cast::<ICoreWebView2Settings9>()?.SetIsNonClientRegionSupportEnabled(true)?;
+            settings
+                .cast::<ICoreWebView2Settings9>()?
+                .SetIsNonClientRegionSupportEnabled(true)?;
 
             let mut token = 0;
             self.view.add_NavigationStarting(
@@ -172,7 +223,9 @@ impl WebView {
                 &mut token,
             )?;
             self.view.add_NewWindowRequested(
-                &NewWindowRequestedEventHandler::create(Box::new(|_, args| args.map_or(Ok(()), |a| a.SetHandled(true)))),
+                &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                    args.map_or(Ok(()), |a| a.SetHandled(true))
+                })),
                 &mut token,
             )?;
             self.view.add_PermissionRequested(
@@ -182,20 +235,28 @@ impl WebView {
                 &mut token,
             )?;
             self.view.cast::<ICoreWebView2_4>()?.add_DownloadStarting(
-                &DownloadStartingEventHandler::create(Box::new(|_, args| args.map_or(Ok(()), |a| a.SetCancel(true)))),
+                &DownloadStartingEventHandler::create(Box::new(|_, args| {
+                    args.map_or(Ok(()), |a| a.SetCancel(true))
+                })),
                 &mut token,
             )
         }
     }
 
-    fn serve(&self, environment: &ICoreWebView2Environment, assets: std::rc::Rc<dyn Assets>) -> WinResult<()> {
+    fn serve(
+        &self,
+        environment: &ICoreWebView2Environment,
+        assets: std::rc::Rc<dyn Assets>,
+    ) -> WinResult<()> {
         let environment = environment.clone();
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             let mut uri = PWSTR::null();
             unsafe { args.Request()?.Uri(&mut uri)? };
             let uri = take_pwstr(uri);
-            let path = uri.strip_prefix(ORIGIN).map(|p| p.split(['?', '#']).next().unwrap_or_default());
+            let path = uri
+                .strip_prefix(ORIGIN)
+                .map(|p| p.split(['?', '#']).next().unwrap_or_default());
             let found = path.and_then(|p| Some((p, assets.read(&format!("ui/{p}"))?)));
             let response = match found {
                 Some((path, bytes)) => {
@@ -206,17 +267,27 @@ impl WebView {
                     unsafe {
                         // The stream copies the bytes.
                         let body = SHCreateMemStream(Some(&bytes));
-                        environment.CreateWebResourceResponse(body.as_ref(), 200, w!("OK"), &HSTRING::from(headers))?
+                        environment.CreateWebResourceResponse(
+                            body.as_ref(),
+                            200,
+                            w!("OK"),
+                            &HSTRING::from(headers),
+                        )?
                     }
                 }
-                None => unsafe { environment.CreateWebResourceResponse(None, 404, w!("Not Found"), w!(""))? },
+                None => unsafe {
+                    environment.CreateWebResourceResponse(None, 404, w!("Not Found"), w!(""))?
+                },
             };
             unsafe { args.SetResponse(&response) }
         }));
         let mut token = 0;
         unsafe {
             self.view.add_WebResourceRequested(&handler, &mut token)?;
-            self.view.AddWebResourceRequestedFilter(&HSTRING::from(format!("{ORIGIN}*")), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
+            self.view.AddWebResourceRequestedFilter(
+                &HSTRING::from(format!("{ORIGIN}*")),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            )
         }
     }
 
@@ -234,7 +305,10 @@ impl WebView {
                         return Ok(());
                     }
                     args.WebMessageAsJson(&mut json)?;
-                    message(PageEvent::Message { json: take_pwstr(json), files: file_paths(&args)? });
+                    message(PageEvent::Message {
+                        json: take_pwstr(json),
+                        files: file_paths(&args)?,
+                    });
                     Ok(())
                 })),
                 &mut token,
@@ -242,11 +316,14 @@ impl WebView {
             self.view.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else { return Ok(()) };
-                    let (mut success, mut status) = (BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default());
+                    let (mut success, mut status) =
+                        (BOOL::default(), COREWEBVIEW2_WEB_ERROR_STATUS::default());
                     args.IsSuccess(&mut success)?;
                     args.WebErrorStatus(&mut status)?;
                     // Cancelled is what `lock_down` does to foreign pages.
-                    if !success.as_bool() && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                    if !success.as_bool()
+                        && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                    {
                         loaded(PageEvent::NotLoaded { status: status.0 });
                     }
                     Ok(())
@@ -273,7 +350,10 @@ impl WebView {
 
     /// `query` is added to index.html, see src/ui/index.tsx.
     pub fn load(&self, query: &str) -> WinResult<()> {
-        unsafe { self.view.Navigate(&HSTRING::from(format!("{ORIGIN}index.html?{query}"))) }
+        unsafe {
+            self.view
+                .Navigate(&HSTRING::from(format!("{ORIGIN}index.html?{query}")))
+        }
     }
 
     /// A page that is closing may refuse; there is nobody left to tell.
@@ -290,8 +370,18 @@ impl WebView {
         };
         unsafe {
             // Painted by the browser until the page has content, so nothing flashes white.
-            self.controller.cast::<ICoreWebView2Controller2>()?.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: r, G: g, B: b })?;
-            self.view.cast::<ICoreWebView2_13>()?.Profile()?.SetPreferredColorScheme(scheme)
+            self.controller
+                .cast::<ICoreWebView2Controller2>()?
+                .SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: r,
+                    G: g,
+                    B: b,
+                })?;
+            self.view
+                .cast::<ICoreWebView2_13>()?
+                .Profile()?
+                .SetPreferredColorScheme(scheme)
         }
     }
 
@@ -312,7 +402,14 @@ impl WebView {
     fn place(&self) {
         let (width, height) = self.size.get();
         let top = if self.revealed.get() { 0 } else { height };
-        let _ = unsafe { self.controller.SetBounds(RECT { left: 0, top, right: width, bottom: top + height }) };
+        let _ = unsafe {
+            self.controller.SetBounds(RECT {
+                left: 0,
+                top,
+                right: width,
+                bottom: top + height,
+            })
+        };
     }
 
     /// Hidden pages stop painting, see `visibilitychange`, and give memory back.
@@ -320,14 +417,21 @@ impl WebView {
         unsafe {
             let _ = self.controller.SetIsVisible(visible);
             if let Ok(view) = self.view.cast::<ICoreWebView2_19>() {
-                let level = if visible { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW };
+                let level = if visible {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                };
                 let _ = view.SetMemoryUsageTargetLevel(level);
             }
         }
     }
 
     pub fn focus(&self) {
-        let _ = unsafe { self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        let _ = unsafe {
+            self.controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+        };
     }
 
     /// Popups of the page (lists of a `<select>`) need to know where the window went.
@@ -336,12 +440,25 @@ impl WebView {
     }
 
     #[cfg(feature = "testing")]
-    pub fn devtools(&self, method: &str, params: &str, done: impl FnOnce(WinResult<String>) + 'static) -> WinResult<()> {
-        let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, json| {
-            done(status.map(|()| json));
-            Ok(())
-        }));
-        unsafe { self.view.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from(params), &handler) }
+    pub fn devtools(
+        &self,
+        method: &str,
+        params: &str,
+        done: impl FnOnce(WinResult<String>) + 'static,
+    ) -> WinResult<()> {
+        let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+            move |status, json| {
+                done(status.map(|()| json));
+                Ok(())
+            },
+        ));
+        unsafe {
+            self.view.CallDevToolsProtocolMethod(
+                &HSTRING::from(method),
+                &HSTRING::from(params),
+                &handler,
+            )
+        }
     }
 }
 
@@ -353,7 +470,8 @@ impl Drop for WebView {
 }
 
 fn is_own_page(url: &str) -> bool {
-    url.strip_prefix(ORIGIN).is_some_and(|rest| rest.split(['?', '#']).next() == Some("index.html"))
+    url.strip_prefix(ORIGIN)
+        .is_some_and(|rest| rest.split(['?', '#']).next() == Some("index.html"))
 }
 
 /// Absolute paths of the `File` objects the page attached, '' for an object that has none.
@@ -365,10 +483,22 @@ fn file_paths(args: &ICoreWebView2WebMessageReceivedEventArgs) -> WinResult<Vec<
     };
     unsafe {
         // Null when nothing was attached, which the bindings report as an error.
-        let Ok(objects) = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>()?.AdditionalObjects() else { return Ok(Vec::new()) };
+        let Ok(objects) = args
+            .cast::<ICoreWebView2WebMessageReceivedEventArgs2>()?
+            .AdditionalObjects()
+        else {
+            return Ok(Vec::new());
+        };
         let mut count = 0;
         objects.Count(&mut count)?;
-        Ok((0..count).map(|i| objects.GetValueAtIndex(i).and_then(path_of).unwrap_or_default()).collect())
+        Ok((0..count)
+            .map(|i| {
+                objects
+                    .GetValueAtIndex(i)
+                    .and_then(path_of)
+                    .unwrap_or_default()
+            })
+            .collect())
     }
 }
 
@@ -378,12 +508,19 @@ mod tests {
 
     #[test]
     fn only_our_own_page_may_talk_to_us() {
-        for good in ["https://farscreen.localhost/index.html", "https://farscreen.localhost/index.html?window=settings#x"] {
+        for good in [
+            "https://farscreen.localhost/index.html",
+            "https://farscreen.localhost/index.html?window=settings#x",
+        ] {
             assert!(is_own_page(good));
         }
         for bad in [
-            "https://farscreen.localhost/other.html", "https://farscreen.localhost.evil.example/index.html", "http://farscreen.localhost/index.html",
-            "https://farscreen.localhost:1/index.html", "about:blank", "",
+            "https://farscreen.localhost/other.html",
+            "https://farscreen.localhost.evil.example/index.html",
+            "http://farscreen.localhost/index.html",
+            "https://farscreen.localhost:1/index.html",
+            "about:blank",
+            "",
         ] {
             assert!(!is_own_page(bad), "{bad}");
         }

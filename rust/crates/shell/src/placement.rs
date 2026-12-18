@@ -11,7 +11,12 @@ pub struct Rect {
 
 impl Rect {
     pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     pub const fn right(&self) -> i32 {
@@ -84,7 +89,9 @@ pub fn taskbar_edge(display: &Display, tray: Option<&Rect>) -> Edge {
 
 /// The first one wins a tie, as a stable sort would give.
 fn biggest(strips: impl Iterator<Item = (Edge, i32)>) -> Option<Edge> {
-    strips.reduce(|best, next| if next.1 > best.1 { next } else { best }).map(|(edge, _)| edge)
+    strips
+        .reduce(|best, next| if next.1 > best.1 { next } else { best })
+        .map(|(edge, _)| edge)
 }
 
 /// Panel bounds. `tray` may be missing or bogus (icon in the overflow flyout, not placed yet): then
@@ -99,8 +106,9 @@ pub fn panel_bounds(tray: Option<Rect>, display: &Display, size: (i32, i32), mar
     // `max` keeps the range valid on a display smaller than the margins.
     let right = (w.right() - margin - width).max(left);
     let bottom = (w.bottom() - margin - height).max(top);
-    let (center_x, center_y) =
-        tray.map_or((right, bottom), |t| (t.center().0 - width / 2, t.center().1 - height / 2));
+    let (center_x, center_y) = tray.map_or((right, bottom), |t| {
+        (t.center().0 - width / 2, t.center().1 - height / 2)
+    });
     let x = match edge {
         Edge::Left => left,
         Edge::Right => right,
@@ -111,7 +119,12 @@ pub fn panel_bounds(tray: Option<Rect>, display: &Display, size: (i32, i32), mar
         Edge::Bottom => bottom,
         _ => center_y.clamp(top, bottom),
     };
-    Rect { x, y, width, height }
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 #[cfg(test)]
@@ -128,10 +141,30 @@ mod tests {
     fn next_to_the_tray_for_every_taskbar_edge() {
         let bounds = Rect::new(0, 0, 1600, 1067);
         let cases = [
-            (Edge::Bottom, Rect::new(0, 0, 1600, 1019), Rect::new(1300, 1027, 24, 32), (1112, 367)),
-            (Edge::Top, Rect::new(0, 48, 1600, 1019), Rect::new(1300, 8, 24, 32), (1112, 60)),
-            (Edge::Left, Rect::new(60, 0, 1540, 1067), Rect::new(16, 900, 24, 24), (72, 415)),
-            (Edge::Right, Rect::new(0, 0, 1540, 1067), Rect::new(1550, 900, 24, 24), (1128, 415)),
+            (
+                Edge::Bottom,
+                Rect::new(0, 0, 1600, 1019),
+                Rect::new(1300, 1027, 24, 32),
+                (1112, 367),
+            ),
+            (
+                Edge::Top,
+                Rect::new(0, 48, 1600, 1019),
+                Rect::new(1300, 8, 24, 32),
+                (1112, 60),
+            ),
+            (
+                Edge::Left,
+                Rect::new(60, 0, 1540, 1067),
+                Rect::new(16, 900, 24, 24),
+                (72, 415),
+            ),
+            (
+                Edge::Right,
+                Rect::new(0, 0, 1540, 1067),
+                Rect::new(1550, 900, 24, 24),
+                (1128, 415),
+            ),
         ];
         for (edge, work_area, tray, at) in cases {
             let display = Display { bounds, work_area };
@@ -144,22 +177,50 @@ mod tests {
 
     #[test]
     fn copes_with_odd_input() {
-        let left = Display { bounds: Rect::new(-2560, -300, 2560, 1440), work_area: Rect::new(-2560, -300, 2560, 1380) };
-        assert!(inside(&panel_bounds(Some(Rect::new(-150, 1088, 32, 48)), &left, (600, 960), 18), &left.work_area));
+        let left = Display {
+            bounds: Rect::new(-2560, -300, 2560, 1440),
+            work_area: Rect::new(-2560, -300, 2560, 1380),
+        };
+        assert!(inside(
+            &panel_bounds(Some(Rect::new(-150, 1088, 32, 48)), &left, (600, 960), 18),
+            &left.work_area
+        ));
 
         // No tray bounds, or bounds on another display: bottom-right corner.
-        let main = Display { bounds: Rect::new(0, 0, 1920, 1080), work_area: Rect::new(0, 0, 1920, 1032) };
+        let main = Display {
+            bounds: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1032),
+        };
         let corner = Rect::new(1508, 380, 400, 640);
-        for tray in [None, Some(Rect::default()), Some(Rect::new(-500, 10, 24, 24))] {
+        for tray in [
+            None,
+            Some(Rect::default()),
+            Some(Rect::new(-500, 10, 24, 24)),
+        ] {
             assert_eq!(panel_bounds(tray, &main, SIZE, 12), corner);
         }
 
         // Auto-hidden taskbar at the top, and displays smaller than the panel.
-        let auto = Display { bounds: main.bounds, work_area: main.bounds };
-        assert_eq!(taskbar_edge(&auto, Some(&Rect::new(1700, 4, 24, 24))), Edge::Top);
-        let tiny = Display { bounds: Rect::new(0, 0, 380, 500), work_area: Rect::new(0, 0, 380, 460) };
-        assert!(inside(&panel_bounds(None, &tiny, SIZE, 12), &tiny.work_area));
-        let absurd = Display { bounds: Rect::new(0, 0, 10, 10), work_area: Rect::new(0, 0, 10, 10) };
+        let auto = Display {
+            bounds: main.bounds,
+            work_area: main.bounds,
+        };
+        assert_eq!(
+            taskbar_edge(&auto, Some(&Rect::new(1700, 4, 24, 24))),
+            Edge::Top
+        );
+        let tiny = Display {
+            bounds: Rect::new(0, 0, 380, 500),
+            work_area: Rect::new(0, 0, 380, 460),
+        };
+        assert!(inside(
+            &panel_bounds(None, &tiny, SIZE, 12),
+            &tiny.work_area
+        ));
+        let absurd = Display {
+            bounds: Rect::new(0, 0, 10, 10),
+            work_area: Rect::new(0, 0, 10, 10),
+        };
         panel_bounds(None, &absurd, SIZE, 12);
     }
 }

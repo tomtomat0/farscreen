@@ -11,13 +11,14 @@ use windows::{
         UI::{
             HiDpi::GetSystemMetricsForDpi,
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION,
-                NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
-                Shell_NotifyIconW,
+                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+                NIM_SETFOCUS, NIM_SETVERSION, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
+                NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
-                SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
+                AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_GRAYED, MF_POPUP,
+                MF_SEPARATOR, MF_STRING, SM_CXSMICON, SetForegroundWindow, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
             },
         },
     },
@@ -53,11 +54,23 @@ struct Shown {
 
 impl Tray {
     pub fn new(owner: HWND, message: u32) -> Self {
-        Self { owner, message, added: Cell::new(false), shown: RefCell::default(), icon: RefCell::default() }
+        Self {
+            owner,
+            message,
+            added: Cell::new(false),
+            shown: RefCell::default(),
+            icon: RefCell::default(),
+        }
     }
 
     /// Adds the icon, or changes it when something is different.
-    pub fn update(&self, assets: &dyn Assets, dark_taskbar: bool, sending: bool, tip: String) -> Result<()> {
+    pub fn update(
+        &self,
+        assets: &dyn Assets,
+        dark_taskbar: bool,
+        sending: bool,
+        tip: String,
+    ) -> Result<()> {
         let image = match (sending, dark_taskbar) {
             (true, _) => "assets/tray-active.ico",
             (false, true) => "assets/tray-light.ico",
@@ -78,13 +91,22 @@ impl Tray {
         // The old icon stays alive until Explorer has the new one.
         let mut previous = None;
         if !same_icon {
-            let bytes = assets.read(image).ok_or_else(|| ShellError::Asset(image.into()))?;
-            previous = self.icon.replace(Some(Icon::from_ico(image, &bytes, size)?));
+            let bytes = assets
+                .read(image)
+                .ok_or_else(|| ShellError::Asset(image.into()))?;
+            previous = self
+                .icon
+                .replace(Some(Icon::from_ico(image, &bytes, size)?));
         }
         let mut data = self.data();
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = self.message;
-        data.hIcon = self.icon.borrow().as_ref().map(Icon::handle).unwrap_or_default();
+        data.hIcon = self
+            .icon
+            .borrow()
+            .as_ref()
+            .map(Icon::handle)
+            .unwrap_or_default();
         let room = data.szTip.len() - 1;
         for (to, from) in data.szTip[..room].iter_mut().zip(next.tip.encode_utf16()) {
             *to = from;
@@ -98,7 +120,11 @@ impl Tray {
         drop(previous);
         self.added.set(done);
         *self.shown.borrow_mut() = next;
-        if done { Ok(()) } else { Err(ShellError::TrayIcon) }
+        if done {
+            Ok(())
+        } else {
+            Err(ShellError::TrayIcon)
+        }
     }
 
     /// Also for TaskbarCreated. That mostly means Explorer restarted and forgot the icon, but it comes
@@ -132,17 +158,33 @@ impl Tray {
         let chosen = unsafe {
             // Without the foreground a click elsewhere would not close the menu, see TrackPopupMenuEx.
             let _ = SetForegroundWindow(self.owner);
-            TrackPopupMenuEx(menu.0, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, at.0, at.1, self.owner, None).0
+            TrackPopupMenuEx(
+                menu.0,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                at.0,
+                at.1,
+                self.owner,
+                None,
+            )
+            .0
         };
         post(self.owner, WM_NULL, 0, 0);
         if chosen == 0 {
             notify(NIM_SETFOCUS, &self.data());
         }
-        Ok(usize::try_from(chosen).ok().and_then(|n| n.checked_sub(1)).and_then(|i| actions.into_iter().nth(i)))
+        Ok(usize::try_from(chosen)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| actions.into_iter().nth(i)))
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.owner, uID: ICON_ID, ..Default::default() }
+        NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.owner,
+            uID: ICON_ID,
+            ..Default::default()
+        }
     }
 }
 
@@ -168,15 +210,38 @@ impl Menu {
             for item in items {
                 match item {
                     MenuItem::Separator => AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?,
-                    MenuItem::Disabled { label } => AppendMenuW(menu.0, MF_STRING | MF_GRAYED, 0, PCWSTR(wide(label).as_ptr()))?,
+                    MenuItem::Disabled { label } => AppendMenuW(
+                        menu.0,
+                        MF_STRING | MF_GRAYED,
+                        0,
+                        PCWSTR(wide(label).as_ptr()),
+                    )?,
                     MenuItem::Action { label, action } => {
                         actions.push(action.clone());
-                        AppendMenuW(menu.0, MF_STRING, actions.len(), PCWSTR(wide(label).as_ptr()))?;
+                        AppendMenuW(
+                            menu.0,
+                            MF_STRING,
+                            actions.len(),
+                            PCWSTR(wide(label).as_ptr()),
+                        )?;
                     }
-                    MenuItem::Submenu { label, enabled, items } => {
+                    MenuItem::Submenu {
+                        label,
+                        enabled,
+                        items,
+                    } => {
                         let sub = Self::build(items, actions)?;
-                        let flags = if *enabled { MF_POPUP } else { MF_POPUP | MF_GRAYED };
-                        AppendMenuW(menu.0, flags, sub.0.0 as usize, PCWSTR(wide(label).as_ptr()))?;
+                        let flags = if *enabled {
+                            MF_POPUP
+                        } else {
+                            MF_POPUP | MF_GRAYED
+                        };
+                        AppendMenuW(
+                            menu.0,
+                            flags,
+                            sub.0.0 as usize,
+                            PCWSTR(wide(label).as_ptr()),
+                        )?;
                         // The parent destroys it from here on.
                         std::mem::forget(sub);
                     }
@@ -196,6 +261,9 @@ impl Drop for Menu {
 
 pub fn point_from_wparam(wparam: usize) -> (i32, i32) {
     // Signed, as displays left of or above the primary one have negative coordinates.
-    let p = POINT { x: i32::from(wparam as u16 as i16), y: i32::from((wparam >> 16) as u16 as i16) };
+    let p = POINT {
+        x: i32::from(wparam as u16 as i16),
+        y: i32::from((wparam >> 16) as u16 as i16),
+    };
     (p.x, p.y)
 }

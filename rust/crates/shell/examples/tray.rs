@@ -23,8 +23,8 @@ use std::{
 };
 
 use farscreen_shell::{
-    CommandResult, FolderAssets, Instance, Origin, Reply, Shell, ShellEvent, ShellHandle, ShellHandler, ShellOptions, WindowKind,
-    acquire_instance,
+    CommandResult, FolderAssets, Instance, Origin, Reply, Shell, ShellEvent, ShellHandle,
+    ShellHandler, ShellOptions, WindowKind, acquire_instance,
 };
 use serde_json::{Value, json};
 
@@ -46,7 +46,9 @@ impl ShellHandler for App {
 
     fn command(&self, origin: Origin, command: Value, reply: Reply) {
         println!("command {origin:?} {command}");
-        let Some(shell) = self.shell.get() else { return };
+        let Some(shell) = self.shell.get() else {
+            return;
+        };
         if let Some(result) = shell.run_window_command(&command) {
             return reply.send(result);
         }
@@ -59,7 +61,12 @@ impl ShellHandler for App {
                 }
                 shell.state_changed();
             }
-            Some("receiver.addByAddress") => return reply.send(CommandResult::failed("unreachable", "This is only an example.")),
+            Some("receiver.addByAddress") => {
+                return reply.send(CommandResult::failed(
+                    "unreachable",
+                    "This is only an example.",
+                ));
+            }
             _ => {}
         }
         reply.send(CommandResult::ok());
@@ -95,7 +102,9 @@ impl Script {
             "show" => self.shell.show_panel(),
             "hide" => self.shell.hide_panel(),
             "toggle" => self.shell.toggle_panel(),
-            "settings" => self.shell.open_settings(Some(rest.to_owned()).filter(|s| !s.is_empty())),
+            "settings" => self
+                .shell
+                .open_settings(Some(rest.to_owned()).filter(|s| !s.is_empty())),
             "pin" => self.shell.set_pinned(true, false),
             "unpin" => self.shell.set_pinned(false, false),
             "quit" => self.shell.quit(),
@@ -103,19 +112,27 @@ impl Script {
             // `wait painted`, `wait gone`, `wait visible` or `wait hidden`
             "wait" => {
                 let deadline = Instant::now() + Duration::from_secs(90);
-                while self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_or_else(
-                    |_| {
-                        println!("timeout {rest}");
-                        false
-                    },
-                    |event| event != rest,
-                ) {}
+                while self
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_or_else(
+                        |_| {
+                            println!("timeout {rest}");
+                            false
+                        },
+                        |event| event != rest,
+                    )
+                {}
             }
             // `set /settings/theme "dark"`: changes the state at a JSON pointer
             "set" => {
                 if let Some((pointer, value)) = rest.split_once(' ')
                     && let Ok(value) = serde_json::from_str(value)
-                    && let Some(place) = self.state.lock().unwrap_or_else(PoisonError::into_inner).pointer_mut(pointer)
+                    && let Some(place) = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .pointer_mut(pointer)
                 {
                     *place = value;
                 }
@@ -124,17 +141,30 @@ impl Script {
             // `devtools panel Runtime.evaluate {"expression":"1+1"}`
             "devtools" => {
                 let mut parts = rest.splitn(3, ' ');
-                let window = if parts.next() == Some("settings") { WindowKind::Settings } else { WindowKind::Panel };
+                let window = if parts.next() == Some("settings") {
+                    WindowKind::Settings
+                } else {
+                    WindowKind::Panel
+                };
                 let (tell, told) = mpsc::channel();
-                self.shell.devtools(window, parts.next().unwrap_or(""), parts.next().unwrap_or("{}"), move |r| {
-                    let _ = tell.send(r);
-                });
+                self.shell.devtools(
+                    window,
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or("{}"),
+                    move |r| {
+                        let _ = tell.send(r);
+                    },
+                );
                 match told.recv_timeout(Duration::from_secs(10)) {
                     Ok(Ok(json)) => println!("result {json}"),
                     other => println!("result failed {other:?}"),
                 }
             }
-            "window" => println!("window {:?} {:?}", self.shell.window(WindowKind::Panel), self.shell.window(WindowKind::Settings)),
+            "window" => println!(
+                "window {:?} {:?}",
+                self.shell.window(WindowKind::Panel),
+                self.shell.window(WindowKind::Settings)
+            ),
             _ => println!("unknown step {line}"),
         }
         println!("done {line}");
@@ -170,10 +200,17 @@ fn serve_thumbnails(port: u16) -> std::io::Result<()> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let value = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
 
     let _only = match acquire_instance(NAME)? {
         Instance::First(guard) => guard,
@@ -189,8 +226,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     state["server"]["port"] = json!(port);
     let state = Arc::new(Mutex::new(state));
 
-    let dist = value("--dist").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dist"), PathBuf::from);
-    let data = value("--data").map_or_else(|| std::env::temp_dir().join("farscreen-tray-example"), PathBuf::from);
+    let dist = value("--dist").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dist"),
+        PathBuf::from,
+    );
+    let data = value("--data").map_or_else(
+        || std::env::temp_dir().join("farscreen-tray-example"),
+        PathBuf::from,
+    );
     let mut options = ShellOptions::new(NAME, FolderAssets(dist), data);
     options.dev = flag("--dev");
     if let Some(ms) = value("--linger") {
@@ -207,19 +250,35 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let (events, received) = mpsc::channel();
     let handle = Arc::new(OnceLock::new());
-    let shell = Shell::new(options, App { state: state.clone(), shell: handle.clone(), events })?;
+    let shell = Shell::new(
+        options,
+        App {
+            state: state.clone(),
+            shell: handle.clone(),
+            events,
+        },
+    )?;
     let _ = handle.set(shell.handle());
     if unattended {
-        let script = Script { shell: shell.handle(), state, events: received };
+        let script = Script {
+            shell: shell.handle(),
+            state,
+            events: received,
+        };
         let from_stdin = flag("--stdin");
-        thread::Builder::new().stack_size(256 * 1024).spawn(move || {
-            if from_stdin {
-                stdin().lines().map_while(Result::ok).for_each(|line| script.step(&line));
-                script.shell.quit();
-            } else {
-                SCRIPT.lines().for_each(|line| script.step(line));
-            }
-        })?;
+        thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                if from_stdin {
+                    stdin()
+                        .lines()
+                        .map_while(Result::ok)
+                        .for_each(|line| script.step(&line));
+                    script.shell.quit();
+                } else {
+                    SCRIPT.lines().for_each(|line| script.step(line));
+                }
+            })?;
     }
     println!("ready {}", std::process::id());
     shell.run()?;

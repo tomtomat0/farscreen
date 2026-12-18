@@ -9,7 +9,9 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
         System::Threading::CreateMutexW,
-        UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, WM_APP},
+        UI::WindowsAndMessaging::{
+            AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, WM_APP,
+        },
     },
     core::PCWSTR,
 };
@@ -70,7 +72,9 @@ pub fn acquire_instance(name: &str) -> Result<Instance> {
         }
         post(hwnd, WM_SHOW_REQUEST, 0, 0);
     }
-    Ok(Instance::Second { asked: window.is_some() })
+    Ok(Instance::Second {
+        asked: window.is_some(),
+    })
 }
 
 pub(crate) fn control_class(name: &str) -> String {

@@ -90,7 +90,13 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    pub fn new(options: ShellOptions, handler: Box<dyn ShellHandler>, control: HWND, page_class: Vec<u16>, com: Apartment) -> Self {
+    pub fn new(
+        options: ShellOptions,
+        handler: Box<dyn ShellHandler>,
+        control: HWND,
+        page_class: Vec<u16>,
+        com: Apartment,
+    ) -> Self {
         let handle = ShellHandle::default();
         handle.0.pinned.store(options.pinned, SeqCst);
         handle.0.attach(control);
@@ -149,7 +155,10 @@ impl Inner {
     }
 
     pub fn open_pages(&self) -> Vec<Rc<Page>> {
-        self.pages.iter().filter_map(|p| p.borrow().clone()).collect()
+        self.pages
+            .iter()
+            .filter_map(|p| p.borrow().clone())
+            .collect()
     }
 
     // -- requests and messages ------------------------------------------------------------------
@@ -174,12 +183,22 @@ impl Inner {
                         self.focus(&page);
                     }
                 }
-                Request::Answer { window, page, id, result } => {
+                Request::Answer {
+                    window,
+                    page,
+                    id,
+                    result,
+                } => {
                     if let Some(page) = self.page(window).filter(|p| p.id == page) {
                         page.send(&json!({ "t": "answer", "id": id, "v": result }).to_string());
                     }
                 }
-                Request::PageFailed { window, page, error, browser_gone } => {
+                Request::PageFailed {
+                    window,
+                    page,
+                    error,
+                    browser_gone,
+                } => {
                     if self.page(window).is_some_and(|p| p.id == page) {
                         self.problem(error);
                         if browser_gone {
@@ -190,17 +209,30 @@ impl Inner {
                     }
                 }
                 Request::BrowserGone { run } => {
-                    let gone: Vec<_> = self.leaving.borrow_mut().extract_if(.., |l| l.run == run).collect();
+                    let gone: Vec<_> = self
+                        .leaving
+                        .borrow_mut()
+                        .extract_if(.., |l| l.run == run)
+                        .collect();
                     for browser in gone {
-                        self.handler.event(ShellEvent::BrowserGone { after: browser.since.elapsed() });
+                        self.handler.event(ShellEvent::BrowserGone {
+                            after: browser.since.elapsed(),
+                        });
                     }
                 }
                 // SAFETY: ends the message loop of this thread; the rest happens when Shell is dropped.
                 Request::Quit => unsafe { PostQuitMessage(0) },
                 #[cfg(feature = "testing")]
-                Request::DevTools { window, method, params, done } => match self.page(window).and_then(|p| p.view()) {
+                Request::DevTools {
+                    window,
+                    method,
+                    params,
+                    done,
+                } => match self.page(window).and_then(|p| p.view()) {
                     Some(view) => {
-                        if let Err(e) = view.devtools(&method, &params, move |r| done(r.map_err(|e| e.to_string()))) {
+                        if let Err(e) = view.devtools(&method, &params, move |r| {
+                            done(r.map_err(|e| e.to_string()))
+                        }) {
                             tracing::error!(%e, "DevTools call");
                         }
                     }
@@ -210,7 +242,13 @@ impl Inner {
         }
     }
 
-    pub fn window_message(self: &Rc<Self>, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    pub fn window_message(
+        self: &Rc<Self>,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
         if hwnd == self.control {
             return self.control_message(msg, wparam, lparam);
         }
@@ -222,7 +260,12 @@ impl Inner {
         .or_else(|| self.page_message(&page, msg, wparam, lparam))
     }
 
-    fn control_message(self: &Rc<Self>, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    fn control_message(
+        self: &Rc<Self>,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
         match msg {
             WM_WAKE => self.run_requests(),
             WM_SHOW_REQUEST => self.show_panel(),
@@ -232,7 +275,11 @@ impl Inner {
                 NIN_SELECT => self.toggle_panel(),
                 NIN_KEYSELECT => {
                     let now = Instant::now();
-                    if self.key_select.replace(Some(now)).is_none_or(|t| now - t > KEY_REPEAT) {
+                    if self
+                        .key_select
+                        .replace(Some(now))
+                        .is_none_or(|t| now - t > KEY_REPEAT)
+                    {
                         self.toggle_panel();
                     }
                 }
@@ -242,7 +289,13 @@ impl Inner {
             WM_TIMER => {
                 self.clear_timer(wparam.0); // every timer here fires once
                 match wparam.0 {
-                    TIMER_LINGER if self.page(WindowKind::Panel).is_some_and(|p| !p.visible.get()) => self.close_page(WindowKind::Panel),
+                    TIMER_LINGER
+                        if self
+                            .page(WindowKind::Panel)
+                            .is_some_and(|p| !p.visible.get()) =>
+                    {
+                        self.close_page(WindowKind::Panel)
+                    }
                     TIMER_TRAY => self.refresh(),
                     TIMER_PAGES => self.start_views(),
                     _ => {}
@@ -250,7 +303,10 @@ impl Inner {
             }
             WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 self.refresh();
-                if let Some(page) = self.page(WindowKind::Panel).filter(|p| p.visible.get() && self.moved_to.get().is_none()) {
+                if let Some(page) = self
+                    .page(WindowKind::Panel)
+                    .filter(|p| p.visible.get() && self.moved_to.get().is_none())
+                {
                     self.place_panel(&page);
                 }
                 return None;
@@ -270,7 +326,11 @@ impl Inner {
             WM_ACTIVATE => {
                 let active = loword(wparam.0) != WA_INACTIVE;
                 self.handle.0.panel_active.store(active, SeqCst);
-                if !active && page.visible.get() && !self.handle.pinned() && self.handle.0.dialogs.load(SeqCst) == 0 {
+                if !active
+                    && page.visible.get()
+                    && !self.handle.pinned()
+                    && self.handle.0.dialogs.load(SeqCst) == 0
+                {
                     self.hidden_by_blur.set(Some(Instant::now()));
                     self.hide_panel();
                 }
@@ -279,7 +339,8 @@ impl Inner {
             // Only a drag by the user ends here, not our own SetWindowPos.
             WM_EXITSIZEMOVE => {
                 let home = self.panel_target();
-                if let Some(at) = window_rect(page.hwnd).filter(|at| (at.x - home.x).abs() > 4 || (at.y - home.y).abs() > 4)
+                if let Some(at) = window_rect(page.hwnd)
+                    .filter(|at| (at.x - home.x).abs() > 4 || (at.y - home.y).abs() > 4)
                     && self.handle.pinned()
                 {
                     self.moved_to.set(Some((at.x, at.y)));
@@ -294,7 +355,13 @@ impl Inner {
         }
     }
 
-    fn settings_message(self: &Rc<Self>, page: &Page, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    fn settings_message(
+        self: &Rc<Self>,
+        page: &Page,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
         match msg {
             WM_GETMINMAXINFO => {
                 // SAFETY: for this message lparam points to a MINMAXINFO that may be written to.
@@ -322,7 +389,13 @@ impl Inner {
         }
     }
 
-    fn page_message(&self, page: &Page, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    fn page_message(
+        &self,
+        page: &Page,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
         match msg {
             WM_ERASEBKGND => {
                 let mut area = RECT::default();
@@ -348,7 +421,10 @@ impl Inner {
         let view = page.view()?;
         match msg {
             WM_SIZE if wparam.0 as u32 != SIZE_MINIMIZED => {
-                view.set_size(loword(lparam.0 as usize) as i32, loword(lparam.0 as usize >> 16) as i32);
+                view.set_size(
+                    loword(lparam.0 as usize) as i32,
+                    loword(lparam.0 as usize >> 16) as i32,
+                );
             }
             WM_MOVE => view.parent_moved(),
             WM_SETFOCUS => view.focus(),
@@ -374,7 +450,10 @@ impl Inner {
             self.recolour(&theme);
         }
         let sending = state.live_sessions().next().is_some();
-        match self.tray.update(&*self.assets, theme.dark_taskbar, sending, state.tooltip()) {
+        match self
+            .tray
+            .update(&*self.assets, theme.dark_taskbar, sending, state.tooltip())
+        {
             Ok(()) => {}
             Err(ShellError::TrayIcon) => {
                 // At sign-in Explorer may not be ready yet.
@@ -383,7 +462,11 @@ impl Inner {
             }
             Err(e) => self.problem(e),
         }
-        let open: Vec<_> = self.open_pages().into_iter().filter(|p| p.ready.get() && p.visible.get()).collect();
+        let open: Vec<_> = self
+            .open_pages()
+            .into_iter()
+            .filter(|p| p.ready.get() && p.visible.get())
+            .collect();
         if !open.is_empty() {
             let message = self.state_message();
             open.iter().for_each(|p| p.send(&message));
@@ -413,7 +496,10 @@ impl Inner {
         };
         match self.tray.popup(&items, at) {
             Ok(Some(Action::OpenPanel)) => self.show_panel(),
-            Ok(Some(Action::Command(command))) => self.handler.command(Origin::Tray, command, Reply::ignored()),
+            Ok(Some(Action::Command(command))) => {
+                self.handler
+                    .command(Origin::Tray, command, Reply::ignored())
+            }
             Ok(None) => {}
             Err(e) => self.problem(e),
         }
@@ -422,32 +508,56 @@ impl Inner {
     // -- panel ----------------------------------------------------------------------------------
 
     fn toggle_panel(self: &Rc<Self>) {
-        if self.page(WindowKind::Panel).is_some_and(|p| p.visible.get()) {
+        if self
+            .page(WindowKind::Panel)
+            .is_some_and(|p| p.visible.get())
+        {
             self.hide_panel();
-        } else if self.hidden_by_blur.get().is_none_or(|t| t.elapsed() > REOPEN_GUARD) {
+        } else if self
+            .hidden_by_blur
+            .get()
+            .is_none_or(|t| t.elapsed() > REOPEN_GUARD)
+        {
             self.show_panel();
         }
     }
 
     /// Starts loading the panel without showing it. It is closed again when nobody opens it.
     fn prepare_panel(self: &Rc<Self>) {
-        if self.page(WindowKind::Panel).is_none() && self.ensure_page(WindowKind::Panel, None).is_some() {
+        if self.page(WindowKind::Panel).is_none()
+            && self.ensure_page(WindowKind::Panel, None).is_some()
+        {
             self.set_timer(TIMER_LINGER, self.linger);
         }
     }
 
     fn show_panel(self: &Rc<Self>) {
         let now = Instant::now();
-        let Some(page) = self.ensure_page(WindowKind::Panel, None) else { return };
+        let Some(page) = self.ensure_page(WindowKind::Panel, None) else {
+            return;
+        };
         if !page.visible.get() {
             self.clear_timer(TIMER_LINGER);
             page.requested.set(Some((now, !page.painted.get())));
-            let kept = self.moved_to.get().filter(|at| self.handle.pinned() && self.reachable(*at));
+            let kept = self
+                .moved_to
+                .get()
+                .filter(|at| self.handle.pinned() && self.reachable(*at));
             self.moved_to.set(kept);
             match kept {
                 Some((x, y)) => {
                     // SAFETY: moves our own window.
-                    let _ = unsafe { SetWindowPos(page.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            page.hwnd,
+                            None,
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
                 }
                 None => self.place_panel(&page),
             }
@@ -468,7 +578,9 @@ impl Inner {
     }
 
     fn hide_panel(&self) {
-        let Some(page) = self.page(WindowKind::Panel).filter(|p| p.visible.get()) else { return };
+        let Some(page) = self.page(WindowKind::Panel).filter(|p| p.visible.get()) else {
+            return;
+        };
         self.set_visible(&page, false);
         // SAFETY: hides our own window.
         let _ = unsafe { ShowWindow(page.hwnd, SW_HIDE) };
@@ -478,9 +590,16 @@ impl Inner {
 
     pub fn panel_target(&self) -> Rect {
         let tray = self.tray.rect();
-        let Some((display, scale)) = display_of(tray) else { return Rect::new(0, 0, PANEL_SIZE.0 as i32, PANEL_SIZE.1 as i32) };
+        let Some((display, scale)) = display_of(tray) else {
+            return Rect::new(0, 0, PANEL_SIZE.0 as i32, PANEL_SIZE.1 as i32);
+        };
         let px = |v: f64| (v * scale).round() as i32;
-        panel_bounds(tray, &display, (px(PANEL_SIZE.0), px(PANEL_SIZE.1)), px(PANEL_MARGIN))
+        panel_bounds(
+            tray,
+            &display,
+            (px(PANEL_SIZE.0), px(PANEL_SIZE.1)),
+            px(PANEL_MARGIN),
+        )
     }
 
     fn place_panel(&self, page: &Page) {
@@ -503,17 +622,25 @@ impl Inner {
         // The section becomes part of a URL.
         let section = section.filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
         let existing = self.page(WindowKind::Settings);
-        let Some(page) = self.ensure_page(WindowKind::Settings, section.clone()) else { return };
+        let Some(page) = self.ensure_page(WindowKind::Settings, section.clone()) else {
+            return;
+        };
         match (existing, section) {
             (None, _) => page.requested.set(Some((now, true))),
-            (Some(_), Some(section)) if page.ready.get() => page.signal(json!({ "type": "section", "section": section })),
+            (Some(_), Some(section)) if page.ready.get() => {
+                page.signal(json!({ "type": "section", "section": section }))
+            }
             // Sent when the page starts to listen.
             (Some(_), Some(section)) => drop(page.section.replace(Some(section))),
             (Some(_), None) => {}
         }
         // SAFETY: shows our own window.
         unsafe {
-            let how = if IsIconic(page.hwnd).as_bool() { SW_RESTORE } else { SW_SHOWNOACTIVATE };
+            let how = if IsIconic(page.hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOWNOACTIVATE
+            };
             let _ = ShowWindow(page.hwnd, how);
         }
         self.set_visible(&page, true);
@@ -541,13 +668,25 @@ impl Inner {
 
     fn set_bounds(&self, hwnd: HWND, r: Rect) {
         // SAFETY: moves our own window.
-        if let Err(e) = unsafe { SetWindowPos(hwnd, None, r.x, r.y, r.width, r.height, SWP_NOZORDER | SWP_NOACTIVATE) } {
+        if let Err(e) = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                r.x,
+                r.y,
+                r.width,
+                r.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } {
             tracing::warn!(%e, "could not move a window");
         }
     }
 
     pub fn set_timer(&self, id: usize, after: Duration) {
-        let ms = u32::try_from(after.as_millis()).unwrap_or(USER_TIMER_MAXIMUM).min(USER_TIMER_MAXIMUM);
+        let ms = u32::try_from(after.as_millis())
+            .unwrap_or(USER_TIMER_MAXIMUM)
+            .min(USER_TIMER_MAXIMUM);
         // SAFETY: without a callback the timer posts WM_TIMER to the control window.
         unsafe { SetTimer(Some(self.control), id, ms, None) };
     }

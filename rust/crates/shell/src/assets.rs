@@ -17,7 +17,11 @@ impl Assets for FolderAssets {
     fn read(&self, path: &str) -> Option<Cow<'static, [u8]>> {
         // Page requests end up here: plain names only, nothing that could leave the folder.
         let relative = Path::new(path);
-        if path.contains([':', '\\']) || !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+        if path.contains([':', '\\'])
+            || !relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
             return None;
         }
         std::fs::read(self.0.join(relative)).ok().map(Cow::Owned)
@@ -29,7 +33,10 @@ pub struct EmbeddedAssets(pub &'static [(&'static str, &'static [u8])]);
 
 impl Assets for EmbeddedAssets {
     fn read(&self, path: &str) -> Option<Cow<'static, [u8]>> {
-        self.0.iter().find(|(name, _)| *name == path).map(|(_, bytes)| Cow::Borrowed(*bytes))
+        self.0
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, bytes)| Cow::Borrowed(*bytes))
     }
 }
 
@@ -53,7 +60,14 @@ mod tests {
     fn folder_stays_inside() {
         let assets = FolderAssets(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"));
         assert!(assets.read("assets.rs").is_some());
-        for bad in ["../Cargo.toml", "/assets.rs", "C:/Windows/win.ini", "..\\Cargo.toml", "", "assets.rs:stream"] {
+        for bad in [
+            "../Cargo.toml",
+            "/assets.rs",
+            "C:/Windows/win.ini",
+            "..\\Cargo.toml",
+            "",
+            "assets.rs:stream",
+        ] {
             assert!(assets.read(bad).is_none(), "{bad}");
         }
     }

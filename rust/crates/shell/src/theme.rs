@@ -32,12 +32,20 @@ impl Theme {
             ThemeChoice::Light => false,
             ThemeChoice::System => !uses_light(w!("AppsUseLightTheme")),
         };
-        Self { dark, dark_taskbar: !uses_light(w!("SystemUsesLightTheme")), choice }
+        Self {
+            dark,
+            dark_taskbar: !uses_light(w!("SystemUsesLightTheme")),
+            choice,
+        }
     }
 
     /// Page background of src/ui/app.css, shown until the page has painted.
     pub fn background(&self) -> (u8, u8, u8) {
-        if self.dark { (0x14, 0x1a, 0x3a) } else { (0xec, 0xee, 0xf8) }
+        if self.dark {
+            (0x14, 0x1a, 0x3a)
+        } else {
+            (0xec, 0xee, 0xf8)
+        }
     }
 
     pub fn background_colorref(&self) -> COLORREF {
@@ -49,7 +57,14 @@ impl Theme {
         let dark = BOOL::from(self.dark);
         // Only the colour of the title bar; nothing depends on it.
         // SAFETY: the attribute takes a BOOL, and size and pointer match it.
-        let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of::<BOOL>() as u32) };
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark).cast(),
+                size_of::<BOOL>() as u32,
+            )
+        };
     }
 
     /// Native menus have no documented dark mode. These uxtheme ordinals are the ones File Explorer
@@ -69,7 +84,10 @@ impl Theme {
         // SAFETY: an ordinal is passed as a pointer below 0x10000, and the signatures match the
         // functions at these ordinals on every Windows version that runs the WebView2 runtime.
         unsafe {
-            let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+            let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            else {
+                return;
+            };
             let ordinal = |n: usize| GetProcAddress(uxtheme, PCSTR(n as *const u8));
             if let (Some(set), Some(flush)) = (ordinal(135), ordinal(136)) {
                 std::mem::transmute::<Found, SetPreferredAppMode>(set)(mode);

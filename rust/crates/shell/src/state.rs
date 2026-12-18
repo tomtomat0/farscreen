@@ -94,7 +94,10 @@ impl TrayState {
     }
 
     pub fn receiver_name(&self, id: &str) -> &str {
-        self.receivers.iter().find(|r| r.id == id).map_or("a device", |r| &r.name)
+        self.receivers
+            .iter()
+            .find(|r| r.id == id)
+            .map_or("a device", |r| &r.name)
     }
 
     /// Sessions that are sending or trying to.
@@ -110,21 +113,42 @@ impl TrayState {
                 .items
                 .iter()
                 .find(|i| Some(&i.id) == self.queue.current_id.as_ref())
-                .map_or("files", |i| if i.title.is_empty() { &i.name } else { &i.title }),
+                .map_or("files", |i| {
+                    if i.title.is_empty() {
+                        &i.name
+                    } else {
+                        &i.title
+                    }
+                }),
             kind => self
                 .sources
                 .iter()
                 .find(|s| s.source_id == source.source_id)
-                .map_or(if kind == "display" { "a screen" } else { "a window" }, |s| &s.name),
+                .map_or(
+                    if kind == "display" {
+                        "a screen"
+                    } else {
+                        "a window"
+                    },
+                    |s| &s.name,
+                ),
         }
     }
 
     pub fn tooltip(&self) -> String {
         let live: Vec<_> = self.live_sessions().collect();
-        let Some(first) = live.first() else { return "Farscreen".into() };
-        let names: Vec<_> = live.iter().map(|s| cut(self.receiver_name(&s.receiver_id), 40)).collect();
+        let Some(first) = live.first() else {
+            return "Farscreen".into();
+        };
+        let names: Vec<_> = live
+            .iter()
+            .map(|s| cut(self.receiver_name(&s.receiver_id), 40))
+            .collect();
         let what = cut(self.source_name(&first.source), 40);
-        cut(&format!("Farscreen: sending {what} to {}", list_names(&names)), TOOLTIP_MAX)
+        cut(
+            &format!("Farscreen: sending {what} to {}", list_names(&names)),
+            TOOLTIP_MAX,
+        )
     }
 }
 
@@ -164,14 +188,28 @@ pub(crate) mod tests {
             online,
             auth: "none".into(),
         };
-        let display = TraySource { kind: "display".into(), source_id: "screen:0:0".into() };
+        let display = TraySource {
+            kind: "display".into(),
+            source_id: "screen:0:0".into(),
+        };
         TrayState {
-            sources: vec![NamedSource { source_id: "screen:0:0".into(), name: "Display 1".into() }],
+            sources: vec![NamedSource {
+                source_id: "screen:0:0".into(),
+                name: "Display 1".into(),
+            }],
             selected_source: Some(display.clone()),
-            receivers: vec![receiver("b", "R&B speaker", true), receiver("a", "Living room", true), receiver("c", "Old box", false)],
+            receivers: vec![
+                receiver("b", "R&B speaker", true),
+                receiver("a", "Living room", true),
+                receiver("c", "Old box", false),
+            ],
             sessions: sessions
                 .iter()
-                .map(|id| TraySession { receiver_id: (*id).into(), source: display.clone(), state: "active".into() })
+                .map(|id| TraySession {
+                    receiver_id: (*id).into(),
+                    source: display.clone(),
+                    state: "active".into(),
+                })
                 .collect(),
             ..Default::default()
         }
@@ -180,17 +218,25 @@ pub(crate) mod tests {
     #[test]
     fn tooltip_stays_within_the_windows_limit() {
         assert_eq!(sample(&[]).tooltip(), "Farscreen");
-        assert_eq!(sample(&["a"]).tooltip(), "Farscreen: sending Display 1 to Living room");
+        assert_eq!(
+            sample(&["a"]).tooltip(),
+            "Farscreen: sending Display 1 to Living room"
+        );
         let mut many = sample(&["a"; 9]);
         many.receivers[1].name = "Receiver 🎵 with a rather long name, number 🎵🎵🎵🎵".into();
         let tip = many.tooltip();
         assert!(tip.encode_utf16().count() <= 127 && tip.ends_with('…'));
-        assert_eq!(list_names(&["a".into(), "b".into(), "c".into()]), "a, b and c");
+        assert_eq!(
+            list_names(&["a".into(), "b".into(), "c".into()]),
+            "a, b and c"
+        );
     }
 
     #[test]
     fn reads_a_partial_state() {
-        let s = TrayState::from_json(r#"{"settings":{"theme":"dark","fps":30},"selectedSource":null,"update":{"status":"idle"}}"#);
+        let s = TrayState::from_json(
+            r#"{"settings":{"theme":"dark","fps":30},"selectedSource":null,"update":{"status":"idle"}}"#,
+        );
         assert_eq!(s.map(|s| s.settings.theme).ok(), Some(ThemeChoice::Dark));
         let s = TrayState::from_json(r#"{"settings":{"theme":"purple"}}"#);
         assert_eq!(s.map(|s| s.settings.theme).ok(), Some(ThemeChoice::System));

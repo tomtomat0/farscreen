@@ -31,11 +31,18 @@ pub struct CommandResult {
 
 impl CommandResult {
     pub fn ok() -> Self {
-        Self { ok: true, ..Self::default() }
+        Self {
+            ok: true,
+            ..Self::default()
+        }
     }
 
     pub fn failed(code: &str, error: impl Into<String>) -> Self {
-        Self { ok: false, error: Some(error.into()), error_code: Some(code.to_owned()) }
+        Self {
+            ok: false,
+            error: Some(error.into()),
+            error_code: Some(code.to_owned()),
+        }
     }
 }
 
@@ -48,14 +55,34 @@ pub(crate) enum Request {
     TogglePanel,
     HidePanel,
     OpenSettings(Option<String>),
-    SetPinned { pinned: bool, remember: bool },
+    SetPinned {
+        pinned: bool,
+        remember: bool,
+    },
     Focus(WindowKind),
-    Answer { window: WindowKind, page: u64, id: u64, result: CommandResult },
-    PageFailed { window: WindowKind, page: u64, error: ShellError, browser_gone: bool },
-    BrowserGone { run: u64 },
+    Answer {
+        window: WindowKind,
+        page: u64,
+        id: u64,
+        result: CommandResult,
+    },
+    PageFailed {
+        window: WindowKind,
+        page: u64,
+        error: ShellError,
+        browser_gone: bool,
+    },
+    BrowserGone {
+        run: u64,
+    },
     Quit,
     #[cfg(feature = "testing")]
-    DevTools { window: WindowKind, method: String, params: String, done: DevToolsDone },
+    DevTools {
+        window: WindowKind,
+        method: String,
+        params: String,
+        done: DevToolsDone,
+    },
 }
 
 #[derive(Default)]
@@ -165,7 +192,13 @@ impl ShellHandle {
     /// The same for work that brings up a prompt of its own (the UAC prompt of an elevated helper).
     /// Only the panel gets the focus back, and only when it had it.
     pub fn system_prompt(&self) -> DialogGuard {
-        DialogGuard::new(self.clone(), self.0.panel_active.load(SeqCst).then_some(WindowKind::Panel))
+        DialogGuard::new(
+            self.clone(),
+            self.0
+                .panel_active
+                .load(SeqCst)
+                .then_some(WindowKind::Panel),
+        )
     }
 
     /// Runs the commands that only concern windows; `None` for any other command.
@@ -173,7 +206,9 @@ impl ShellHandle {
         match command["type"].as_str()? {
             "app.hidePanel" => self.hide_panel(),
             "app.setPanelPinned" => self.set_pinned(command["pinned"] == true, true),
-            "app.openSettings" => self.open_settings(command["section"].as_str().map(str::to_owned)),
+            "app.openSettings" => {
+                self.open_settings(command["section"].as_str().map(str::to_owned))
+            }
             _ => return None,
         }
         Some(CommandResult::ok())
@@ -185,8 +220,19 @@ impl ShellHandle {
     }
 
     #[cfg(feature = "testing")]
-    pub fn devtools(&self, window: WindowKind, method: &str, params: &str, done: impl FnOnce(Result<String, String>) + Send + 'static) {
-        self.0.push(Request::DevTools { window, method: method.into(), params: params.into(), done: Box::new(done) });
+    pub fn devtools(
+        &self,
+        window: WindowKind,
+        method: &str,
+        params: &str,
+        done: impl FnOnce(Result<String, String>) + Send + 'static,
+    ) {
+        self.0.push(Request::DevTools {
+            window,
+            method: method.into(),
+            params: params.into(),
+            done: Box::new(done),
+        });
     }
 }
 
@@ -229,7 +275,12 @@ struct ReplyTo {
 
 impl Reply {
     pub(crate) fn to(shell: ShellHandle, window: WindowKind, page: u64, id: u64) -> Self {
-        Self(Some(ReplyTo { shell, window, page, id }))
+        Self(Some(ReplyTo {
+            shell,
+            window,
+            page,
+            id,
+        }))
     }
 
     /// For commands nobody waits for.
@@ -242,8 +293,19 @@ impl Reply {
     }
 
     fn answer(&mut self, result: CommandResult) {
-        if let Some(ReplyTo { shell, window, page, id }) = self.0.take() {
-            shell.0.push(Request::Answer { window, page, id, result });
+        if let Some(ReplyTo {
+            shell,
+            window,
+            page,
+            id,
+        }) = self.0.take()
+        {
+            shell.0.push(Request::Answer {
+                window,
+                page,
+                id,
+                result,
+            });
         }
     }
 }
@@ -287,7 +349,8 @@ mod tests {
 
     #[test]
     fn result_matches_the_interface() {
-        let json = serde_json::to_string(&CommandResult::failed("invalid", "No.")).unwrap_or_default();
+        let json =
+            serde_json::to_string(&CommandResult::failed("invalid", "No.")).unwrap_or_default();
         assert_eq!(json, r#"{"ok":false,"error":"No.","errorCode":"invalid"}"#);
     }
 }

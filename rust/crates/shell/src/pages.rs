@@ -9,7 +9,10 @@ use std::{
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, ICoreWebView2Controller, ICoreWebView2Environment};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, ICoreWebView2Controller,
+    ICoreWebView2Environment,
+};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, RECT, WPARAM},
@@ -106,7 +109,11 @@ enum Message {
 impl Inner {
     // -- windows --------------------------------------------------------------------------------
 
-    pub fn ensure_page(self: &Rc<Self>, kind: WindowKind, section: Option<String>) -> Option<Rc<Page>> {
+    pub fn ensure_page(
+        self: &Rc<Self>,
+        kind: WindowKind,
+        section: Option<String>,
+    ) -> Option<Rc<Page>> {
         if self.quitting.get() {
             return None;
         }
@@ -144,20 +151,46 @@ impl Inner {
     fn create_window(&self, kind: WindowKind) -> Result<(HWND, Option<Icon>)> {
         let panel = kind == WindowKind::Panel;
         let (title, style, ex_style, at) = if panel {
-            (w!("Farscreen"), WS_POPUP | WS_CLIPCHILDREN, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, self.panel_target())
+            (
+                w!("Farscreen"),
+                WS_POPUP | WS_CLIPCHILDREN,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                self.panel_target(),
+            )
         } else {
-            let (display, scale) = display_of(self.tray.rect()).ok_or_else(windows::core::Error::from_thread)?;
+            let (display, scale) =
+                display_of(self.tray.rect()).ok_or_else(windows::core::Error::from_thread)?;
             let area = display.work_area;
             let width = ((SETTINGS_SIZE.0 * scale).round() as i32).min(area.width);
             let height = ((SETTINGS_SIZE.1 * scale).round() as i32).min(area.height);
-            let at = Rect::new(area.x + (area.width - width) / 2, area.y + (area.height - height) / 2, width, height);
-            (w!("Farscreen settings"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, WINDOW_EX_STYLE(0), at)
+            let at = Rect::new(
+                area.x + (area.width - width) / 2,
+                area.y + (area.height - height) / 2,
+                width,
+                height,
+            );
+            (
+                w!("Farscreen settings"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                WINDOW_EX_STYLE(0),
+                at,
+            )
         };
         // SAFETY: class and title outlive the call.
         let hwnd = unsafe {
             CreateWindowExW(
-                ex_style, PCWSTR(self.page_class.as_ptr()), title, style,
-                at.x, at.y, at.width, at.height, None, None, Some(instance()?), None,
+                ex_style,
+                PCWSTR(self.page_class.as_ptr()),
+                title,
+                style,
+                at.x,
+                at.y,
+                at.width,
+                at.height,
+                None,
+                None,
+                Some(instance()?),
+                None,
             )?
         };
         self.theme.get().apply_to_frame(hwnd);
@@ -165,14 +198,31 @@ impl Inner {
             // Windows 11 rounds the corners, children included, and adds the shadow. Windows 10 refuses.
             let round = DWMWCP_ROUND;
             // SAFETY: size and pointer match the attribute, a 32-bit enum.
-            let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), size_of_val(&round) as u32) };
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const round).cast(),
+                    size_of_val(&round) as u32,
+                )
+            };
             return Ok((hwnd, None));
         }
-        let icon = self.assets.read(WINDOW_ICON).and_then(|bytes| Icon::from_ico(WINDOW_ICON, &bytes, 48).ok());
+        let icon = self
+            .assets
+            .read(WINDOW_ICON)
+            .and_then(|bytes| Icon::from_ico(WINDOW_ICON, &bytes, 48).ok());
         if let Some(icon) = &icon {
             for size in [ICON_BIG, ICON_SMALL] {
                 // SAFETY: the page keeps the icon as long as the window.
-                unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(size as usize)), Some(LPARAM(icon.handle().0 as isize))) };
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(size as usize)),
+                        Some(LPARAM(icon.handle().0 as isize)),
+                    )
+                };
             }
         }
         Ok((hwnd, icon))
@@ -180,7 +230,9 @@ impl Inner {
 
     /// Closes window and page, and the browser after the last one.
     pub fn close_page(&self, kind: WindowKind) {
-        let Some(page) = self.pages[kind as usize].take() else { return };
+        let Some(page) = self.pages[kind as usize].take() else {
+            return;
+        };
         self.handle.0.windows[kind as usize].store(0, SeqCst);
         let was_visible = page.visible.replace(false);
         // A caller may still hold the page, so do not wait for its drop.
@@ -197,7 +249,11 @@ impl Inner {
         }
         // The page can no longer say that it stopped showing the pairing code: code entry must not
         // stay open for it.
-        self.handler.command(kind.into(), json!({ "type": "remote.setCodeEntryOpen", "open": false }), Reply::ignored());
+        self.handler.command(
+            kind.into(),
+            json!({ "type": "remote.setCodeEntryOpen", "open": false }),
+            Reply::ignored(),
+        );
         if was_visible && kind == WindowKind::Panel {
             self.handler.event(ShellEvent::PanelVisible(false));
         }
@@ -207,7 +263,11 @@ impl Inner {
 
     /// Gives every window without a page its page, starting the browser first when needed.
     pub fn start_views(self: &Rc<Self>) {
-        let waiting: Vec<_> = self.open_pages().into_iter().filter(|p| p.view().is_none() && !p.starting.get()).collect();
+        let waiting: Vec<_> = self
+            .open_pages()
+            .into_iter()
+            .filter(|p| p.view().is_none() && !p.starting.get())
+            .collect();
         if waiting.is_empty() {
             return;
         }
@@ -216,7 +276,9 @@ impl Inner {
             Browser::None => None,
             Browser::Ready(environment) => Some(environment.clone()),
         };
-        let Some(environment) = environment else { return self.start_browser() };
+        let Some(environment) = environment else {
+            return self.start_browser();
+        };
         for page in waiting {
             page.starting.set(true);
             let (kind, id) = (page.kind, page.id);
@@ -236,11 +298,12 @@ impl Inner {
         let run = self.browser_run.get() + 1;
         self.browser_run.set(run);
         self.browser.replace(Browser::Starting);
-        let started = webview::create_environment(&self.data_folder, &self.switches, move |result| {
-            if let Some(shell) = current() {
-                shell.browser_started(run, result);
-            }
-        });
+        let started =
+            webview::create_environment(&self.data_folder, &self.switches, move |result| {
+                if let Some(shell) = current() {
+                    shell.browser_started(run, result);
+                }
+            });
         if let Err(e) = started {
             self.views_failed(e);
         }
@@ -252,7 +315,9 @@ impl Inner {
         }
         let handle = self.handle.clone();
         let ready = result.and_then(|environment| {
-            webview::on_browser_exit(&environment, move || handle.0.push(Request::BrowserGone { run }))?;
+            webview::on_browser_exit(&environment, move || {
+                handle.0.push(Request::BrowserGone { run })
+            })?;
             Ok(environment)
         });
         match ready {
@@ -293,7 +358,12 @@ impl Inner {
         }
     }
 
-    fn set_up_view(&self, page: &Page, environment: &ICoreWebView2Environment, controller: ICoreWebView2Controller) -> WinResult<Rc<WebView>> {
+    fn set_up_view(
+        &self,
+        page: &Page,
+        environment: &ICoreWebView2Environment,
+        controller: ICoreWebView2Controller,
+    ) -> WinResult<Rc<WebView>> {
         let (window, id) = (page.kind, page.id);
         let handle = self.handle.clone();
         let event = move |event| match event {
@@ -304,14 +374,32 @@ impl Inner {
             }
             // Not handled here: a page must not be closed from inside its own event.
             PageEvent::Failed { kind } => {
-                let browser_gone = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0;
-                handle.0.push(Request::PageFailed { window, page: id, error: ShellError::PageStopped(kind), browser_gone });
+                let browser_gone =
+                    kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0;
+                handle.0.push(Request::PageFailed {
+                    window,
+                    page: id,
+                    error: ShellError::PageStopped(kind),
+                    browser_gone,
+                });
             }
             PageEvent::NotLoaded { status } => {
-                handle.0.push(Request::PageFailed { window, page: id, error: ShellError::PageNotLoaded(status), browser_gone: false });
+                handle.0.push(Request::PageFailed {
+                    window,
+                    page: id,
+                    error: ShellError::PageNotLoaded(status),
+                    browser_gone: false,
+                });
             }
         };
-        let view = WebView::new(environment, controller, self.assets.clone(), &self.theme.get(), self.dev, event)?;
+        let view = WebView::new(
+            environment,
+            controller,
+            self.assets.clone(),
+            &self.theme.get(),
+            self.dev,
+            event,
+        )?;
         let mut area = RECT::default();
         // SAFETY: `area` outlives the call.
         unsafe { GetClientRect(page.hwnd, &mut area)? };
@@ -328,7 +416,11 @@ impl Inner {
     /// Tries once more with a new browser, for example when the last one was just shutting down.
     fn views_failed(self: &Rc<Self>, error: ShellError) {
         self.browser.replace(Browser::None);
-        let waiting: Vec<_> = self.open_pages().into_iter().filter(|p| p.view().is_none()).collect();
+        let waiting: Vec<_> = self
+            .open_pages()
+            .into_iter()
+            .filter(|p| p.view().is_none())
+            .collect();
         if waiting.iter().any(|p| p.failed_before.get()) {
             self.problem(error);
             waiting.iter().for_each(|p| self.close_page(p.kind));
@@ -347,18 +439,27 @@ impl Inner {
         if self.open_pages().is_empty()
             && let Browser::Ready(environment) = self.browser.replace(Browser::None)
         {
-            self.leaving.borrow_mut().push(Leaving { run: self.browser_run.get(), since: Instant::now(), _environment: environment });
+            self.leaving.borrow_mut().push(Leaving {
+                run: self.browser_run.get(),
+                since: Instant::now(),
+                _environment: environment,
+            });
         }
     }
 
     // -- messages from the pages ----------------------------------------------------------------
 
     fn page_says(self: &Rc<Self>, kind: WindowKind, id: u64, json: &str, files: Vec<String>) {
-        let Some(page) = self.page(kind).filter(|p| p.id == id) else { return };
+        let Some(page) = self.page(kind).filter(|p| p.id == id) else {
+            return;
+        };
         match serde_json::from_str(json) {
             Ok(Message::State { id }) => {
                 let first = !page.ready.replace(true);
-                page.send(&format!(r#"{{"t":"answer","id":{id},"v":{}}}"#, self.handler.snapshot()));
+                page.send(&format!(
+                    r#"{{"t":"answer","id":{id},"v":{}}}"#,
+                    self.handler.snapshot()
+                ));
                 if first && let Some(section) = page.section.take() {
                     page.signal(json!({ "type": "section", "section": section }));
                 }
@@ -367,9 +468,15 @@ impl Inner {
                 }
             }
             Ok(Message::Command { id: call, command }) => {
-                self.handler.command(kind.into(), command, Reply::to(self.handle.clone(), kind, id, call));
+                self.handler.command(
+                    kind.into(),
+                    command,
+                    Reply::to(self.handle.clone(), kind, id, call),
+                );
             }
-            Ok(Message::Drop { id }) => page.send(&json!({ "t": "answer", "id": id, "v": files }).to_string()),
+            Ok(Message::Drop { id }) => {
+                page.send(&json!({ "t": "answer", "id": id, "v": files }).to_string())
+            }
             Ok(Message::Painted) => {
                 if !page.painted.replace(true)
                     && let Some(view) = page.view()
@@ -377,7 +484,11 @@ impl Inner {
                     view.reveal();
                 }
                 if let Some((since, cold)) = page.requested.take() {
-                    self.handler.event(ShellEvent::Painted { window: kind, after: since.elapsed(), cold });
+                    self.handler.event(ShellEvent::Painted {
+                        window: kind,
+                        after: since.elapsed(),
+                        cold,
+                    });
                 }
             }
             Err(e) => tracing::warn!(%e, "ignored a message from a page"),
