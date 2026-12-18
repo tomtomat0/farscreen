@@ -269,6 +269,8 @@ export interface Settings {
   /** Keep 5.1 surround tracks untouched when a receiver can take them. */
   surroundPassthrough: boolean
   launchAtLogin: boolean
+  /** Look for new versions on GitHub and download them in the background. */
+  autoUpdate: boolean
   /** Stay available from the tray when the panel is closed. */
   showNotifications: boolean
   keepAwake: boolean
@@ -302,6 +304,7 @@ export const DEFAULT_SETTINGS: Settings = {
   convertUnsupportedMedia: true,
   surroundPassthrough: true,
   launchAtLogin: false,
+  autoUpdate: true,
   showNotifications: true,
   keepAwake: true,
   remoteEnabled: true,
@@ -419,6 +422,24 @@ export interface AppState {
   scanning: boolean
   /** The tray panel stays open when it loses focus. */
   panelPinned?: boolean
+  /** Updates from GitHub releases. Absent in older states and test fixtures. */
+  update?: UpdateInfo
+}
+
+/**
+ * unavailable: this copy cannot update itself (not installed with the installer).
+ * downloading: `version` is on its way; ready: `version` installs when Farscreen quits.
+ */
+export type UpdateStatus = 'unavailable' | 'idle' | 'checking' | 'downloading' | 'ready' | 'error'
+
+export interface UpdateInfo {
+  status: UpdateStatus
+  version?: string
+  /** 0–100 while downloading. */
+  percent?: number
+  /** Last time a check finished. */
+  checkedAt?: number
+  error?: string
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -9,7 +9,7 @@ import {
   describeReceiver, describeSession, effectiveSource, findCapture, fitFor, groupReceivers, isSending, playOnDrop, sourcePhrase, targetPhrase,
 } from './logic.ts'
 import { Player, QueueSheet } from './media.tsx'
-import { FirewallWarning, Icon, IconButton, Mark, receiverIcon, Slider, Thumb, useApp } from './parts.tsx'
+import { FirewallWarning, UpdateReady, Icon, IconButton, Mark, receiverIcon, Slider, Thumb, useApp } from './parts.tsx'
 import { AddDeviceSheet, AuthDialog, RemoteSheet, SourceSheet } from './sheets.tsx'
 
 type Page = 'source' | 'queue' | 'add' | 'remote'
@@ -259,6 +259,7 @@ export function Notices(): JSX.Element {
   return (
     <div class="notices" aria-live="polite">
       <FirewallWarning />
+      <UpdateReady />
       {state.notices.map(n => {
         const from = n.receiverId ? state.receivers.find(r => r.id === n.receiverId)?.name : undefined
         return (

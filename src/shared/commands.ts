@@ -70,6 +70,10 @@ export type Command =
   /** Keep the panel open when it loses focus (needed to drag files in from Explorer). Desktop windows only. */
   | { type: 'app.setPanelPinned'; pinned: boolean }
   | { type: 'app.quit' }
+  /** Look for a new version now. */
+  | { type: 'app.checkForUpdates' }
+  /** Quit, install the downloaded update and open Farscreen again. */
+  | { type: 'app.installUpdate' }
 
   // ---- virtual display (extended desktop) -----------------------------------------------------
   | { type: 'virtualDisplay.enable' }

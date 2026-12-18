@@ -339,6 +339,44 @@ function FirewallStatus(): JSX.Element {
   return showReachable(state.server) ? <p class="muted">Other devices can reach Farscreen as far as it can tell.</p> : <></>
 }
 
+const REPO_URL = 'https://github.com/tomtomat0/farscreen'
+
+function Updates(): JSX.Element {
+  const { state, run } = useApp()
+  const update = state.update ?? { status: 'unavailable' }
+  if (update.status === 'unavailable') {
+    return (
+      <Row name="Updates" help="This copy cannot update itself. Install Farscreen with the installer from GitHub to get new versions automatically.">
+        <HelpLink url={`${REPO_URL}/releases`}>Releases</HelpLink>
+      </Row>
+    )
+  }
+  const checked = update.checkedAt ? new Date(update.checkedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : null
+  const help =
+    update.status === 'checking' ? 'Looking for a new version…'
+    : update.status === 'downloading' ? `Downloading Farscreen ${update.version}… ${update.percent ?? 0}%`
+    : update.status === 'ready' ? `Farscreen ${update.version} is ready. It installs when you quit Farscreen.`
+    : update.status === 'error' ? update.error
+    : checked ? `Farscreen is up to date. Last checked ${checked}.` : 'Farscreen looks for new versions on GitHub.'
+  return (
+    <>
+      <Row name="Updates" help={help}>
+        {update.status === 'ready' ? (
+          <button type="button" class="button" onClick={() => void run({ type: 'app.installUpdate' })}>Restart to update</button>
+        ) : (
+          <button
+            type="button" class="button" disabled={update.status === 'checking' || update.status === 'downloading'}
+            onClick={() => void run({ type: 'app.checkForUpdates' })}
+          >
+            Check now
+          </button>
+        )}
+      </Row>
+      <Toggle setting="autoUpdate" name="Download updates automatically" help="New versions download in the background and install when you quit Farscreen." />
+    </>
+  )
+}
+
 function About(): JSX.Element {
   const { state, run } = useApp()
   const [asking, setAsking] = useState(false)
@@ -346,6 +384,10 @@ function About(): JSX.Element {
     <>
       <p>Farscreen {state.appVersion}</p>
       <p class="muted">Your screen, sound and files go straight to the devices in your network.</p>
+      <Updates />
+      <Row name="Source code" help="Farscreen is free software under the GNU General Public License, version 3 or later.">
+        <HelpLink url={REPO_URL}>Open on GitHub</HelpLink>
+      </Row>
       <Row name="Reset all settings" help="Paired and saved devices, the network port, the phone remote switch and starting at sign-in are kept.">
         {asking ? (
           <div class="field-row">

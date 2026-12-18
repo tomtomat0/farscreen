@@ -45,6 +45,7 @@
  *   remote   : remote.resetPairing, remote.setCodeEntryOpen
  *   shell    : settings.update, settings.reset, notice.dismiss, media.browse, app.openSettings,
  *              app.openReceiverPage, app.openExternal, app.hidePanel, app.quit
+ *   updater  : app.checkForUpdates, app.installUpdate  (src/main/shell/updater.ts, registered in main.ts)
  *
  * AppState slice ownership (who calls state.provide for what)
  *   shell    : appVersion, platform, settings, notices, server, remotes, scanning (reads the services)
@@ -53,6 +54,7 @@
  *   discovery: receivers
  *   platform : virtualDisplay
  *   media    : tools
+ *   updater  : update
  */
 import type {
   AppInfo, CommandBus, DiscoveryService, DriverRegistry, EngineClient, HttpService, LiveStreamService, Logger,

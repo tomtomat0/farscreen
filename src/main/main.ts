@@ -3,6 +3,7 @@
  * needs another one comes after it), starts them and takes them down in an orderly way.
  */
 import { app, dialog, powerMonitor } from 'electron'
+import { autoUpdater } from 'electron-updater'
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { FarscreenError, errorMessage } from '../shared/model.ts'
@@ -30,6 +31,8 @@ import { createSessionManager } from './sessions/index.ts'
 import { buildServerInfo, holdDuringElevation, runSteps, shareWatching } from './shell/helpers.ts'
 import { APP_USER_MODEL_ID, DesktopShell } from './shell/index.ts'
 import { createStore } from './shell/store.ts'
+import { createUpdater } from './shell/updater.ts'
+import type { UpdaterBackend } from './shell/updater.ts'
 import { createLiveStreamService } from './streams/index.ts'
 
 const POLL_MS = 1000
@@ -42,6 +45,14 @@ const distDir = resolve(__dirname, '..')
 interface Running {
   show(): void
   shutdown(): Promise<void>
+  /** After shutdown: starts the installer of a downloaded update. True when it did. */
+  finishQuit(): boolean
+}
+
+/** Only copies installed with the installer can update themselves (the portable build cannot). */
+function updaterBackend(): UpdaterBackend | null {
+  if (!app.isPackaged || process.platform !== 'win32' || process.env.PORTABLE_EXECUTABLE_DIR) return null
+  return autoUpdater as unknown as UpdaterBackend
 }
 
 function compose(log: Logger): Running {
@@ -104,6 +115,17 @@ function compose(log: Logger): Running {
   const media = createMediaLibrary({ ...base, http })
   const sessions = createSessionManager({ ...base, net, http, engine, sources: watchView(), registry, drivers, live, media })
   const remote = createRemoteService({ ...base, net, http, hub, engine, sources: watchView() })
+  const updater = createUpdater({
+    log,
+    store,
+    notices,
+    onChange: () => state.invalidate(),
+    version: info.version,
+    backend: updaterBackend(),
+    quit: () => app.quit(),
+  })
+  bus.register('app.checkForUpdates', () => updater.check(true))
+  bus.register('app.installUpdate', () => updater.restartToUpdate())
 
   // ---- firewall --------------------------------------------------------------------------------
   let firewallBlocked = false
@@ -142,6 +164,7 @@ function compose(log: Logger): Running {
   state.provide('server', serverInfo)
   state.provide('remotes', () => remote.connected)
   state.provide('scanning', () => discovery.scanning)
+  state.provide('update', () => updater.info)
 
   // ---- desktop shell -----------------------------------------------------------------------------
   const desktop = new DesktopShell({
@@ -267,6 +290,7 @@ function compose(log: Logger): Running {
         { name: 'server', ms: 1500, run: () => http.stop() },
         { name: 'engine', ms: 500, run: () => engine.dispose() },
         { name: 'platform', ms: 500, run: () => platform.dispose() },
+        { name: 'updates', ms: 100, run: () => updater.dispose() },
         { name: 'notices', ms: 100, run: () => notices.dispose() },
         { name: 'state', ms: 100, run: () => state.dispose() },
         { name: 'store', ms: 1000, run: () => store.flush() },
@@ -276,7 +300,7 @@ function compose(log: Logger): Running {
     return stopping
   }
 
-  return { show: () => desktop.showPanel(), shutdown }
+  return { show: () => desktop.showPanel(), shutdown, finishQuit: () => updater.finishQuit() }
 }
 
 function main(): void {
@@ -322,9 +346,12 @@ function main(): void {
   app.on('before-quit', event => {
     if (finished || !running) return
     event.preventDefault()
-    void running.shutdown().finally(() => {
+    const current = running
+    void current.shutdown().finally(() => {
       finished = true
-      app.exit(0)
+      // The installer is started detached; a short pause lets a failed start fall back (elevation).
+      if (current.finishQuit()) setTimeout(() => app.exit(0), 500)
+      else app.exit(0)
     })
   })
   process.on('SIGINT', () => app.quit())

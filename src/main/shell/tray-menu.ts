@@ -44,9 +44,11 @@ export function trayMenu(state: AppState): TrayItem[] {
         }
       : { type: 'item', label: 'No devices found yet', enabled: false },
   )
+  items.push({ type: 'item', label: 'Choose files…', command: { type: 'media.browse' } }, { type: 'separator' })
+  if (state.update?.status === 'ready') {
+    items.push({ type: 'item', label: label(`Restart to update to ${state.update.version ?? 'the new version'}`), command: { type: 'app.installUpdate' } })
+  }
   items.push(
-    { type: 'item', label: 'Choose files…', command: { type: 'media.browse' } },
-    { type: 'separator' },
     { type: 'item', label: 'Settings', command: { type: 'app.openSettings' } },
     { type: 'item', label: 'Quit Farscreen', command: { type: 'app.quit' } },
   )

@@ -33,7 +33,8 @@ const targets = [
     format: 'cjs',
     target: 'node22',
     outExtension: { '.js': '.cjs' },
-    external: ['electron', 'bufferutil', 'utf-8-validate'],
+    // electron-updater ships in node_modules (installed by electron-builder), not in the bundle.
+    external: ['electron', 'electron-updater', 'bufferutil', 'utf-8-validate'],
   },
   {
     // Sandboxed preload scripts: may only require('electron').

@@ -58,6 +58,7 @@ const CHECKS: { [K in keyof Settings]: Check<Settings[K]> } = {
   convertUnsupportedMedia: bool,
   surroundPassthrough: bool,
   launchAtLogin: bool,
+  autoUpdate: bool,
   showNotifications: bool,
   keepAwake: bool,
   remoteEnabled: bool,

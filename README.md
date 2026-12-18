@@ -18,7 +18,9 @@ Send your Windows screen, a single window, your computer's sound or a media file
 
 ## Install
 
-Download `Farscreen-win32-x64-<version>.zip` from [Releases](../../releases), unzip it anywhere and run `Farscreen.exe`. Windows may warn that the app is unsigned; choose **More info → Run anyway**.
+Download `Farscreen-Setup-<version>.exe` from [Releases](../../releases) and run it. It installs for your Windows account only, so it needs no administrator rights, and adds Farscreen to the Start menu. Windows may warn that the installer is unsigned; choose **More info → Run anyway**.
+
+Farscreen keeps itself up to date: new releases download in the background and install the next time you quit Farscreen, or straight away with **Restart to update** in the panel. You can turn this off, or check by hand, in Settings → About.
 
 Optional: install ffmpeg for file conversion, for example with `winget install Gyan.FFmpeg`. Farscreen finds it on its own.
 
@@ -26,15 +28,25 @@ Windows Firewall will ask whether Farscreen may use the network. Allow private n
 
 ## Build from source
 
-Requires Node.js 24 or later.
+Requires Node.js 26 or later.
 
 ```powershell
 npm install
 npm start          # build and run
 npm test           # run the test suite
 npm run typecheck
-npm run package    # build a portable Windows folder in out/
+npm run package    # build the installer into out/
 ```
+
+The installer build fails if the project folder's path is very long (NSIS cannot open files with paths over 260 characters); build from a short path such as `C:\dev\farscreen`.
+
+## Releasing
+
+1. Set the new version in `package.json` (alpha and beta versions such as `0.2.0-beta.1` are published as pre-releases).
+2. Commit, then tag and push: `git tag v0.2.0-beta.1` and `git push origin main --tags`.
+3. The **Release** workflow tests, builds and publishes the installer with its update files. Installed copies pick it up within a few hours.
+
+Installed copies only update from releases that contain the `.yml` update file, so publish through the workflow (or `npm run release` with `GH_TOKEN` set, plus `EP_PRE_RELEASE=true` for a pre-release), not by uploading an installer by hand.
 
 ## Known limits
 

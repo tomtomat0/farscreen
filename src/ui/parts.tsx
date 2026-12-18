@@ -331,6 +331,25 @@ export function HelpLink({ url, children }: { url: string; children: ComponentCh
 
 export const FIREWALL_HELP = 'https://support.microsoft.com/en-us/search/results?query=allow+an+app+through+windows+firewall'
 
+/** Shown once a new version has downloaded. */
+export function UpdateReady(): JSX.Element | null {
+  const { state, run } = useApp()
+  const update = state.update
+  if (update?.status !== 'ready') return null
+  return (
+    <div class="notice info" role="status">
+      <Icon name="info" />
+      <div>
+        <p>
+          <strong>Farscreen {update.version} is ready.</strong> It installs when you quit Farscreen
+          {state.sessions.length > 0 ? ', or now, which stops sending for a moment.' : '.'}
+        </p>
+        <button type="button" class="link" onClick={() => void run({ type: 'app.installUpdate' })}>Restart to update</button>
+      </div>
+    </div>
+  )
+}
+
 export function FirewallWarning(): JSX.Element | null {
   const { state } = useApp()
   if (!state.server.firewallBlocked) return null

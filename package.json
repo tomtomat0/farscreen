@@ -1,7 +1,7 @@
 {
   "name": "farscreen",
   "productName": "Farscreen",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Mirror a screen or window and stream media files to TVs, speakers and browsers on your network.",
   "license": "GPL-3.0-or-later",
   "private": true,
@@ -14,17 +14,76 @@
     "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
     "start": "npm run build && electron .",
     "dev": "npm run build && electron . --dev",
-    "package": "npm run build && npx --yes @electron/packager@20 . Farscreen --platform=win32 --arch=x64 --out=out --overwrite --asar --icon=dist/assets/icon.ico --app-copyright=\"GPL-3.0-or-later\" --ignore=\"^/(src|test|scripts|out|\\.claude)($|/)\" --ignore=\"^/(tsconfig\\.json|package-lock\\.json)$\""
-  },
-  "dependencies": {
-    "preact": "^11.3.0",
-    "ws": "^8.23.3"
+    "package": "npm run build && electron-builder --win --publish never",
+    "release": "npm run build && electron-builder --win --publish always"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
     "electron": "^45.8.1",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
-    "typescript": "^7.0.2"
+    "preact": "^11.3.0",
+    "typescript": "^7.0.2",
+    "ws": "^8.23.3"
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "author": "tomtomat0",
+  "homepage": "https://github.com/tomtomat0/farscreen",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tomtomat0/farscreen.git"
+  },
+  "build": {
+    "appId": "app.farscreen.desktop",
+    "productName": "Farscreen",
+    "copyright": "Farscreen contributors, GPL-3.0-or-later",
+    "directories": {
+      "output": "out"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraFiles": [
+      {
+        "from": "LICENSE",
+        "to": "LICENSE.txt"
+      },
+      {
+        "from": "THIRD_PARTY_NOTICES.md",
+        "to": "THIRD_PARTY_NOTICES.md"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "dist/assets/icon.ico",
+      "executableName": "Farscreen"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "artifactName": "Farscreen-Setup-${version}.exe",
+      "shortcutName": "Farscreen",
+      "uninstallDisplayName": "Farscreen",
+      "deleteAppDataOnUninstall": false
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "tomtomat0",
+        "repo": "farscreen",
+        "releaseType": "release"
+      }
+    ]
   }
 }
