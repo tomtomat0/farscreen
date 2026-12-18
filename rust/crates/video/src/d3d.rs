@@ -1,0 +1,229 @@
+//! Graphics adapters and the Direct3D 11 device that capture, scaling and encoding share.
+
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Win32::Foundation::{HMODULE, HWND, LUID};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+};
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
+use windows::core::Interface;
+
+use crate::capture::CaptureTarget;
+use crate::error::{Context, Result};
+use crate::geometry::Size;
+
+/// Identifies a graphics adapter until the next restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AdapterId {
+    pub low: u32,
+    pub high: i32,
+}
+
+impl From<LUID> for AdapterId {
+    fn from(luid: LUID) -> Self {
+        Self {
+            low: luid.LowPart,
+            high: luid.HighPart,
+        }
+    }
+}
+
+impl AdapterId {
+    pub(crate) fn bytes(self) -> [u8; 8] {
+        let mut out = [0; 8];
+        out[..4].copy_from_slice(&self.low.to_ne_bytes());
+        out[4..].copy_from_slice(&self.high.to_ne_bytes());
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Adapter {
+    pub id: AdapterId,
+    pub name: String,
+    /// Monitors (HMONITOR values) that this adapter drives.
+    pub monitors: Vec<isize>,
+    handle: IDXGIAdapter1,
+}
+
+/// Hardware adapters, the system's preferred one first.
+pub fn adapters() -> Result<Vec<Adapter>> {
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.context("open the graphics adapter list")?;
+    let mut found = Vec::new();
+    for index in 0.. {
+        let Ok(handle) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        let desc = unsafe { handle.GetDesc1() }.context("read a graphics adapter")?;
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let length = desc.Description.iter().position(|unit| *unit == 0);
+        let monitors = (0..)
+            .map_while(|output| unsafe { handle.EnumOutputs(output) }.ok())
+            .filter_map(|output| unsafe { output.GetDesc() }.ok())
+            .map(|output| output.Monitor.0 as isize)
+            .collect();
+        found.push(Adapter {
+            id: desc.AdapterLuid.into(),
+            name: String::from_utf16_lossy(&desc.Description[..length.unwrap_or(128)]),
+            monitors,
+            handle,
+        });
+    }
+    Ok(found)
+}
+
+/// The adapter that shows the target. Capturing on it avoids copies between graphics cards.
+pub(crate) fn adapter_of(target: Option<CaptureTarget>, adapters: &[Adapter]) -> Option<&Adapter> {
+    let monitor = target.map(|target| match target {
+        CaptureTarget::Monitor(handle) => handle,
+        CaptureTarget::Window(handle) => {
+            let window = HWND(handle as *mut _);
+            unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }.0 as isize
+        }
+    });
+    adapters
+        .iter()
+        .find(|adapter| monitor.is_some_and(|monitor| adapter.monitors.contains(&monitor)))
+        .or_else(|| adapters.iter().find(|adapter| !adapter.monitors.is_empty()))
+        .or_else(|| adapters.first())
+}
+
+pub(crate) struct Device {
+    pub adapter: AdapterId,
+    pub d3d: ID3D11Device,
+    pub context: ID3D11DeviceContext,
+    /// The same device as Windows.Graphics.Capture wants it.
+    pub winrt: IDirect3DDevice,
+}
+
+// The immediate context is the only part that is not free-threaded; multithread protection,
+// switched on below, makes it so.
+unsafe impl Send for Device {}
+unsafe impl Sync for Device {}
+
+impl Device {
+    pub fn open(adapter: &Adapter) -> Result<Self> {
+        let (mut d3d, mut context) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                &adapter.handle,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                Some(&mut context),
+            )
+        }
+        .context("open the graphics device")?;
+        let d3d: ID3D11Device = d3d.context("open the graphics device")?;
+        let context: ID3D11DeviceContext = context.context("open the graphics device")?;
+        let protection: ID3D11Multithread = d3d
+            .cast()
+            .context("share the graphics device between threads")?;
+        let _ = unsafe { protection.SetMultithreadProtected(true) };
+        let dxgi: IDXGIDevice = d3d.cast().context("open the graphics device")?;
+        let winrt = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .and_then(|device| device.cast())
+            .context("open the graphics device for capture")?;
+        Ok(Self {
+            adapter: adapter.id,
+            d3d,
+            context,
+            winrt,
+        })
+    }
+
+    /// True after a driver crash or update; everything made on the device is then useless.
+    pub fn is_lost(&self) -> bool {
+        unsafe { self.d3d.GetDeviceRemovedReason() }.is_err()
+    }
+
+    /// A BGRA texture that the video processor can read.
+    pub fn bgra_texture(&self, size: Size, pixels: Option<&[u8]>) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.width,
+            Height: size.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            ..Default::default()
+        };
+        let data = pixels.map(|pixels| {
+            assert_eq!(pixels.len(), size.width as usize * size.height as usize * 4);
+            D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: size.width * 4,
+                SysMemSlicePitch: 0,
+            }
+        });
+        let mut texture = None;
+        unsafe {
+            self.d3d.CreateTexture2D(
+                &desc,
+                data.as_ref().map(std::ptr::from_ref),
+                Some(&mut texture),
+            )
+        }
+        .context("create a picture texture")?;
+        texture.context("create a picture texture")
+    }
+
+    /// Copies the top left `size` of a BGRA texture into one of its own.
+    pub fn copy_bgra(&self, source: &ID3D11Texture2D, size: Size) -> Result<ID3D11Texture2D> {
+        let copy = self.bgra_texture(size, None)?;
+        let area = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: size.width,
+            bottom: size.height,
+            back: 1,
+        };
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&copy, 0, 0, 0, 0, source, 0, Some(&area));
+        }
+        Ok(copy)
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // Direct3D destroys objects lazily; without this, textures outlive their last reference.
+        unsafe {
+            self.context.ClearState();
+            self.context.Flush();
+        }
+    }
+}
+
+pub(crate) fn monitor_handle(raw: isize) -> HMONITOR {
+    HMONITOR(raw as *mut _)
+}
+
+pub(crate) fn texture_size(texture: &ID3D11Texture2D) -> Size {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    Size::new(desc.Width, desc.Height)
+}

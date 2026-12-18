@@ -1,0 +1,289 @@
+{
+ "appVersion": "0.1.0-alpha.2",
+ "platform": "win32",
+ "settings": {
+  "deviceName": "DESK-PC",
+  "quality": "auto",
+  "frameRate": 30,
+  "maxHeight": 0,
+  "sendAudio": true,
+  "muteLocalAudio": false,
+  "underscanPercent": 0,
+  "preferMotion": false,
+  "convertUnsupportedMedia": true,
+  "surroundPassthrough": true,
+  "launchAtLogin": false,
+  "autoUpdate": true,
+  "showNotifications": true,
+  "keepAwake": true,
+  "remoteEnabled": true,
+  "remoteInputEnabled": false,
+  "serverPort": 0,
+  "enableCast": true,
+  "enableDlna": true,
+  "enableAirplay": true,
+  "theme": "system",
+  "panelShortcut": "CommandOrControl+Shift+F",
+  "stopShortcut": ""
+ },
+ "selectedSource": null,
+ "sources": [
+  {
+   "kind": "display",
+   "sourceId": "screen:0:0",
+   "name": "Built-in screen",
+   "displayId": "1",
+   "width": 2400,
+   "height": 1600,
+   "primary": true,
+   "thumbVersion": 1
+  },
+  {
+   "kind": "display",
+   "sourceId": "screen:1:0",
+   "name": "Dell U2723QE",
+   "displayId": "2",
+   "width": 3840,
+   "height": 2160,
+   "thumbVersion": 1
+  },
+  {
+   "kind": "window",
+   "sourceId": "window:101:0",
+   "name": "Quarterly numbers.xlsx - Excel",
+   "thumbVersion": 1
+  },
+  {
+   "kind": "window",
+   "sourceId": "window:102:0",
+   "name": "Holiday photos - Explorer",
+   "thumbVersion": 1
+  },
+  {
+   "kind": "window",
+   "sourceId": "window:103:0",
+   "name": "Visual Studio Code",
+   "thumbVersion": 1
+  },
+  {
+   "kind": "window",
+   "sourceId": "window:104:0",
+   "name": "Minutes of the garden club meeting, final version (2) - Word",
+   "thumbVersion": 1
+  }
+ ],
+ "receivers": [
+  {
+   "host": "192.168.1.40",
+   "port": 8009,
+   "auth": "none",
+   "paired": false,
+   "source": "mdns",
+   "online": true,
+   "lastSeen": 0,
+   "meta": {},
+   "id": "cast:living",
+   "family": "cast",
+   "name": "Living room TV",
+   "kind": "tv",
+   "model": "Chromecast with Google TV",
+   "capabilities": {
+    "liveVideo": true,
+    "liveAudio": true,
+    "mediaVideo": true,
+    "mediaAudio": true,
+    "images": true,
+    "volume": true,
+    "liveLatency": "seconds"
+   }
+  },
+  {
+   "host": "",
+   "port": 8009,
+   "auth": "none",
+   "paired": false,
+   "source": "web",
+   "online": true,
+   "lastSeen": 0,
+   "meta": {},
+   "id": "browser:ipad",
+   "family": "browser",
+   "name": "iPad in the kitchen",
+   "kind": "phone",
+   "capabilities": {
+    "liveVideo": true,
+    "liveAudio": true,
+    "mediaVideo": true,
+    "mediaAudio": true,
+    "images": true,
+    "volume": true,
+    "liveLatency": "realtime"
+   }
+  },
+  {
+   "host": "192.168.1.40",
+   "port": 8009,
+   "auth": "none",
+   "paired": false,
+   "source": "ssdp",
+   "online": true,
+   "lastSeen": 0,
+   "meta": {},
+   "id": "dlna:bedroom",
+   "family": "dlna",
+   "name": "[TV] Samsung 7 Series (55)",
+   "kind": "tv",
+   "model": "UE55RU7099",
+   "capabilities": {
+    "liveVideo": true,
+    "liveAudio": true,
+    "mediaVideo": true,
+    "mediaAudio": true,
+    "images": true,
+    "volume": true,
+    "liveLatency": "seconds"
+   }
+  },
+  {
+   "host": "192.168.1.40",
+   "port": 8009,
+   "auth": "pin",
+   "paired": false,
+   "source": "mdns",
+   "online": true,
+   "lastSeen": 0,
+   "meta": {},
+   "id": "airplay:atv",
+   "family": "airplay",
+   "name": "Apple TV",
+   "kind": "tv",
+   "model": "Apple TV 4K",
+   "capabilities": {
+    "liveVideo": true,
+    "liveAudio": true,
+    "mediaVideo": true,
+    "mediaAudio": true,
+    "images": true,
+    "volume": true,
+    "liveLatency": "realtime"
+   }
+  },
+  {
+   "host": "192.168.1.40",
+   "port": 8009,
+   "auth": "none",
+   "paired": false,
+   "source": "mdns",
+   "online": true,
+   "lastSeen": 0,
+   "meta": {},
+   "id": "cast:nest",
+   "family": "cast",
+   "name": "Kitchen speaker",
+   "kind": "speaker",
+   "model": "Google Nest Mini",
+   "capabilities": {
+    "liveVideo": false,
+    "liveAudio": true,
+    "mediaVideo": false,
+    "mediaAudio": true,
+    "images": false,
+    "volume": true,
+    "liveLatency": "seconds"
+   }
+  },
+  {
+   "host": "192.168.1.40",
+   "port": 8009,
+   "auth": "unsupported",
+   "paired": false,
+   "source": "mdns",
+   "online": true,
+   "lastSeen": 0,
+   "meta": {},
+   "id": "airplay:pod",
+   "family": "airplay",
+   "name": "HomePod",
+   "kind": "speaker",
+   "note": "Only accepts Apple devices",
+   "capabilities": {
+    "liveVideo": false,
+    "liveAudio": true,
+    "mediaVideo": false,
+    "mediaAudio": true,
+    "images": false,
+    "volume": true,
+    "liveLatency": "seconds"
+   }
+  },
+  {
+   "host": "192.168.1.77",
+   "port": 8009,
+   "auth": "none",
+   "paired": false,
+   "source": "manual",
+   "online": false,
+   "lastSeen": 0,
+   "meta": {},
+   "id": "dlna:office",
+   "family": "dlna",
+   "name": "Office projector",
+   "kind": "tv",
+   "pinned": true,
+   "capabilities": {
+    "liveVideo": true,
+    "liveAudio": true,
+    "mediaVideo": true,
+    "mediaAudio": true,
+    "images": true,
+    "volume": true,
+    "liveLatency": "seconds"
+   }
+  }
+ ],
+ "sessions": [],
+ "queue": {
+  "items": [],
+  "currentId": null,
+  "repeat": "off",
+  "shuffle": false,
+  "subtitleId": null,
+  "playback": {
+   "state": "idle",
+   "positionSec": 0,
+   "durationSec": null,
+   "at": 0
+  }
+ },
+ "server": {
+  "port": 4747,
+  "baseUrls": [
+   "http://192.168.1.23:4747",
+   "http://172.20.0.1:4747"
+  ],
+  "receiverUrl": "http://192.168.1.23:4747/",
+  "remoteUrl": "http://192.168.1.23:4747/remote?k=3mJ0yV9cQb7eXw2LrT5uZA",
+  "remoteCode": "482913",
+  "localKey": "mock",
+  "firewallBlocked": false
+ },
+ "virtualDisplay": {
+  "driverInstalled": false,
+  "controllable": false,
+  "active": false
+ },
+ "tools": {
+  "ffmpegPath": "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe",
+  "ffmpegVersion": "8.0.1",
+  "ffprobePath": null
+ },
+ "notices": [],
+ "authPrompt": null,
+ "remotes": 0,
+ "scanning": false,
+ "panelPinned": false,
+ "update": {
+  "status": "idle",
+  "checkedAt": 1797616501980
+ }
+}

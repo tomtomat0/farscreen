@@ -1,0 +1,201 @@
+//! The notification area icon and its native menu.
+
+use std::{
+    cell::{Cell, RefCell},
+    mem::size_of,
+};
+
+use windows::{
+    Win32::{
+        Foundation::{HWND, POINT},
+        UI::{
+            HiDpi::GetSystemMetricsForDpi,
+            Shell::{
+                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION,
+                NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
+                Shell_NotifyIconW,
+            },
+            WindowsAndMessaging::{
+                AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
+                SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
+            },
+        },
+    },
+    core::PCWSTR,
+};
+
+use crate::{
+    assets::Assets,
+    error::{Result, ShellError},
+    icon::Icon,
+    menu::{Action, MenuItem},
+    placement::Rect,
+    win::{display_of, from_win, post, wide},
+};
+
+const ICON_ID: u32 = 1;
+
+pub struct Tray {
+    owner: HWND,
+    /// Message the icon sends to `owner`.
+    message: u32,
+    added: Cell<bool>,
+    shown: RefCell<Shown>,
+    icon: RefCell<Option<Icon>>,
+}
+
+#[derive(Clone, PartialEq, Default)]
+struct Shown {
+    image: &'static str,
+    size: i32,
+    tip: String,
+}
+
+impl Tray {
+    pub fn new(owner: HWND, message: u32) -> Self {
+        Self { owner, message, added: Cell::new(false), shown: RefCell::default(), icon: RefCell::default() }
+    }
+
+    /// Adds the icon, or changes it when something is different.
+    pub fn update(&self, assets: &dyn Assets, dark_taskbar: bool, sending: bool, tip: String) -> Result<()> {
+        let image = match (sending, dark_taskbar) {
+            (true, _) => "assets/tray-active.ico",
+            (false, true) => "assets/tray-light.ico",
+            (false, false) => "assets/tray-dark.ico",
+        };
+        let dpi = display_of(None).map_or(96.0, |(_, scale)| scale * 96.0) as u32;
+        // SAFETY: a plain query.
+        let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
+        let next = Shown { image, size, tip };
+        let added = self.added.get();
+        if added && *self.shown.borrow() == next {
+            return Ok(());
+        }
+        let same_icon = {
+            let shown = self.shown.borrow();
+            shown.image == image && shown.size == size && self.icon.borrow().is_some()
+        };
+        // The old icon stays alive until Explorer has the new one.
+        let mut previous = None;
+        if !same_icon {
+            let bytes = assets.read(image).ok_or_else(|| ShellError::Asset(image.into()))?;
+            previous = self.icon.replace(Some(Icon::from_ico(image, &bytes, size)?));
+        }
+        let mut data = self.data();
+        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+        data.uCallbackMessage = self.message;
+        data.hIcon = self.icon.borrow().as_ref().map(Icon::handle).unwrap_or_default();
+        let room = data.szTip.len() - 1;
+        for (to, from) in data.szTip[..room].iter_mut().zip(next.tip.encode_utf16()) {
+            *to = from;
+        }
+        let done = if added {
+            notify(NIM_MODIFY, &data)
+        } else {
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            notify(NIM_ADD, &data) && notify(NIM_SETVERSION, &data)
+        };
+        drop(previous);
+        self.added.set(done);
+        *self.shown.borrow_mut() = next;
+        if done { Ok(()) } else { Err(ShellError::TrayIcon) }
+    }
+
+    /// Also for TaskbarCreated. That mostly means Explorer restarted and forgot the icon, but it comes
+    /// after a DPI change too, and adding an icon that is still there fails.
+    pub fn remove(&self) {
+        if self.added.replace(false) {
+            notify(NIM_DELETE, &self.data());
+        }
+    }
+
+    pub fn rect(&self) -> Option<Rect> {
+        if !self.added.get() {
+            return None;
+        }
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: self.owner,
+            uID: ICON_ID,
+            ..Default::default()
+        };
+        // SAFETY: cbSize is set and the pointer outlives the call.
+        unsafe { Shell_NotifyIconGetRect(&id) }.ok().map(from_win)
+    }
+
+    /// Shows the menu at `at` and waits until it closes. Messages are handled meanwhile, so the
+    /// caller must not hold any borrow.
+    pub fn popup(&self, items: &[MenuItem], at: (i32, i32)) -> Result<Option<Action>> {
+        let mut actions = Vec::new();
+        let menu = Menu::build(items, &mut actions)?;
+        // SAFETY: the menu and the owner window live until after the call.
+        let chosen = unsafe {
+            // Without the foreground a click elsewhere would not close the menu, see TrackPopupMenuEx.
+            let _ = SetForegroundWindow(self.owner);
+            TrackPopupMenuEx(menu.0, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, at.0, at.1, self.owner, None).0
+        };
+        post(self.owner, WM_NULL, 0, 0);
+        if chosen == 0 {
+            notify(NIM_SETFOCUS, &self.data());
+        }
+        Ok(usize::try_from(chosen).ok().and_then(|n| n.checked_sub(1)).and_then(|i| actions.into_iter().nth(i)))
+    }
+
+    fn data(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.owner, uID: ICON_ID, ..Default::default() }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
+    // SAFETY: cbSize is set and the pointer outlives the call.
+    unsafe { Shell_NotifyIconW(message, data) }.as_bool()
+}
+
+struct Menu(HMENU);
+
+impl Menu {
+    /// Item ids are positions in `actions` plus one, as 0 means nothing was chosen.
+    fn build(items: &[MenuItem], actions: &mut Vec<Action>) -> Result<Self> {
+        // SAFETY: the strings outlive the calls; Windows copies them.
+        unsafe {
+            let menu = Self(CreatePopupMenu()?);
+            for item in items {
+                match item {
+                    MenuItem::Separator => AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null())?,
+                    MenuItem::Disabled { label } => AppendMenuW(menu.0, MF_STRING | MF_GRAYED, 0, PCWSTR(wide(label).as_ptr()))?,
+                    MenuItem::Action { label, action } => {
+                        actions.push(action.clone());
+                        AppendMenuW(menu.0, MF_STRING, actions.len(), PCWSTR(wide(label).as_ptr()))?;
+                    }
+                    MenuItem::Submenu { label, enabled, items } => {
+                        let sub = Self::build(items, actions)?;
+                        let flags = if *enabled { MF_POPUP } else { MF_POPUP | MF_GRAYED };
+                        AppendMenuW(menu.0, flags, sub.0.0 as usize, PCWSTR(wide(label).as_ptr()))?;
+                        // The parent destroys it from here on.
+                        std::mem::forget(sub);
+                    }
+                }
+            }
+            Ok(menu)
+        }
+    }
+}
+
+impl Drop for Menu {
+    fn drop(&mut self) {
+        // SAFETY: created by CreatePopupMenu and not attached to another menu.
+        let _ = unsafe { DestroyMenu(self.0) };
+    }
+}
+
+pub fn point_from_wparam(wparam: usize) -> (i32, i32) {
+    // Signed, as displays left of or above the primary one have negative coordinates.
+    let p = POINT { x: i32::from(wparam as u16 as i16), y: i32::from((wparam >> 16) as u16 as i16) };
+    (p.x, p.y)
+}

@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0-alpha.1"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/tomtomat0/farscreen"
+publish = false
+
+# Every third-party crate is declared here once; member crates use `name.workspace = true`.
+[workspace.dependencies]
+anyhow = "1"
+bytes = "1"
+crossbeam-channel = "0.5"
+futures-util = "0.3"
+opus = "0.4"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+str0m = "0.26"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "process"] }
+tokio-tungstenite = "0.30"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+windows = "0.101"
+windows-core = "0.101"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"
