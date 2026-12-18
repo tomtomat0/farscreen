@@ -42,11 +42,11 @@ The installer build fails if the project folder's path is very long (NSIS cannot
 
 ## Releasing
 
-1. Set the new version in `package.json` (alpha and beta versions such as `0.2.0-beta.1` are published as pre-releases).
-2. Commit, then tag and push: `git tag v0.2.0-beta.1` and `git push origin main --tags`.
-3. The **Release** workflow tests, builds and publishes the installer with its update files. Installed copies pick it up within a few hours.
+1. Set the new version in `package.json`, for example `0.1.0-alpha.3`.
+2. Commit, then tag and push: `git tag v0.1.0-alpha.3` and `git push origin main --tags`.
+3. The **Release** workflow tests, builds and publishes a release with the installer and its update files; it shows as Latest on the repo page. Installed copies pick it up within a few hours.
 
-Installed copies only update from releases that contain the `.yml` update file, so publish through the workflow (or `npm run release` with `GH_TOKEN` set, plus `EP_PRE_RELEASE=true` for a pre-release), not by uploading an installer by hand.
+Installed copies only update from releases that contain the `.yml` update file, so publish through the workflow (or `npm run release` with `GH_TOKEN` set), not by uploading an installer by hand.
 
 ## Known limits
 
