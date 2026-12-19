@@ -94,6 +94,13 @@ fn biggest(strips: impl Iterator<Item = (Edge, i32)>) -> Option<Edge> {
         .map(|(edge, _)| edge)
 }
 
+/// Where a dragged panel stays, or `None` when it was dropped at its usual place: then it follows the
+/// tray icon again.
+pub(crate) fn dragged_to(at: Rect, home: Rect) -> Option<(i32, i32)> {
+    const SNAP: i32 = 4;
+    ((at.x - home.x).abs() > SNAP || (at.y - home.y).abs() > SNAP).then_some((at.x, at.y))
+}
+
 /// Panel bounds. `tray` may be missing or bogus (icon in the overflow flyout, not placed yet): then
 /// the corner where the notification area normally sits is used.
 pub fn panel_bounds(tray: Option<Rect>, display: &Display, size: (i32, i32), margin: i32) -> Rect {
@@ -132,6 +139,16 @@ mod tests {
     use super::*;
 
     const SIZE: (i32, i32) = (400, 640);
+
+    #[test]
+    fn a_drag_is_remembered_until_the_panel_is_back_home() {
+        let home = Rect::new(1500, 400, 400, 640);
+        let at = |x, y| dragged_to(Rect { x, y, ..home }, home);
+        assert_eq!(at(1000, 400), Some((1000, 400)));
+        assert_eq!(at(1500, 395), Some((1500, 395)));
+        assert_eq!(at(1497, 404), None);
+        assert_eq!(at(1500, 400), None);
+    }
 
     fn inside(p: &Rect, area: &Rect) -> bool {
         p.x >= area.x && p.y >= area.y && p.right() <= area.right() && p.bottom() <= area.bottom()

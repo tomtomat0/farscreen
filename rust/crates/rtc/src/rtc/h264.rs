@@ -1,5 +1,7 @@
 //! Brings encoded H.264 pictures into the form the RTP packetizer needs.
 
+use std::sync::Arc;
+
 /// How the NAL units of an access unit are delimited. This cannot be guessed safely: an AVCC unit
 /// of 256 to 511 bytes starts with the same three bytes as an Annex B start code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,9 +77,10 @@ fn push_trimmed<'a>(units: &mut Vec<&'a [u8]>, data: &'a [u8], start: Option<usi
 }
 
 /// One access unit, ready to send.
+#[derive(Debug, Clone)]
 pub(crate) struct Prepared {
-    /// Annex B with four-byte start codes.
-    pub data: Vec<u8>,
+    /// Annex B with four-byte start codes. Shared by all connections it is sent on.
+    pub data: Arc<[u8]>,
     /// Decoding can start here: the unit has an IDR picture.
     pub key: bool,
 }
@@ -119,7 +122,10 @@ impl Preparer {
                 append(&mut out, unit);
             }
         }
-        Some(Prepared { data: out, key })
+        Some(Prepared {
+            data: out.into(),
+            key,
+        })
     }
 }
 
@@ -181,7 +187,7 @@ mod tests {
             .unwrap();
         assert!(key.key);
         assert_eq!(
-            key.data,
+            *key.data,
             [
                 0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 5
             ]
@@ -190,7 +196,7 @@ mod tests {
             .prepare(&[0, 0, 0, 2, 0x41, 5], H264Framing::Avcc)
             .unwrap();
         assert!(!delta.key);
-        assert_eq!(delta.data, [0, 0, 0, 1, 0x41, 5]);
+        assert_eq!(*delta.data, [0, 0, 0, 1, 0x41, 5]);
         let own = p
             .prepare(
                 &[0, 0, 1, 0x67, 8, 0, 0, 1, 0x68, 9, 0, 0, 1, 0x65, 5],
@@ -198,7 +204,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            own.data,
+            *own.data,
             [
                 0, 0, 0, 1, 0x67, 8, 0, 0, 0, 1, 0x68, 9, 0, 0, 0, 1, 0x65, 5
             ]

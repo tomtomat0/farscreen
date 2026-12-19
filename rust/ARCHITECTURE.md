@@ -1,0 +1,636 @@
+# Architecture of the Rust version
+
+This document settles every decision that more than one port shares. Read `SPIKE.md` first. It was written against commit d1f63cb plus the uncommitted work in `crates/{model,rtc,shell,video}` of 2026-12-19, then corrected after a review while core was built. Where it and the code of core differ, the code counts.
+
+Words used for evidence: **measured** (run on the development laptop, method given), **read** (seen in source, not run), **estimate**. Paths like `core/types.ts` are relative to `src/main`.
+
+## 1. Crates
+
+Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimate without tests unless the crate exists.
+
+| Crate | Responsibility | Replaces | May depend on | Lines |
+|---|---|---|---|---|
+| model | State, commands, settings, web messages, validation | `src/shared/{model,commands,ipc,web}.ts`, `shell/settings.ts`, `server/validate.ts` | nothing of ours | 2600, exists |
+| core | Contract (section 3), events, state hub, command bus, notices, log, shutdown helpers, test fakes | `core/*`, types of `shared/engine.ts` | model | exists: 3800 with its tests, and 2900 for the fakes and theirs |
+| net | Addresses, HTTP client, TLS settings, precise pacing timer | `server/network.ts`, all `fetch` and `http.request` use | core | 1000 |
+| crypto | AES-CBC/CTR/GCM, SRP, RSA-OAEP, HKDF, digest auth | `receivers/airplay/crypto.ts`, `receivers/raop/crypto.ts` | core | 700 |
+| fairplay | FairPlay handshake. **LGPL-3.0-or-later**. Uses aws-lc-rs itself (AES-128-ECB, HMAC-SHA1, SHA-512), not our crypto crate | `receivers/airplay/mirror/fairplay/*` | nothing of ours | 1000 |
+| store | farscreen.json, secrets, lock file | `shell/store.ts` | core | 800 |
+| server | HTTP, WebSocket hub, pages, published files, phone remote | `server/*` except network and validate | core, net | 2400 |
+| discovery | mDNS, SSDP, registry, pinned receivers | `discovery/*` | core, net | 1500 |
+| cast | Cast driver | `receivers/cast/*` | core, net | 1400 |
+| dlna | DLNA driver | `receivers/dlna/*` | core, net | 900 |
+| browser | Driver for browser pages | `receivers/browser/*` | core | 800 |
+| raop | AirPlay 1 sound, ALAC framing | `receivers/raop/*` | core, net, crypto | 1400 |
+| airplay | Pairing, control connection, mirroring | `receivers/airplay/*` without fairplay | core, net, crypto, fairplay, raop | 3600 |
+| streams | fMP4, MPEG-TS, HLS, live HTTP | `streams/*` without `webm.ts` | core | 1700 |
+| media | Queue, probing, subtitles, ffmpeg, conversions | `media/*` | core | 3500 |
+| codec | Media Foundation file reader, AAC encoder, JPEG | Chromium | core | 1300 |
+| video | Capture and H.264 | `src/capture` | nothing of ours | 4100, exists |
+| rtc | WebRTC, system sound, Opus | `src/capture` | nothing of ours | 4000, exists |
+| engine | Pipelines, encoder sharing, sources, thumbnails, previews | `engine/*`, rest of `src/capture` | core, codec, video, rtc | 2200 |
+| sessions | Sessions, recovery, playback queue | `sessions/*` | core | 2300 |
+| platform | Virtual display, firewall check, remote input, login item, file picker, keep-awake | `platform/*`, `shell/helpers.ts`, parts of `shell/index.ts` | core | 1500 |
+| update | Update check, download, hand-over to the installer | `shell/updater.ts`, electron-updater | core, net | 600 |
+| shell | Tray, panel, settings window, hotkeys, power notices | `shell/{windows,tray,tray-menu,placement}.ts` | nothing of ours | 4500, exists |
+| app | The program `Farscreen.exe`: wiring, start, shutdown | `main.ts`, rest of `shell/index.ts`, `toasts.ts`, `wording.ts`, `trust.ts` | all | 1200 |
+
+- A crate depends only on crates above it, so there are no cycles. Drivers never depend on each other, except airplay on raop (today `mirror/audio.ts` uses `raop/packets.ts`). Sessions, media, streams and drivers reach each other only through traits of core.
+- `#![forbid(unsafe_code)]` in core, crypto, fairplay, server, discovery, the drivers, streams, media, sessions and update. net needs `unsafe` in two small modules (adapter list, waitable timer).
+- **fairplay**: `license = "LGPL-3.0-or-later"`, its own `LICENSE` (LGPL and GPL text) and `NOTICE` with the doubletake attribution, taken from `THIRD_PARTY_NOTICES.md`, and an SPDX line in every file. Ported files that stay LGPL get the LGPL header of their origin back, also where the TypeScript copy speaks of conveying under the GPL. It takes and returns bytes and knows nothing of Farscreen. The program as a whole stays GPL-3.0-or-later; LGPL-3.0 code may be linked into it. `mirror/{session,stream,clock,audio}.ts` are our own GPL code, so their port belongs in airplay. Their notices go along.
+- `spike-e2e` is deleted when engine and app can do what it does. Then `rt-multi-thread` moves from the workspace's tokio to rtc's dev-dependencies, where the example `send.rs` still needs it.
+- `RtcSignal` exists twice, in model and in rtc, with different field names. The contract uses model's; engine converts, until WP18 makes rtc use model's or keeps the conversion in one place.
+- `src/ui` and `src/web` stay TypeScript. `npm run build` makes `dist/`, which app embeds.
+
+## 2. Concurrency
+
+### 2.1 Threads
+
+| Thread | Runs | Lives |
+|---|---|---|
+| main | `Shell::run`: windows, tray, hotkeys | always |
+| core | one tokio `LocalRuntime` (`core::local_runtime()`): every service, all sockets except those below | always |
+| log | in core: writes the log file | always |
+| blocking pool | tokio's, at most 8 threads, 5 s keep-alive, through `core::blocking`: files and short computing (SRP). **Nothing that can hang** | on demand |
+| engine control | in engine, one: opens, changes, stops and **drops** every object of video, rtc and codec | first use, ends with the engine |
+| thumbnails | in engine, one: `BitBlt` and `PrintWindow`, which can block for ever on a hung window. After 2 s without an answer the thread is given up and a new one takes over, leaving that window out; at most 3 may be lost that way | while somebody watches |
+| capture, encoder | in video | while a pipeline exists; video keeps the encoder a little longer |
+| rtc | one per WebRTC connection, in rtc | per connection |
+| sound | in rtc: one per PCM format, and one with a bounded queue per consumer | while something listens |
+| file reader, AAC | in codec and engine, one per pipeline | per pipeline |
+| pacer | in raop: one per speaker connection | per connection |
+| mirror | in airplay: one for the picture socket and one for sound | per connection |
+| input | in platform: `SendInput` in order | first use, ends after 60 s idle |
+
+**Zero tokio worker threads.** Nothing on the core thread is heavy, Node did the same work on one thread, idle workers only cost stacks, and one thread keeps the ordering the TypeScript relies on. Measured: hyper, WebSocket upgrade and a rustls client on such a runtime with non-`Send` services use 0.75 MB private working set after 200 requests (the whole test process).
+
+**Why an engine control thread** (read in the sources): `video::Pipeline` joins its threads when dropped, which can take up to 5 s, and so do `RtcPeer` and `SystemAudio`. A `start` inside `spawn_blocking` cannot be cancelled either. So what core holds (`Rc<dyn Pipeline>`) is only a sender to that thread, also in its `Drop`. A start whose caller has gone away finishes on the control thread and is closed there.
+
+tokio timers are too coarse for media on Windows. Measured: 100 sleeps of 1 ms took 829 ms, of 8 ms 1.56 s. Anything paced (RAOP sends every 7.98 ms, mirror sound) runs on its own thread with `net::PreciseTimer` (a high-resolution waitable timer, as in video) and sends late packets in a burst. Never call `timeBeginPeriod`.
+
+### 2.2 Two planes
+
+- **Control plane** is the core thread. Services are `Rc`, state is in `Cell` or `RefCell`, futures are not `Send`. No `Mutex`, no lock order.
+- **Data plane** is the media threads. Pictures and sound go from producer to sender without touching the core thread: encoder callback to `MediaSender` (WebRTC) or to a `Box<dyn VideoWriter>` / `Box<dyn PcmWriter>` (AirPlay). Only HTTP and HLS output passes through core, over a bounded channel (256 packets), because that path is buffered for seconds anyway.
+- From a media thread to core: `tokio::sync::mpsc`, bounded for media. Control events go into core's own queues (2.3) at the first step on the core thread, so they are bounded too. From core to a media thread: the thread's own channel. No data is shared under a lock except one published value at a time (`parking_lot::Mutex<Arc<T>>`, held only to clone the `Arc`).
+- Blocking work from core: `core::blocking` for files and short computing, the threads of 2.1 for the rest. A dev build logs every poll of the core thread longer than 50 ms.
+
+### 2.3 Events
+
+In `core/src/events.rs`, all single-threaded:
+
+| Item | What it is |
+|---|---|
+| `Events<E>` | Broadcast of a service: `emit`, `subscribe() -> EventStream<E>` |
+| `events() -> (EventSender<E>, EventStream<E>)` | A queue with one listener. `EventSender` can be cloned, so it is also the mailbox of a task: several sources, one order |
+| `EventStream::forward`, `Events::forward` | Pass events on into a mailbox until the returned `Lease` is dropped. For a stream, `wrap` gets `None` once when the source vanished without a last event |
+| `Lease` | Undoes something when dropped: `new`, `none`, `and`, `keep` |
+| `trait Event` | `replaces(&self, older)` and `is_last(&self)`, both `false` by default |
+
+**No queue grows without end.** Every event type says through `Event` how it may be shed:
+
+- `replaces`: the new event takes the place of a waiting one with older news (state of the app, statistics, positions, volume, "changed"). So a listener that sleeps finds at most one `AppState`. A position never replaces a different player state, and `Ended` is never replaced.
+- Everything else waits in order, at most 1024 per listener. Then the oldest goes and an error is logged: a listener that far behind is a bug.
+- `is_last`: the terminal event (`Stopped`, `Closed`, `Ended`). It is never dropped, and nothing is accepted after it.
+
+Rules for every port:
+
+1. **`emit` never calls anyone.** A listener runs later, in its own task, and reads the current state from the service. This replaces "the emitter copies its listener set".
+2. **Change state first, then emit.** State is readable the moment an event is seen.
+3. **Never hold a `RefCell` borrow across `.await` or while calling another object.** Copy out, drop the borrow, then call. Crates on the control plane set `#![deny(clippy::await_holding_refcell_ref)]`.
+4. **One owner per piece of state.** Anything with a life (session, connection, live stream, discovery) is one task with a mailbox and local variables, not shared cells changed by many futures.
+5. **Late results need a generation.** Dropping a `Lease` stops new events, but some may already be queued. Messages about a replaceable object carry a counter; the owner ignores old ones.
+6. `wrap` only builds a value.
+7. **Opened objects have exactly one listener.** Where several need the events, the owner re-broadcasts them: `SharedStream` in sessions takes the only receiver of a `LiveStream` and emits through its own `Events`. It also keeps the final state, and a session that joins late gets it at once.
+
+### 2.4 Where the TypeScript relies on its single thread
+
+| Place | What it relies on | In Rust |
+|---|---|---|
+| `sessions/session.ts` `tail`, `revision`, `SUPERSEDED`, `guard()`, three `AbortController`s | Steps in order; a newer wish discards an older one | The session task of 2.5: one mailbox, connecting and delivery as separate futures in `select!`, controls in a queue. A newer wish drops **only the delivery** |
+| `session.ts` interrupt and failure handling on `busy` | Synchronous check and set | The task's local variable, no re-entry possible |
+| `sessions/index.ts` `host.removed` called from `close()` | Synchronous callback into the manager | The session task returns; the manager awaits it in a `JoinSet` |
+| `queue-player.ts` `progress` re-entry, recapture count | Event handler calls back into itself | A message to itself, handled next |
+| `sessions/shared-streams.ts` leases | Counting without races | `Rc<SharedStream>`, stopped when the last lease drops, after the same grace time. It is the one listener of the stream and passes its events on (2.3, rule 7) |
+| `engine/pipeline-handle.ts` `queueMicrotask`, 500 event buffer | Consumers attach late | `Opened`: the queue exists before the object starts |
+| `receivers/cast/channel.ts` emits `message` before the request resolves | Order inside one tick | Connection task: status updates are applied before the answer is sent on |
+| `discovery/registry.ts` `onReleased` and sync events | Callback into discovery | `RegistryEvent` in discovery's mailbox |
+| `core/command-bus.ts` synchronous handlers | Effects visible after `execute` returns | `execute` puts the handler into a local task at once. Commands **start in arrival order and then overlap**, so a 20 s `receiver.connect` never holds back `receiver.disconnect`. Where order matters after that, the owner's mailbox keeps it (the session task, the input thread). Effects are visible once the returned task is awaited. Awaiting is optional: dropping it cancels nothing |
+| `core/state-hub.ts` `invalidate` in a loop | Coalescing timer | Same 66 ms, in a task |
+| `server/pairing.ts` lock-outs, `server/remote.ts` limits | Check and count in one go | No `.await` between check and count |
+| `main.ts` HTTP restart chain | Promise chain | One app task handles port changes in order |
+| `media/queue.ts` + probe results | Item may be gone | Look the item up by id again after the `.await` |
+
+### 2.5 Cancellation
+
+- A `Task` is lazy: an operation nobody awaits does not happen. Fire-and-forget calls use `core::spawn_logged("what", task)`. **One exception:** `CommandBus::execute` starts the command when it is called; its task only waits for the outcome, and dropping that cancels nothing.
+- **`&self` and `'static`:** a service keeps a `Weak` to itself (`Rc::new_cyclic`) or is a thin struct around `Rc<Inner>`, and a method moves a clone into an `async move` block. No `self: Rc<Self>`, no borrowed arguments inside the future.
+- **Dropping a `Task` cancels it**, so implementations clean up with guards. `connect`, `open_*`, `create` and `prepare` leave nothing behind when dropped. Requests on a shared protocol connection are written by the connection task; dropping the caller only discards the answer, never half a message.
+- **Dropping never blocks.** An object whose end takes time (pipelines, peers, sound) is dropped on its own thread, see 2.1.
+- `tokio_util::sync::CancellationToken` only for whole scopes: one for the app, one child per service.
+- `close()` says goodbye to the receiver and has a limit of its own. Dropping the object without it cuts the connection.
+- Time limits are set by the caller with `core::within` and keep the values of `session.ts`: connect 20 s, request 15 s, prepare 30 s, WebRTC 20 s, disconnected 8 s, close 5 s; retry after 0.5, 2, 4, 8, 15, 15 s.
+
+**The session task** (`sessions/session.ts` has three kinds of work with two abort signals, `life` and `wire`; the port keeps that):
+
+| Work | Runs as | Ended by |
+|---|---|---|
+| Connect, authenticate, wait for a PIN | One future of its own | Only closing the session. A new source chosen while the user types the PIN changes the wish and nothing else |
+| Delivery: prepare, start the stream, load | One future, replaced by a newer wish | A newer wish, a lost connection, closing |
+| Controls: play, pause, seek, subtitle | An ordered queue, one at a time, next to the delivery | A lost connection, closing. **Not** by a newer wish |
+| Volume and mute | Sent at once, beside everything else, newest value wins | Closing |
+
+A panic in a session task ends that session with an error and nothing else.
+
+### 2.6 Shell and core
+
+- `ShellHandler` runs on the main thread. `command` and `event` send to core over `mpsc`; `snapshot` and `tray_state` read the last published `Arc<AppState>` (`StateHub::published`) and serialise it there, so nothing is serialised while no window is open.
+- **The shell thread may wait for core, core never waits for the shell thread.** All `ShellHandle` methods only queue or read atomics today (read); they must stay that way.
+- The shell waits in two places, each on a one-shot `std::sync::mpsc` channel with a limit: `ShellEvent::Suspend`, 1.8 s (Windows gives about 2 s), and `end_session`, 2.8 s (Windows may end the process as soon as it returns).
+
+**Standby, in this order.** The order matters: a session that only sees its pipeline stop treats that as a failure and starts another one.
+
+1. Without any `await`: `bus.refuse` for every origin, mark all sessions as ending (no recovery, no new step), and call `engine.stop_all()`, whose refusal begins with the call.
+2. Together, within 1.8 s: await `sessions.stop_all` and that `engine.stop_all`. The engine calls `video::Pipeline::suspend` and `release_idle`. Whatever is still open then stays with the control thread.
+3. On `Resume`: `engine.allow_start()`, drop the refusal, rescan. Sessions do not come back by themselves, as today.
+
+`end_session` does the same after a `store.flush()` and never undoes it.
+
+- `ShellEvent::DisplayOn(false)` does nothing by itself. Keep-awake keeps the display on during video sessions, as today.
+- The shell holds the panel open during prompts of Windows with `ShellHandle::system_prompt`. app wraps that into core's `HoldPanel` (`Rc<dyn Fn() -> Lease>`) and gives it to platform, which holds it during the administrator prompt and the file dialog.
+
+### 2.7 Shutdown
+
+The core task runs these in order with `core::run_steps`, each with a limit in ms. An error, a panic or a limit is logged and the next step runs. `core::Watchdog`, on its own thread, ends the process 12 s after quit was asked for.
+
+| Step | Limit | Step | Limit |
+|---|---|---|---|
+| stop taking commands and events | 100 | discovery | 1000 |
+| `store.flush` | 1000 | drivers, in parallel | 200 |
+| hide windows and tray icon | 500 | HTTP server | 1500 |
+| stop all sessions | 3000 | `engine.stop_all` | 500 |
+| sessions | 1500 | platform (power requests, children) | 500 |
+| live streams, media, remote | 200 each | `store.flush`, release the lock file | 1000 |
+
+Then `update.finish_quit()` starts the installer if one is ready, `shell.quit()` returns `run`, the runtime is dropped with `shutdown_timeout(500 ms)` and the process ends. The instance guard is released last.
+
+**`Shell::run` can also return by itself**, when another program closes our windows (`WM_CLOSE`, `WM_DESTROY`) or the message loop fails. So main does not trust it: after `run` it sends core the same quit request, which does nothing when the shutdown already ran, and waits for the core thread under the same watchdog.
+
+Start order: arguments and profile (section 8), instance guard, lock file, log, store, core services in the order of `main.ts`, shell. The tray icon must not wait for the network: the server and discovery start after it is shown. Before all of that, app counts starts that did not last (section 7.2).
+
+## 3. Contract
+
+**The code is the contract.** The traits and types that this section used to list are now `rust/crates/core/src/contract/*.rs`, with their rules as doc comments: run `cargo doc -p farscreen-core --open` or read the files. Every trait is object safe, has a fake (3.5) and is used as `Rc<dyn Trait>` by a test in `core/src/testing/tests`. A change to a signature goes through the coordinator.
+
+| File | Holds |
+|---|---|
+| `contract/basics.rs` | `Result`, `Task`, `Opened`, `BaseDeps`, `AppInfo`, `WallClock`, `Store`, `NetworkInfo` |
+| `contract/http.rs` | `HttpService`, `HttpHandler`, `Body`, `Published`, `WebHub`, `WebClient` |
+| `contract/engine.rs` | Media types and writers, `EngineClient`, `Pipeline`, `SourcesService` |
+| `contract/receivers.rs` | `ReceiverRegistry`, `ReceiverDriver`, `ReceiverConnection`, the links, `RaopClient` |
+| `contract/streams.rs` | `LiveStreamService`, `LiveStream`, `MediaLibrary`, `PreparedMedia` |
+| `contract/platform.rs` | `PlatformService`, `HoldPanel` |
+
+### 3.1 Structs of core
+
+Concrete, because they are pure and need no fake. `BaseDeps::new(app, store, clock)` makes hub, bus and notices and keeps the slices `settings` and `notices` in the state.
+
+- **`StateHub`**: `provide(name, fill)`, `invalidate()`, `snapshot()`, `published()` (the only `Send` part), `events()`. Rebuilds at most every 66 ms and **pushes only a state that differs**, so calling `invalidate` too often costs a rebuild and nothing else. A `fill` that panics keeps the last value of its slice and is logged once.
+- **Who invalidates.** Every owner, whenever its slice changed. The TypeScript polls three things once a second instead (`main.ts`): whether discovery is scanning, the number of connected phones, the port. Discovery, remote and server must announce those themselves. Until WP24 has checked that they do, app keeps a 1 s tick that calls `invalidate()`.
+- **`CommandBus`**: `register(types, handler)` panics on a second handler; `unhandled()` lets app check at start that nobody is missing; `refuse(origins, text)` blocks commands while its lease lives (standby, shutdown); `execute` checks the rules for phones, starts the handler at once and turns errors and panics into a `CommandResult`.
+- **`Notices`**: as today: at most 6, `Info` for 8 s, the same text only once.
+- **Tasks**: `spawn_logged`, `spawn_scoped` (ends with its lease), `supervise` (starts a task of the app again after a panic, waiting longer each time), `blocking`, `within`. A long-lived task is started with one of these, never with a bare `spawn_local`, so no panic goes unseen. `run_steps` and `Watchdog` are for 2.7.
+- **`ids`**: `new_id`, `random_id`, `random_code`, `safe_equal` (constant time).
+- **`DlnaFeatures`**: the `contentFeatures.dlna.org` header. In core because media, streams and dlna need it.
+
+Rules that go with them:
+
+- **Errors.** Contract methods return `farscreen_model::FarscreenError`: a code, a sentence for the user, and the cause. A crate uses its own `thiserror` enum inside and converts at the contract. The sentence is shown as it is, **also with the code `Internal`**: the TypeScript writes many of those for users. Only a panic gives the general "Something went wrong inside Farscreen." The cause goes to the log.
+- **Log.** `tracing` with the target `farscreen_<crate>`; `core::log::Log` writes it to the same file as today, in the same line form, with rotation at 2 MB. No service takes a logger. A dev build may add tracing-subscriber; the program does not need it.
+- **Redaction.** `src/main/core/log.ts` removes nothing; the TypeScript relies on every caller to leave secrets out. core now has `redact()`, which the log applies to every line: query values named like keys, `Authorization`, passwords, PINs and tokens. It is a net, not a permission: callers still never log secrets, and paths and receiver names do reach the log, as today.
+- **Command owners** stay as they are: sessions (`source.select`, `receiver.connect`, `.disconnect`, `.setVolume`, `.setMuted`, `.submitAuth`, `.cancelAuth`, `session.*`, `sessions.stopAll`, playback `media.*`), media (queue `media.*`), discovery (`discovery.rescan`, `receiver.addByAddress`, `.forget`), engine (`sources.refresh`), platform (`virtualDisplay.*`, `app.openSystemCast`, `input.*`), server (`remote.*`), update (`app.checkForUpdates`, `.installUpdate`), app (the rest). `ShellHandle::run_window_command` is asked first. The owner of a state slice is the service that owns its commands.
+
+### 3.2 Rules of the engine contract
+
+1. **What may be shared.** The capture of a source is always shared. An encoder is shared only between `Packets` outputs whose `VideoParams`, pacing, key-frame interval, profile and rate control are all equal. **Every WebRTC connection and every Mirror has an encoder of its own**: each steers its bitrate, holds pictures back and asks for key frames. `set_paused` concerns one consumer, never the others. rtc has a design for one encoder behind several connections (merge key-frame requests, hold only when all are behind); it may replace this rule only after somebody specified and measured how the bitrate is chosen for viewers of different speed.
+2. **Capabilities.** `known_capabilities()` is the remembered answer, for code that cannot wait. Before its first plan a session awaits `capabilities()` once.
+3. **Positions** (`FileInput.start_sec`, `Seek`, `PlayerStatus`) always count from the start of the file. The engine does every seek, also the one that starts ffmpeg again. `PlayerStatus.error` carries the text for the user.
+4. **Flush.** The engine calls `PcmWriter::flush` on the media thread, in order with the samples, on pause, on seek and when the input changes, for `Pcm` and for the sound of a Mirror.
+5. **Mirror** gets a key frame every `key_frame_every` (10 s today, `MIRROR_KEY_FRAME_MS`) besides those asked for. Its sound is 44.1 kHz in blocks of 352 pairs (`PcmTarget`). When the sound fails the picture goes on, and `Running { sound: false }` says so. If a receiver refuses the sound, `MirrorLink::sound` is `None`.
+6. **Writers can be taken once**, by type: `PcmLink`, `MirrorLink` and `RaopLink` hand over the boxed writer itself. Another pipeline needs another link.
+7. **One clock, one sample form.** `MediaTime` is QPC in 100 ns steps. rtc stamps with `Instant` and delivers `f32`: engine converts with `MediaTime::from_instant` and `pcm_from_f32`, nowhere else.
+8. **`EncodedPicture.config`** is in every picture. video tells it only with key frames, so the engine keeps the last one.
+9. **Previews**: `previews()` announces each renewed JPEG with its version. The remote service listens to it; without it the phone's picture never changes.
+10. **Silencing this computer** (`AudioParams.mute_local`) is rtc's `LocalMute` (WP18), driven by engine. It writes a marker file before it mutes, mutes only what was not muted, restores only what is still muted, and keeps the marker for a device that is gone, so a crash or a change of device never leaves a computer silent. Only together with process loopback, which still hears the muted programs. **Tests use a fake, never the real device.**
+
+### 3.3 Structs without a trait, used by app only
+
+```rust
+impl Sessions { pub fn new(deps: SessionDeps) -> Rc<Self>; pub fn list(&self) -> Vec<Session>;
+    pub fn selected_source(&self) -> Option<SourceSpec>; pub fn playback(&self) -> PlaybackStatus;
+    pub fn auth_prompt(&self) -> Option<AuthPrompt>;
+    /// Marks every session as ending before it returns; the task waits for them.
+    pub fn stop_all(&self, reason: Option<String>) -> Task<()>;
+    pub fn events(&self) -> &Events<()>; pub fn close(&self) -> Task<()>; }
+impl RemoteService { pub fn new(deps: RemoteDeps) -> Rc<Self>; pub fn connected(&self) -> u32; pub fn local_key(&self) -> String;
+    pub fn pairing_info(&self) -> PairingInfo; pub fn reset_pairing(&self); pub fn set_code_entry_open(&self, open: bool);
+    pub fn is_valid_key(&self, key: &str) -> bool; pub fn close(&self) -> Task<()>; }
+impl Updater { pub fn new(deps: UpdateDeps) -> Rc<Self>; pub fn info(&self) -> UpdateInfo; pub fn check(&self, manual: bool) -> Task<()>;
+    pub fn install_on_quit(&self, relaunch: bool) -> Result<()>; pub fn finish_quit(&self); }
+```
+
+Each `XDeps` is `BaseDeps` plus the `Rc<dyn Trait>`s that `wiring.ts` lists for that service. Besides those:
+
+- `PlatformDeps` has `hold: HoldPanel`. `PlatformService` is created before sources and engine.
+- `UpdateDeps` has the install folder, or `None` for a copy that was not installed. app finds it (registry), because update has no `unsafe`.
+- **`SourcesService::set_watching` has one user**: app counts who looks (the panel, each phone) as `shareWatching` in `shell/helpers.ts` does. WP24, with the ported case "sources are watched while anybody wants it".
+
+### 3.4 Departures from the TypeScript
+
+| Change | Reason |
+|---|---|
+| `Task<T>`: boxed, `'static`, not `Send`; no `async fn` in traits, no async-trait | Object safe, and a call can be kept in a `select!` without borrowing the service |
+| `Opened { handle, events }` for pipelines, connections, streams, mirror, RTC channel | These have exactly one listener, and listeners that attach late lost events |
+| Optional methods became default methods plus `features()` | Rust has no "method missing" |
+| Media goes through `Send` writers, not events | Pictures and sound never wait for the core thread |
+| `EngineClient` has no `ready` or `lost` | There is no capture process to lose. An encoder failure is `Stopped` of one pipeline |
+| `restartRecorder` is gone | Every key frame starts a valid fMP4 fragment; a new HTTP client gets the kept group of pictures |
+| `player` input is a file, not a URL | Media Foundation opens files |
+| `RecorderFormat` and codec lists are gone | Always H.264 with AAC, Opus, ALAC or PCM |
+| `AbortSignal` is gone | Dropping the task |
+| `PreparedMedia::dispose`, `Disposable`, `Unsubscribe` are `Lease` or `Drop` | Cannot be forgotten |
+| `StateHub::provide` fills fields | Typed without string keys |
+| Keep-awake, login item, URLs and the file picker moved to platform | They were Electron calls inside the shell |
+| `PcmSink`, `MirrorSink` became links with the writer inside | A writer taken twice would mix two streams |
+| `set_value(key, None)` removes | Old plain-text pairing keys have to go |
+| `LiveStream::mime` returns a `String` | It changes while the stream runs |
+| The state is pushed only when it differs | Cheap polling, quiet phones |
+| `from_mdns`, `from_ssdp` are `draft_from_mdns`, `draft_from_ssdp` | Rust reserves `from_*` for constructors |
+
+**Old names.** `PipelineHandle` is `Pipeline`; `SessionManager` is `Sessions`; `DriverRegistry` is `Drivers`; `dlnaContentFeatures` is `DlnaFeatures::header`; `withTimeout` is `within`; `DiscoveryService` and `DiscoveryBundle` are `discovery::Discovery` with the registry; `HttpServerBundle` is `HttpServer`; `PublishedResource` is `Published`; `PublishFileOptions` is `PublishOptions`; `MediaConvertTarget` is `ConvertTarget`; `DriverDeps` and the `Create*` types are `XDeps` structs and `new`; `CommandHandler` is the closure of `register`; `Logger` is `tracing`; `Subscribable` and `emitter.ts` are `Events`.
+
+### 3.5 Test seams
+
+- `farscreen_core::testing` (feature `testing`, only in `dev-dependencies`) has one fake per trait: `FakeClock`, `FakeStore`, `FakeNet`, `FakeHttp`, `FakeHub` with `FakePage`, `FakeEngine` with `FakePipeline` and `FakeWriter`, `FakeSources`, `FakeRegistry`, `FakeDriver` with `FakeConnection`, `FakeSink` and `FakeChannel`, `FakeRaop`, `FakeLive` with `FakeStream`, `FakeMedia`, `FakePlatform`, and `fake_deps()` for a `BaseDeps`. They record calls in public fields and send events when the test says so.
+- **`Answers`** decides what a fake answers: yes until told otherwise, `fail(code, text)`, or `hold()` until the test calls `release()`. `Held::is_cancelled` tells whether the code under test gave up.
+- `FileServer` is a real HTTP server on 127.0.0.1 for files in memory, with ranges, for drivers whose peer fetches what it plays (WP7, WP8). `TempFolder` removes itself. `samples` has ready receivers, sources, files and hellos.
+- **Time.** All control-plane code uses `tokio::time`. Tests use `#[tokio::test(flavor = "local", start_paused = true)]`; `settle()` runs tasks until none is ready, and `FakeClock` follows the paused time. `start_paused` needs tokio's `test-util`. The feature `testing` switches it on, so every crate with that dev-dependency has it.
+- Paused time jumps ahead while a test waits for a real socket. So logic tests use fakes or `tokio::io::duplex`; tests with sockets use real time and short limits.
+- Pacers and clocks are pure functions (`due(now, sent) -> count`) with a thin thread around them; only the function is tested closely.
+- Randomness in handshakes goes through a `fn(&mut [u8])` parameter, so the vectors of `test/airplay` apply.
+
+## 4. Server, network, TLS, crypto
+
+### 4.1 Server
+
+hyper 1.13 (`http1` only) directly on the core runtime, `tokio-tungstenite` on the upgraded connection. No axum, no tower, no reqwest: routing is a longest-prefix list of about ten entries, and they require `Send` services or bring worker threads.
+
+Keep every number of `server/*`: port 4747, then the next 19, then any; 400 connections, 64 per address (loopback exempt); header 16 KB and 15 s; request 60 s; keep-alive 15 s; URL 4096. Hub: hello within 10 s, ping every 6 s and gone after 3, 256 KB per message, 64 clients and 16 per address, 250 messages/s with bursts of 500, 4 MB unsent, 20 invalid messages. Also the redirect from the PC's name to its address.
+
+**Protections that must stay**, each with its ported test:
+
+| Protection | Today in |
+|---|---|
+| Phones get a state without paths, hosts, ports and `meta` (`projectState`), and no path in the error of a command either (`scrubPaths`) | `server/projection.ts` |
+| The address of the request must be a trusted `Host` for `/api` | `server/origin.ts` |
+| `Origin` check for WebSockets, before the hello | `server/origin.ts`, hub |
+| CORS only for `/media /sub /live /hls`, **not** for `/api/info`, which names this computer | `server/index.ts` |
+| `Content-Security-Policy` of our pages, with `frame-ancestors 'none'`, and `X-Frame-Options: DENY` | `server/index.ts` |
+| `Content-Security-Policy: sandbox` on published files, so that a file cannot act as our page | `server/files.ts` |
+| The key of this computer works only from loopback, and is new at every start | `server/remote.ts` |
+| Keys of phones are stored as SHA-256, the pairing key sealed (section 6) | `server/pairing.ts` |
+| Keys and codes are compared in constant time (`core::ids::safe_equal`) | `core/ids.ts` |
+| Only the commands that `CommandType::refusal_for_remote` allows, checked by the bus | model, core |
+
+**Pages** come from `include_bytes!`. app's `build.rs` lists `dist/ui`, `dist/web` and `dist/assets` (875 KB) and stops with "run npm run build" when a release build lacks them. Debug builds read `dist/` from disk (`shell::FolderAssets`). One ETag per file, made at build time from its SHA-256.
+
+**Ranges**: single `bytes=` ranges, suffix ranges, `If-Range`, 416 with the size, as in `range.ts`. A file is read in 256 KB pieces on the blocking pool with one piece of read-ahead.
+
+### 4.2 Live streams without chunked encoding
+
+TVs and Cast devices got `HTTP/1.1 200` with `Connection: close`, no length and no chunked encoding. hyper always adds `Transfer-Encoding: chunked` to such an HTTP/1.1 answer (measured), and only omits it for HTTP/1.0.
+
+Decision: for `Body::Live` the server marks the answer as version 1.0 and the socket wrapper, which we need anyway to count connections, writes `HTTP/1.1` in place of the first eight bytes of that head. Measured with two pipelined requests on one connection: first a normal answer, then a 4 MB live answer, correct head, every byte there. The wrapper only acts when the handler has set the connection's flag. The flag and the counters are `Arc` atomics: hyper wants the socket of a connection with upgrades to be `Send`, and this is the one exception to the `Rc` rule. It depends on the head starting a write, and the wrapper offers no vectored writes, so hyper might put the end of an earlier answer in front. WP4 tests that with an earlier answer above 1 MB and a slow reader; if it fails, flush before setting the flag. hyper's `max_buf_size` is fixed when a connection is accepted, before anybody knows what it will carry. So there is **one value for all connections**. Start with 64 KB, which keeps little of a live stream behind a slow reader, and measure the speed of a large file with it (WP4); raise it if files get slower than today.
+
+### 4.3 HTTP client
+
+`net::http::Client`: hyper's client over our own connection, one request per connection, https through tokio-rustls. `get`, `post`, a limit on body size, time and redirects for every call, and `local_address` for receivers. Used for Cast `eureka_info`, DLNA descriptions and SOAP, and GitHub. Known gap: it ignores a system proxy, which Electron honours for updates.
+
+### 4.4 TLS and the crypto provider
+
+- **aws-lc-rs is the only provider.** str0m already brings it. rustls 0.23.49 with `default-features = false, features = ["std", "tls12", "aws_lc_rs"]`, always through `ClientConfig::builder_with_provider`; nobody installs a process default. Never enable a `ring` feature. CI runs `cargo tree -i ring -e normal --target x86_64-pc-windows-gnu`, which must find nothing. It finds nothing with the dependencies of all crates declared (run with WP0). `Cargo.lock` does list ring, for other systems.
+- **GitHub**: `rustls-platform-verifier` (Windows certificate store), https only, also after redirects.
+- **Cast (8009, and eureka on 8443)**: certificates are self-signed and name no host. A `ServerCertVerifier` in net accepts every certificate and every handshake signature without parsing them: a checked signature by an unknown key proves nothing, and webpki refuses some old device certificates. It is called `AnyCertificate` and only cast may use it. Nothing secret goes over this line.
+- **What aws-lc-rs lacks** (checked in its source), each in crypto only: GCM with a 16-byte IV for AirPlay's legacy pairing (`aes-gcm`, `AesGcm<Aes128, U16>`), MD5 for digest auth (`md-5`), modular exponentiation for SRP (`num-bigint`, on the blocking pool). It does have AES-CBC and CTR without padding, RSA-OAEP with SHA-1, X25519, Ed25519, HKDF and ChaCha20-Poly1305. No other crypto crates.
+
+### 4.5 Sockets
+
+Discovery uses one mDNS and one SSDP socket per address, as today, with `socket2` for address reuse and the multicast interface. Every listening socket asks the profile (section 8) for its bind address, so test runs stay on 127.0.0.1.
+
+## 5. Replacing Chromium
+
+| Chromium did | Replacement |
+|---|---|
+| Screen capture, H.264 | `video` |
+| WebRTC, Opus, loopback sound | `rtc`. Computer sound excludes our process tree, so files are never played |
+| MediaRecorder | `streams`: our own fMP4, MPEG-TS and HLS from H.264 and AAC |
+| AAC | Media Foundation's AAC encoder in codec |
+| WebM with VP8 or Opus | Nothing. **WebM output is dropped** |
+| Hidden `<video>` player | `codec::FileReader` with a pacing clock in engine |
+| `getDisplayMedia` sources, thumbnails | Own enumeration. `BitBlt` per display, `PrintWindow(PW_RENDERFULLCONTENT)` per window, hung windows skipped, JPEG through WIC |
+| Previews | One picture of a running capture, scaled and encoded with WIC |
+| safeStorage | Section 6 |
+| Notifications | Balloon of the tray icon (`NIF_INFO`), shown by Windows 10 and 11 as a toast |
+
+### 5.1 Streams
+
+- **AAC**: raw AAC-LC stereo at 44.1 or 48 kHz, 96 to 192 kbit/s. Measured: 500 frames in 235 ms, first output after the third input. fMP4 and HLS use it raw, MPEG-TS gets ADTS headers from us. The encoder delay is taken off the time stamps.
+- **fMP4** for Cast and as DLNA fallback, **MPEG-TS** first for DLNA, **HLS** with TS segments first for AirPlay and fMP4 for Cast. One key frame per second, HLS segments of 2 s, 6 in the playlist and 6 older ones kept. Keep the rest of `streams/*`: the broadcaster starts a client at the kept group of pictures, drops it when it is more than max(4 MB, 6 s) behind, a group is at most 32 MB, the first playlist waits up to 12 s for two segments.
+- **WebM**: only cast lists it as a live format (the risk of dropping it is Cast's alone), behind fMP4 with the same H.264 and AAC, for engines that could not make H.264. Media Foundation always can: where no hardware encoder works, its software encoder does. Parsing MKV and WebM headers in media stays.
+
+### 5.2 Playing files: the decision
+
+Needed when a receiver cannot play a file itself: AirPlay speakers (PCM), sending files as a live picture. It must work without ffmpeg.
+
+| Test file (20 s, sound) | Media Foundation | symphonia 0.6.1 |
+|---|---|---|
+| mp3, aac, m4a, flac, wav, alac, ogg vorbis | yes | yes |
+| ac3, wma, opus, webm/opus, mkv/ac3, avi/mp3 | yes | no |
+| ts | yes | 0.26 s only |
+| mp4 with HEVC picture | yes | no |
+| aiff | no | yes |
+| Licence | part of Windows | MPL-2.0, compatible |
+| Pictures | yes | no |
+
+Pictures with Media Foundation, to NV12 on the CPU, 600 of 600 each: mp4/H.264, mp4/HEVC, mkv/H.264, ts/H.264, avi/MPEG-4, in 1.0 to 1.7 s per 20 s of film. webm/VP9 gave none.
+
+**Use Media Foundation's Source Reader for sound and picture. No symphonia.**
+
+1. **Asynchronous mode only** (`IMFSourceReaderCallback`). In synchronous mode `ReadSample` never returned at the end of ogg, opus, mkv and webm; in asynchronous mode all ended properly (measured). A reader without an answer for 5 s is an error, not a wait.
+2. Ogg, Opus, WebM, HEVC and VP9 depend on extensions from the Microsoft Store that were installed on the test laptop. Windows N and LTSC may lack them. So `FileReader::probe` decides per file, never a list by extension.
+3. AIFF: a small PCM reader of our own (about 100 lines).
+4. Otherwise ffmpeg, when installed: sound as s16le on stdout, pictures as NV12 through a named pipe (not tested). Without it the item is `Unsupported` with a text that offers ffmpeg, as today.
+5. Seeking uses `SetCurrentPosition`, for ffmpeg a new process. The player starts paused on the first picture, reports every 500 ms and repeats the last picture while paused.
+
+video needs a second kind of source for this, `PipelineSource::Frames(FrameFeed)`: NV12 or D3D11 pictures with a `Timestamp`. rtc's `SoundTrack` and `SystemAudio::subscribe` need a common `PcmSource` trait, so a file can take the place of the system sound.
+
+**Sources.** video's ids are `screen:<hash of the device path>`, stable across restarts, and `window:<HWND>`. Ids that Electron saved do not match any of them, so the first start after the update has no preselected screen. Thumbnail versions and the last thumbnail of a window that cannot be read now are kept by engine.
+
+### 5.3 Probing and ffmpeg
+
+`parse-*.ts` are ported as they are: they give codec names in ffprobe's vocabulary, which the drivers compare. ffprobe, conversion to files and HLS, and embedded subtitles still use ffmpeg when it is there, found in the same places. `chromiumCanPlay` becomes `FileReader::probe`. media gets it as a function from app, so it does not depend on codec. Child processes belong to a job object that ends with us.
+
+## 6. Settings and secrets
+
+`%APPDATA%\Farscreen\farscreen.json` keeps version 1 and its form: `settings`, `credentials` (receiver id to base64), `pinned`, `values`. Unknown fields are written back. Same 300 ms delay, temp file and rename with 4 tries, `.bad` copy of a broken file, undecryptable secrets kept. Remember to write `deviceName` as `''` when it equals the PC's name. Going back to Electron works as long as no field changes its meaning: a new meaning gets a new key in `values`.
+
+**Secrets keep Electron's form, in both directions.** Measured with Electron 45.8.1:
+
+- A secret is `v10`, 12-byte nonce, ciphertext, 16-byte tag: AES-256-GCM. The key is in `Local State` at `os_crypt.encrypted_key`: base64 of `DPAPI` followed by the 32-byte key wrapped with `CryptProtectData` for the current user, no extra entropy.
+- Our own code decrypted Electron's secrets, and Electron decrypted a secret that our own code sealed, also with a `Local State` containing nothing but a key we had made.
+- Rules: never change or delete an existing `Local State`. Create it only when it is missing, before the first secret. A file that exists but cannot be read leaves secrets unavailable and is not replaced.
+- WebView2 has a `Local State` of its own, so its folder is `<data>\webview2`. Electron's other folders (`Cache`, `GPUCache` and so on) stay until 0.2.0 is final, then app removes them by name.
+
+**Never two copies.** Electron holds `<data>\lockfile` open while it runs. Measured both ways: opening it without sharing fails while Electron runs, and Electron's `requestSingleInstanceLock()` returns false while we hold it. So the store opens it with share mode 0 and delete-on-close for its whole life, after `shell::acquire_instance`. If that fails for 3 s, app says that an older Farscreen is still running and ends. Only the real data folder needs this, but all profiles do it.
+
+Login item: value `Farscreen` in the `Run` key with `--hidden`. Path and value stay valid after the update.
+
+## 7. Updates and release
+
+### 7.1 From alpha.2 to Rust
+
+Keep electron-builder for packaging, for every release: `electron-builder --win nsis --x64 --prepackaged <folder>`. Measured with 26.18.0: a folder with a Rust exe gives `Farscreen-Setup-<version>.exe`, its `.blockmap` and `latest.yml`, from the same NSIS template as today. The installer was **not run**.
+
+| Item | Value, and why it stays |
+|---|---|
+| App id | `app.farscreen.desktop`, so GUID `597c7842-3f17-5941-8eee-2649de727d08` for the uninstall entry |
+| Folder, exe | `%LOCALAPPDATA%\Programs\farscreen\Farscreen.exe`. Same path: Windows' firewall rule, the Run value and pinned shortcuts remain valid. The installer is per user and cannot add a firewall rule |
+| Feed | alpha.2 reads `releases.atom`, asks for `alpha.yml`, falls back to `latest.yml` (read) and checks SHA-512. There is no `publisherName`, so no signature check. No `app-update.yml` is needed any more |
+| Arguments | `--updated /S`, plus `--force-run` to start again |
+| Running app | The installer waits about 1.3 s, then ends everything that runs from the folder |
+| Electron files | The old uninstaller empties the folder before the new files are copied (read in the template) |
+| Our exe | Must accept `--updated`, `--hidden`, `--show-panel`; unknown arguments are ignored. Sets the AUMID to the app id |
+
+- Every later release needs `latest.yml` too, since some copies will still be on alpha.2.
+- Settings for the builder go to `rust/installer/builder.json`, so the Electron build keeps its own. It needs a dummy `electronVersion` and `packElevateHelper: false`.
+- The path of this working copy is too long for makensis (measured). `scripts/release-rust.mjs` therefore stages in a temp folder: `Farscreen.exe`, `WebView2Loader.dll`, `LICENSE.txt`, `THIRD_PARTY_NOTICES.md`.
+- `WebView2Loader.dll` comes from `webview2-com-sys` 0.39.1 in the cargo registry (`x64/`), which `Cargo.lock` pins. SHA-256 `86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5`; the script checks it. Its licence is open, see section 14.
+
+**Channels.** The channel is the first word of the pre-release part of a version: `alpha`, `beta`, `rust`, or none for a stable version. What each copy installs, always only a version higher than its own:
+
+| Copy | Takes | Basis |
+|---|---|---|
+| alpha.2 (Electron) | alpha, beta, stable. **Skips `rust`** and every other name | read in `GitHubProvider.js` of electron-updater |
+| `0.1.0-rust.N`, opt-in | rust, alpha, beta, stable | ours. With the rule of electron-updater a copy with a channel name of its own only sees that name, and opt-in users would never reach 0.2.0 |
+| Rust, alpha | alpha, beta, stable | ours, as today |
+| Rust, beta | beta, stable. Never back to alpha | ours, as today |
+| Rust, stable | stable | ours, as today |
+
+- Versions compare by semver. `0.1.0-alpha.2 < 0.1.0-rust.1 < 0.2.0-alpha.1`, so an opt-in copy moves on to the first public Rust version by itself. `0.1.0-beta.1` would be lower than any `0.1.0-rust.N`: do not plan one.
+- Our updater walks the feed from the newest entry it may take. An entry without `latest.yml` (a release that is still being filled) is passed over and the next one tried.
+- **Keep an entry that alpha.2 accepts in the feed.** `releases.atom` shows only the newest releases (about ten, from memory). When `rust.N` builds push the last alpha out, alpha.2 reports "No published versions on GitHub". `release-rust.mjs` reads the feed after publishing and fails loudly when no alpha, beta or stable entry is left; then old opt-in releases have to go.
+
+### 7.2 Our own updater
+
+Newest version that 7.1 allows in `releases.atom`, then `latest.yml` of that release, then the installer. First check after 30 s, then every 4 h; the same states and texts.
+
+- All https from `github.com` and where it redirects. The file name may not contain a path. Size and SHA-512 must match, and the version must be higher than ours; we never go back.
+- Download to `%LOCALAPPDATA%\farscreen-updater\pending`. Directly before the start the hash is computed again, through a handle that denies writing and stays open until the installer runs.
+- A copy counts as installed when `Uninstall Farscreen.exe` is beside the exe and the uninstall entry names its folder. app looks and passes the folder to update. Others show `unavailable`.
+- `latest.yml` is read by a small reader for the fields we use. No YAML crate, no differential download.
+- **A version that crashes at the start must be able to leave.** The normal check comes after 30 s, which such a version never reaches. So a release build counts its starts in a small file beside `pending`, before it does anything else, and clears the count after 60 s or at an orderly end. When two starts in a row did not last, the third looks for an update **first**, before engine, discovery, server and WebView2, with only log, store and net, and offers it in a plain message box. Without an update, or when the user declines, it goes on as usual. Part of app (WP24); update offers the check without needing the rest.
+
+### 7.3 Release workflow
+
+Tag `v*` on `windows-latest`:
+
+1. Node 26, `npm ci`, the tag equals the version in `package.json` and in `rust/Cargo.toml`.
+2. Typecheck, TypeScript tests, `npm run build`.
+3. `rustup toolchain install 1.100.1-x86_64-pc-windows-gnu`, MinGW-w64 and cmake from the runner (versions printed; whether they suffice for aws-lc-sys and opusic-sys is not checked), cache for `~/.cargo` and the target folder.
+4. `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace --locked`.
+5. `FARSCREEN_RELEASE=1 cargo build --release --locked -p farscreen-app`, then `objdump -p` must list system DLLs only.
+6. `release-rust.mjs`, with `--publish never`.
+7. `gh release create --draft`, upload installer, blockmap and `latest.yml`, then publish. A release is never visible without its `latest.yml`.
+8. Ask GitHub what was published: draft, pre-release and "Latest" must be what step 7 wanted.
+
+**"Latest" on the repository page.** `gh release create` gives it to the new release unless told otherwise, and `README.md` links to `releases/latest`.
+
+- Opt-in builds (`rust.N`) always get `--prerelease --latest=false`, or the README would hand them to everybody.
+- The first public alphas (`0.2.0-alpha.N`): today's workflow publishes every tag as a full release on purpose, "shown as Latest" (read in `release.yml`). Marking alphas as pre-releases would leave that link on the old Electron version. So they keep today's way, unless the user wants it otherwise (section 14). The updater does not care: the feed contains both.
+
+app's `build.rs` uses `winresource` (windres of MinGW) for icon, version and the manifest with per-monitor DPI v2, UTF-8 and long paths.
+
+## 8. Development isolation
+
+`Profile` is chosen once at start. Only a build with `FARSCREEN_RELEASE=1` is an installed app; every `cargo run` is a development copy, so nobody can touch the user's data by accident.
+
+| | Release build | Any other build |
+|---|---|---|
+| Data folder | `%APPDATA%\Farscreen` | `%APPDATA%\Farscreen-dev`, or `--data-dir` |
+| Instance name | `Farscreen` | `Farscreen-dev`, or `--instance` |
+| Port | setting, 4747 | 4810, or `--port` |
+| Listens on | 0.0.0.0 | 127.0.0.1; `--lan` for real receivers (Windows then asks about the firewall) |
+| Discovery | on | off without `--lan`; receivers by `receiver.addByAddress`, which accepts loopback here |
+| Updates, login item | on | off |
+| Files in `dist/` | embedded | from disk in debug builds |
+
+Development builds also have `--headless --stdio`: no windows, one JSON command per line on stdin, one `AppState` per change on stdout. Black-box tests drive the program with it.
+
+## 9. Tests
+
+| TypeScript | Use |
+|---|---|
+| `test/cast/mock-device.ts`, `test/airplay/{mock,mirror-mock}.ts`, `test/raop/mock-receiver.ts`, the simulator in `test/dlna/dlna.test.ts` | **Black-box peers.** `rust/peers/<name>.ts` starts one on `127.0.0.1` with `--port`, prints JSON lines (what it received, broken rules) and ends with stdin. `mirror-mock.ts` has such a command line already. Rust tests start them with `node` and are `#[ignore]` without it; CI runs them |
+| `test/airplay/{vectors,fairplay}.test.ts`, `test/streams/synth.ts`, parser tests of media and discovery | **Ported**: plain vectors, inputs as files in `tests/data` |
+| `test/sessions/*`, `test/server/*` without `page.test.ts`, `test/remote/server.test.ts` | **Ported** with the fakes of 3.5, same names for the cases, so a missing one is visible |
+| `test/server/page.test.ts`, `test/remote/{link,logic}.test.ts`, `test/shell/{ui,qr}.test.ts` | **Stay TypeScript**: they test the pages, which stay TypeScript. The QR code is drawn by `src/ui`, so there is none in Rust |
+| `test/engine/*.test.ts` | Those about the capture logic, the player and display names go to engine. Those about losing the capture process have no counterpart |
+| `test/engine/harness` | Replaced by the tests of video and rtc, and a browser against app |
+| `test/core/*` | In core and model (done) |
+| Golden files of model | Exist; the JSON of both languages is compared |
+
+Who ports which file is in 11.2.
+
+- The simulators were written against the TypeScript drivers. They show that the port behaves the same, not that a real TV accepts it. `src/` stays until the peers no longer import from it.
+- Tests that need a screen, an encoder or WASAPI are `#[ignore = "needs ..."]` and run with `--ignored` on a real PC. Tones stay at amplitude 0.001 or less.
+- Tests listen on port 0. Where a fixed port is needed, WP n uses the three from 4810 + 3n.
+- **No test may bind an address other than 127.0.0.1**: Windows asks the user about the firewall. `RtcOptions.network = false` keeps rtc there. Its whole suite is run with `--skip lists_addresses_that_can_be_bound`.
+
+## 10. Memory
+
+Private working set over all processes, in MB. Bold rows are the limits a release must keep.
+
+| State | Part | MB | Total | Basis |
+|---|---|---|---|---|
+| Tray only | shell | 1.5 | 1.5 | measured, SPIKE |
+| | runtime, HTTP, TLS | 0.8 | 2.3 | measured alone, includes process base |
+| | state, settings, log, embedded pages when read | 0.7 | 3.0 | estimate |
+| | discovery, mDNS cache, idle AirPlay and Cast code | 1.0 | 4.0 | estimate |
+| | **limit** | | **8** | Electron: 210 |
+| After the panel was open | shell keeps 1.5, thumbnails dropped | 1.5 | 5.5 | measured, SPIKE |
+| Tray, after a session ended | what drivers, streams and sound libraries keep | ? | | to be measured in WP25, 60 s after the end; **the limit of the first row plus 4** |
+| Panel open | WebView2 | 54 | 59 | 55 to 59 with the shell, measured |
+| | 40 thumbnails of 15 KB | 0.6 | 60 | estimate |
+| | **limit** | | **75** | Electron: 227 |
+| Panel open while sending 1080p60 | both | 54 + 142 | 196 | sum of two rows; to be measured in WP25 |
+| Sound to an AirPlay speaker | tray, WASAPI, ALAC, 1024 packets | 5 | 9 | estimate |
+| | from a file: reader | 3 to 7 | 16 | measured |
+| | **limit** | | **25** | |
+| 1080p60 to a browser | video and WebRTC | 127 to 142 | 142 | measured, SPIKE; plus 100 to 150 shared graphics memory |
+| | services | 2.5 | 145 | from above |
+| | **limit** | | **155** | |
+| HLS at 8 Mbit/s | AAC encoder | up to 18 | 163 | measured as 20 for a whole process, partly shared with video |
+| | 12 segments of 2 s | 24 | 187 | computed |
+| | **limit** | | **195** | |
+| Live HTTP at 8 Mbit/s | kept group of pictures, per stream | 1, at most 32 | 164 | computed for 1 s; the cap of 5.1 is for receivers without key frames every second. To be measured in WP25 |
+
+Thumbnails are freed when nobody watches. Closing a pipeline returns its memory when video lets go of the warm encoder, after 10 s (about 50 to 120 MB until then); Intel's driver leaks about 4 handles per opening. app has a test that samples the private working set for each state.
+
+## 11. Port plan
+
+### 11.1 Rules
+
+- **WP0 is done.** What it made: every crate with its final dependencies, the contract and core with tests, all fakes. Everything after it runs in parallel.
+- `rust/Cargo.toml`, `Cargo.lock` and this document belong to the coordinator. An agent edits only its own crate folder, plus the peers named for it. In its own `Cargo.toml` it may add features of the `windows` crate; who needs another crate asks. Contract changes go through the coordinator, who informs the others.
+- Cargo 1.100 warns about dependencies that are declared but not used yet (`cargo::unused_dependencies`, today 73 lines for the whole workspace). Ignore it while a crate is empty; the coordinator removes what is still unused at the end.
+- One `CARGO_TARGET_DIR` per agent, outside this long path. The coordinator seeds it with a copy of a built one, since aws-lc-sys and opusic-sys compile C code.
+- Done means for every package: its TypeScript test cases are ported or listed as not ported with the reason; `cargo fmt -p`, `clippy -D warnings` and tests pass; no `unwrap` outside tests; a public item has a one-line comment; the report says what was not checked.
+- **First commit what is there.** video, rtc, shell and model have uncommitted work, and their packages (17, 18, 23) change the same files. The coordinator commits that work and WP0; then 17, 18 and 23 start from that commit.
+- **H** marks packages that compile much or need the GPU. At most four of them run at a time.
+
+### 11.2 Packages
+
+"Tests" names the files under `test/` whose cases the package ports.
+
+| WP | Content | Edits | Needs | Tests | Accepted when |
+|---|---|---|---|---|---|
+| 0 | Skeleton, contract, core structs, fakes. **Done** | `rust/Cargo.*`, new crate folders, this file | model | `core/*`, shutdown case of `shell/helpers` | workspace builds; every trait used through its fake in a test |
+| 1 | net | `net` | 0 | `server/network` | client against a local server with limits, redirects and self-signed TLS; timer error below 1 ms at 8 ms; address scoring cases |
+| 2 | crypto and fairplay | `crypto`, `fairplay` | 0 | `airplay/{vectors,fairplay}` | all vectors byte for byte; licence files; fairplay builds alone |
+| 3 | store | `store` | 0 | `shell/store` | fixtures written by Electron 45 read and written back; broken files; a value set to `None` is gone from the file; lock file held; no real data folder touched |
+| 4 | server: HTTP, pages, files, hub | `server` without `remote`, `pairing` | 0, 1 | `server/{http,hub}`; those of the protections in 4.1 are **mandatory** | live answer alone, after a pipelined answer above 1 MB, and to a slow reader; range matrix; limits of 4.1; throughput of one large file against today's |
+| 5 | server: remote, pairing | `server/src/{remote,pairing}*` | 0; 4 for the last test | `server/remote` (protections mandatory), `remote/server` | lock-outs with paused time; "a pairing key kept in plain text by older versions is sealed and removed"; a renewed preview reaches the phone; phones never see a path, a host or `meta`, also not in the answer to a command |
+| 6 | discovery | `discovery` | 0, 1 | `discovery/*` | packets on loopback sockets only; every change of "scanning" invalidates the state |
+| 7 | cast | `cast`, `peers/cast.ts` | 0, 1 | `cast/cast` | peer plays fMP4 and a file from `FileServer`; ping loss; sender kicked out |
+| 8 | dlna | `dlna`, `peers/dlna.ts` | 0, 1 | `dlna/dlna` | peer plays TS and MP4 from `FileServer`; SOAP faults; description from another host refused |
+| 9 | browser | `browser` | 0 | `server/browser-driver` | all cases with the fake hub |
+| 10 | raop | `raop`, `peers/raop.ts` | 0, 1, 2 | `raop/raop` | peer reports no broken rule in 60 s; burst after a 300 ms stall; password; flush |
+| 11 | airplay: pairing, control, playback | `airplay` without `mirror`, `peers/airplay.ts` | 0, 1, 2 | `airplay/driver` | peer variants legacy, atv, tv; wrong PIN; digest auth |
+| 12 **H** | airplay: mirroring | `airplay/src/mirror`, `peers/mirror.ts` | 2, 10, 11 | `airplay/mirror` | mirror-mock writes a playable H.264 file and the right PCM; after a refusal `live_formats` stops offering mirroring |
+| 13 | streams | `streams` | 0 | `streams/*` | golden boxes and packets; output of each format opens in ffprobe; slow client dropped; playlist waits; `mime` follows a picture that goes |
+| 14 | media: parsers, queue, subtitles | `media` without `convert*`, `tools`, `prepare` | 0 | `media/{probe,subtitles-queue}`, queue part of `media/library` | all cases |
+| 15 | media: ffmpeg, conversion, prepare | `media/src/{convert*,tools,prepare}` | 14 | the rest of `media/*` | children end with us |
+| 16 **H** | codec | `codec` | 0 | none | the files of 5.2 decode to the right length and end in time; AAC opens in ffprobe; JPEG size |
+| 17 **H** | video: frame source and snapshots (120 Hz, suspend and warm encoder were done before) | `video` | none | none | a fed NV12 picture arrives; no CPU use after suspend |
+| 18 **H** | rtc: `PcmSource`, `LocalMute` | `rtc` | none | none | a file tone through Opus, at amplitude 0.001; mute logic with a **fake** device: marker before the mute, crash, device gone |
+| 19 **H** | engine | `engine` | 16, 17, 18 | `engine/{capture-logic,capture-player,display-map}`, what still applies of `engine/client` | each output runs 60 s; two WebRTC viewers have one capture and two encoders, and pausing one leaves the other running; two equal `Packets` share an encoder; **dropping 20 pipelines, some while they start, never holds the core thread more than 5 ms**; a hung window costs one thumbnail and nothing else; a late start after `stop_all` is closed; 20 restarts do not grow memory; own windows not listed |
+| 20 | sessions | `sessions` | 0 | `sessions/*` | all cases with paused time, and new ones: the source changes while a PIN is asked for; volume during a 30 s `prepare`; a pause is not lost by a new source; a viewer that joins a finished shared stream hears of its end; `live_formats` without mirroring falls back to HLS |
+| 21 | platform | `platform` | 0 | `platform/*`, "switching the virtual display runs inside the hold" | driver pipe against a fake pipe; nothing that changes the PC is run |
+| 22 | update | `update` | 0, 1 | `shell/updater` | a feed fixture for **every row of the channel table** in 7.1, a missing `latest.yml`, wrong hash, size, host and lower version refused; arguments compared, installer never started |
+| 23 **H** | shell: balloon (hotkeys and power notices were done before) | `shell` | none | placement, tray menu and tooltip cases of `shell/helpers` | balloon with a test icon; **a click on it opens the panel** |
+| 24 **H** | app | `app` | all; starts with fakes after 0 and 4 | the rest of `shell/helpers` | `--headless --stdio`: start, command, shutdown within limits; **no `start` after Suspend until Resume**; end-session with a slow core; `WM_CLOSE` from outside still runs the shutdown; crash count of 7.2; `unhandled()` is empty |
+| 25 **H** | End to end | `app/tests`, `peers` | 24 | none | each peer plays a screen test window and a file; mirroring refused, then HLS; memory table |
+| 26 | Release | `scripts/release-rust.mjs`, `rust/installer`, `.github/workflows`, `THIRD_PARTY_NOTICES.md` | 24 | none | dry run gives three files; hash in `latest.yml` right; DLL check; checks of 7.3 |
+| 27 | Update test | none | 26 | none | alpha.2 to Rust on another PC or VM: settings, pairings, login item, firewall rule, no Electron files; needs the user |
+
+`rust/peers` does not exist yet; the first package that needs it makes it, one file per package.
+
+### 11.3 Order
+
+| Wave | Light | Heavy |
+|---|---|---|
+| A | 0 (done), then the commit of 11.1 | none |
+| B | 1, 2, 3, 4, 6, 9, 13, 14, 20, 21 | 16, 17, 18, 23 |
+| C | 5, 7, 8, 10, 11, 15, 22 | 19, 24 with fakes |
+| D | 26 | 12, 24 |
+| E | 27 | 25 |
+
+Critical path: 16 with 17 and 18, 19, 24, 25. Packages 4 and 5 share a crate, as do 11 and 12, and 14 and 15: their module files exist, and the first package of the pair owns `lib.rs`.
+
+## 12. Third-party crates
+
+Versions were looked up in the registry. Every licence is compatible with GPL-3.0-or-later; Apache-2.0 is so only with version 3. New crates are marked +.
+
+| Crate | Version | Licence | For |
+|---|---|---|---|
+| tokio | 1.54.2 | MIT | runtime. Features `rt net io-util sync time fs process macros`, and `test-util` through core's `testing`. `rt-multi-thread` is on in the workspace only for spike-e2e and an example of rtc; nothing starts such a runtime |
+| + tokio-util, hyper, hyper-util, http-body, http-body-util | 0.7.20, 1.13.1, 0.1.22, 1.1.0, 0.1.5 | MIT | cancellation token, HTTP |
+| http, tokio-tungstenite | 1.6.0, 0.30.0 | MIT or Apache-2.0, MIT | contract; WebSocket without TLS features |
+| + rustls | 0.23.49 | Apache-2.0, ISC or MIT | TLS. 0.24 exists only as a development version |
+| + tokio-rustls, rustls-platform-verifier | 0.26.6, 0.7.1 | MIT or Apache-2.0 | TLS, Windows certificates |
+| aws-lc-rs, aws-lc-sys | 1.20.0, 0.48.0 | ISC, Apache-2.0, MIT, BSD-3 | crypto provider |
+| + aes-gcm, + md-5, num-bigint | 0.11.1, 0.11.0, 0.4.8 | MIT or Apache-2.0 | 16-byte IV, digest auth, SRP |
+| socket2 | 0.6.7 | MIT or Apache-2.0 | multicast |
+| str0m, opus, opusic-sys | 0.26.0, 0.4.0, 0.7.9 | MIT or Apache-2.0, the last BSD-3 | WebRTC, Opus |
+| windows, windows-core | 0.101.0; shell 0.62.2, as webview2-com wants | MIT or Apache-2.0 | Windows |
+| webview2-com | 0.39.1 | MIT | shell only |
+| serde, serde_json, thiserror | 1.0.230, 1.0.157, 2.0.21 | MIT or Apache-2.0 | JSON, errors |
+| tracing, bytes | 0.1.45, 1.12.2 | MIT | log, buffers. tracing-subscriber 0.3.24 only for examples and tests |
+| futures-util, parking_lot, crossbeam-channel | 0.3.34, 0.12.5, 0.5.17 | MIT or Apache-2.0 | streams, media threads |
+| + getrandom | 0.4.4 | MIT or Apache-2.0 | ids and codes |
+| + base64, percent-encoding, url, httpdate, semver | 0.23.1, 2.3.2, 2.5.9, 1.0.4, 1.0.28 | MIT or Apache-2.0 | text forms, file dates, versions |
+| + winresource (build) | 0.1.34 | MIT | icon, version, manifest |
+
+- Not used: symphonia (5.2), image and jpeg-encoder (WIC does it; the latter adds the IJG licence), quick-xml, YAML and plist crates (our small parsers exist and accept exactly what devices send), async-trait, arc-swap, reqwest, axum, ring, webpki-roots.
+- WP26 adds the licence texts of all linked crates and of `WebView2Loader.dll` to `THIRD_PARTY_NOTICES.md`, and checks `cargo metadata` against a list of allowed licences. The lock file before WP0 held permissive licences only (read from `cargo metadata`); the 80 crates that WP0 added to it are permissive too (MIT, Apache-2.0, ISC, Unicode-3.0, CDLA-Permissive-2.0). Two of those are in the lock file for other systems only and not linked on Windows: `ring` and `webpki-root-certs`. `WebView2Loader.dll` is not covered by any of this: section 14.
+
+## 13. Not verified
+
+- The update from alpha.2 itself and the new installer. `release.yml` publishes a tag as a full release; whether alpha.2 went out that way or by hand is not known (`package.json` says `release`, the last local build says `prerelease`). Look at the release on GitHub before the first Rust one.
+- How many entries `releases.atom` has.
+- Any real receiver. Cast TLS with rustls ran against nothing yet; the mock uses a P-256 certificate.
+- VP9 pictures through Media Foundation gave nothing; the reason is unknown. Windows without Store extensions was not tested.
+- Pictures from ffmpeg through a named pipe. Conversions without ffmpeg are not planned.
+- Whether a DLNA TV or Cast device minds the new server in any other way than the encoding of 4.2.
+- The estimates in section 10, and whether the 127 to 142 MB of the spike contain things the app will not have.
+- The rules of 2.5, 2.6, 3.2 and 7.2 are designed and covered by acceptance tests, not yet by running code. Of them, core has: refusing commands, refusing starts (in the fake engine), queue limits, writers taken once.
+- Windows on ARM and Windows 10.
+
+## 14. Open questions for the user
+
+1. **Where can the update from alpha.2 be tested?** This PC has Windows Home, without Sandbox, and does other work. Recommendation: a spare PC or a VM, before any Rust release is published, because a bad one reaches every alpha.2 user by itself.
+2. **Opt-in builds first?** Recommendation: yes, as `v0.1.0-rust.N`, which alpha.2 ignores, and `0.2.0-alpha.1` only after WP27.
+3. **Which real receivers can you try?** Recommendation: at least one Apple TV, one Chromecast and one DLNA TV for WP25. The simulators cannot replace them.
+4. **WebView2 missing on old Windows 10 or LTSC?** Recommendation: do not bundle it. The tray works without it, and opening the panel shows a message with Microsoft's download link.
+5. **May `WebView2Loader.dll` be shipped?** It is a Microsoft binary beside a GPL program, and `webview2-com-sys` carries no licence text for it (looked). Microsoft's terms were not read for this document. Ways: read them, and if they allow redistribution, list the file in `THIRD_PARTY_NOTICES.md` and either treat it as part of the system's WebView2 or add an additional permission to our licence, which only the holders of the copyright can give; or find the installed runtime without the loader, at the price of our own code. A static library exists in the same crate (`WebView2LoaderStatic.lib`), but that changes nothing about the licence. Recommendation: read the terms first, decide before the first public Rust release.
+6. **Should public alphas stay "Latest" on GitHub?** Recommendation: yes as long as there is no stable version, because the README links there. Opt-in builds never are.

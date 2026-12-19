@@ -19,19 +19,23 @@ use crate::d3d::Device;
 use crate::error::{Context, Result};
 use crate::geometry::Size;
 
+/// COM stays up until the process ends. Entering and leaving it per thread crashes: the windows
+/// crate keeps pointers to WinRT factories in statics, and when the last thread leaves, Windows
+/// unloads the libraries they point into.
+pub(crate) fn start_com() -> Result<()> {
+    static COM: OnceLock<windows::core::Result<()>> = OnceLock::new();
+    COM.get_or_init(|| unsafe { CoIncrementMTAUsage() }.map(|_cookie| ()))
+        .clone()
+        .context("start COM")
+}
+
 /// Media Foundation, as long as one of these exists. Windows counts them, so its memory goes away
 /// with the last pipeline.
 pub(crate) struct Runtime(());
 
 impl Runtime {
     pub fn enter() -> Result<Self> {
-        // COM stays up until the process ends. Entering and leaving it per thread crashes: the
-        // windows crate keeps pointers to WinRT factories in statics, and when the last thread
-        // leaves, Windows unloads the libraries they point into.
-        static COM: OnceLock<windows::core::Result<()>> = OnceLock::new();
-        COM.get_or_init(|| unsafe { CoIncrementMTAUsage() }.map(|_cookie| ()))
-            .clone()
-            .context("start COM")?;
+        start_com()?;
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.context("start Media Foundation")?;
         Ok(Self(()))
     }

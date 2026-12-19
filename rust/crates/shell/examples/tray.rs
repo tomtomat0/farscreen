@@ -23,7 +23,7 @@ use std::{
 };
 
 use farscreen_shell::{
-    CommandResult, FolderAssets, Instance, Origin, Reply, Shell, ShellEvent, ShellHandle,
+    CommandResult, FolderAssets, Hotkey, Instance, Origin, Reply, Shell, ShellEvent, ShellHandle,
     ShellHandler, ShellOptions, WindowKind, acquire_instance,
 };
 use serde_json::{Value, json};
@@ -83,6 +83,10 @@ impl ShellHandler for App {
         };
         let _ = self.events.send(name.into());
     }
+
+    fn end_session(&self) {
+        println!("event EndSession");
+    }
 }
 
 struct Script {
@@ -107,6 +111,15 @@ impl Script {
                 .open_settings(Some(rest.to_owned()).filter(|s| !s.is_empty())),
             "pin" => self.shell.set_pinned(true, false),
             "unpin" => self.shell.set_pinned(false, false),
+            // `hotkeys Ctrl+Alt+Shift+F24 Ctrl+Alt+Shift+F23`, numbered from 0
+            "hotkeys" => {
+                let keys: Result<Vec<Hotkey>, _> =
+                    rest.split_whitespace().map(str::parse).collect();
+                match keys {
+                    Ok(keys) => self.shell.set_hotkeys((0..).zip(keys).collect()),
+                    Err(e) => println!("{e}"),
+                }
+            }
             "quit" => self.shell.quit(),
             "sleep" => thread::sleep(Duration::from_millis(rest.parse().unwrap_or(0))),
             // `wait painted`, `wait gone`, `wait visible` or `wait hidden`

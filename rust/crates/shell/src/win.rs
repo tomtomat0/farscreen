@@ -97,8 +97,8 @@ fn describe(monitor: HMONITOR) -> Option<(Display, f64)> {
     Some((display, f64::from(dpi) / 96.0))
 }
 
-/// A message to a window that is gone, or whose queue is full, is dropped on purpose.
-pub fn post(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
+/// False when the window is gone or its queue is full.
+pub fn post(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> bool {
     // SAFETY: no pointers are passed.
-    let _ = unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), LPARAM(lparam)) };
+    unsafe { PostMessageW(Some(hwnd), message, WPARAM(wparam), LPARAM(lparam)) }.is_ok()
 }

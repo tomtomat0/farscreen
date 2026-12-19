@@ -70,8 +70,20 @@ pub enum ShellEvent {
     BrowserGone {
         after: Duration,
     },
-    /// Windows is shutting down or signing out: there is no time for the normal quit path.
-    SessionEnd,
+    /// The computer goes to sleep when this returns, at the latest after about two seconds. Captures
+    /// and encoders must have stopped by then, or they spin when it wakes up.
+    Suspend,
+    /// It is awake again; always after a `Suspend`.
+    Resume,
+    /// The display went off or on. It can be off for hours without the computer going to sleep.
+    DisplayOn(bool),
+    /// A global hotkey was pressed, see [`ShellHandle::set_hotkeys`].
+    Hotkey(u16),
+    /// Mostly because another program uses the same keys.
+    HotkeyRefused {
+        id: u16,
+        error: ShellError,
+    },
     /// Something did not work; the shell goes on.
     Problem(ShellError),
 }
@@ -92,6 +104,12 @@ pub trait ShellHandler: 'static {
     fn command(&self, origin: Origin, command: Value, reply: Reply);
 
     fn event(&self, event: ShellEvent);
+
+    /// The program is about to be ended: by Windows, when the user signs out or shuts down, or by an
+    /// installer that replaces it. Save everything before returning, within about three seconds. In
+    /// the first case Windows ends the process as soon as this returns, or after five seconds, so
+    /// code behind [`Shell::run`] may never run. In the second it does. Called at most once.
+    fn end_session(&self);
 }
 
 pub struct ShellOptions {
@@ -198,7 +216,8 @@ impl Shell {
         self.0.handle.clone()
     }
 
-    /// Shows the tray icon and handles messages until [`ShellHandle::quit`].
+    /// Shows the tray icon and handles messages until [`ShellHandle::quit`] or until another program
+    /// closes the control window.
     pub fn run(self) -> Result<()> {
         self.0.start();
         let mut msg = MSG::default();
@@ -211,6 +230,7 @@ impl Shell {
                     _ => {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                        self.0.run_missed_requests();
                     }
                 }
             }

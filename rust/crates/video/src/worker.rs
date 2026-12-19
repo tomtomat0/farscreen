@@ -1,31 +1,36 @@
-//! The thread behind a pipeline. It paces, scales and encodes, follows the source, and moves on to
-//! the next encoder when one fails.
+//! The thread behind a pipeline. It paces, scales and encodes, follows the source, and opens the
+//! encoder again or moves on to the next one when it fails.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 use crate::capture::{CaptureTarget, Picture, Subscription};
+use crate::catalog::{self, EncoderInfo};
 use crate::clock::Timestamp;
+use crate::comeback::{Comeback, News};
 use crate::convert::{Converter, Still};
 use crate::d3d::{Device, adapter_of, adapters};
-use crate::encoder::{self, Encoder, EncoderInfo, EncoderSettings, OnUnit, Tag};
-use crate::error::{Context, Result, VideoError};
+use crate::encoder::{Encoder, EncoderSettings, OnUnit, Tag};
+use crate::error::{Context, Result, VideoError, catch};
+use crate::faults::Spot;
 use crate::geometry::{Size, output_size, size_drifted};
 use crate::h264::ParsedUnit;
+use crate::ladder::{Ladder, Load};
 use crate::mf::{Runtime, device_manager};
-use crate::pacing::{Pacer, Pacing};
+use crate::pacing::{Moment, Pacer, Pacing};
 use crate::pipeline::{
     AccessUnit, Counters, EncoderChoice, PipelineSpec, Sink, VideoEngine, VideoEvent, VideoParams,
 };
-use crate::signal::{PreciseTimer, Signal};
+use crate::recovery::{Plan, Recovery, Situation};
+use crate::signal::{FineTimer, PreciseTimer, Signal};
+use crate::warm::Kit;
 
 /// Black picture shown while there is no video source.
 const BLANK: Size = Size::new(1280, 720);
@@ -37,12 +42,15 @@ const SETTLE_CONSTANT: Duration = Duration::from_millis(1500);
 const SETTLE_LIVE: Duration = Duration::from_millis(300);
 /// An encoder that takes or returns nothing for this long is given up.
 const STALL: Duration = Duration::from_secs(3);
-/// How often an encoder that used to work is opened again before the next one is tried.
-const RETRIES: u32 = 2;
-/// Failures further apart than this have nothing to do with each other.
-const FORGIVE: Duration = Duration::from_secs(60);
-/// How soon to look again when every texture is in use.
-const RETRY_TEXTURE: Duration = Duration::from_millis(2);
+/// The same for one that never gives its textures back. There are eight, and the encoder has
+/// three pictures at most, so that is a failure and not a delay.
+const STARVED: Duration = Duration::from_secs(1);
+/// How soon to look again when every texture is in use. The encoder's signal usually comes first.
+const RETRY_TEXTURE: Duration = Duration::from_millis(10);
+/// How often to check whether the source has moved to a screen with another refresh rate.
+const CHECK_RATE: Duration = Duration::from_secs(3);
+/// Turns of the loop per second. Normal are two or three for every picture.
+const MAX_TURNS: u32 = 2000;
 
 pub(crate) enum Command {
     Source(Option<CaptureTarget>),
@@ -50,6 +58,9 @@ pub(crate) enum Command {
     Paused(bool),
     Held(bool),
     KeyFrame,
+    /// The sender is dropped when everything is released.
+    Suspend(Sender<()>),
+    Resume,
     Stop,
 }
 
@@ -57,6 +68,8 @@ pub(crate) enum Command {
 /// Fields are dropped in order: the encoder first, the device last.
 struct Route {
     encoder: Option<Encoder>,
+    /// An encoder of an earlier pipeline, to be reworked for this one.
+    spare: Option<Encoder>,
     still: Option<Still>,
     converter: Option<Converter>,
     blank: Option<Arc<Picture>>,
@@ -64,11 +77,18 @@ struct Route {
     capture: Option<Subscription>,
     manager: IMFDXGIDeviceManager,
     device: Arc<Device>,
+    _timer: Option<FineTimer>,
 }
 
 struct Drift {
     to: Size,
     since: Timestamp,
+}
+
+/// A paused picture in ordinary memory, while there is no graphics device to hold it.
+struct Keepsake {
+    size: Size,
+    pixels: Vec<u8>,
 }
 
 pub(crate) struct Worker {
@@ -80,20 +100,35 @@ pub(crate) struct Worker {
     sink: Sink,
     counters: Arc<Counters>,
 
-    /// Encoders to try. The first one is in use.
-    candidates: VecDeque<EncoderInfo>,
-    retries: u32,
-    failed_at: Option<Timestamp>,
+    /// Encoders of this computer, best first. Empty when they have to be looked up (again).
+    lineup: Vec<EncoderInfo>,
+    current: Option<EncoderInfo>,
+    /// The only encoder to consider, while it gets its chance to recover. These are names, as a
+    /// graphics card has a new id after a driver update.
+    stick_to: Option<String>,
+    worked: Vec<String>,
+    given_up: Vec<String>,
+    recovery: Recovery,
+    retry_at: Option<Timestamp>,
+    comeback: Option<Comeback>,
+    /// Waits for the next route.
+    kit: Option<Kit>,
 
     pacer: Pacer,
+    ladder: Ladder,
+    spin: SpinGuard,
     paused: bool,
     held: bool,
+    suspended: bool,
+    keepsake: Option<Keepsake>,
     /// The picture that `Route::still` shows.
     shown: Option<u64>,
     shown_time: Timestamp,
     /// The layout changed, so the still must be drawn again even if the picture is the same.
     redraw: bool,
-    /// Output size, kept while the source changes shape until the new one has settled.
+    /// The encoder did not take a new bitrate.
+    stale: bool,
+    /// Full output size, kept while the source changes shape until the new one has settled.
     locked: Option<Size>,
     drift: Option<Drift>,
     want_key: bool,
@@ -102,6 +137,8 @@ pub(crate) struct Worker {
     source_since: Timestamp,
     source_closed: bool,
     blocked_since: Option<Timestamp>,
+    starved_since: Option<Timestamp>,
+    rate_checked: Timestamp,
 }
 
 impl Worker {
@@ -117,6 +154,7 @@ impl Worker {
         let now = Timestamp::now();
         Self {
             pacer: Pacer::new(spec.pacing, spec.video.fps, now),
+            ladder: Ladder::new(spec.pacing == Pacing::Constant),
             engine,
             spec,
             inbox,
@@ -124,14 +162,24 @@ impl Worker {
             timer,
             sink,
             counters,
-            candidates: VecDeque::new(),
-            retries: 0,
-            failed_at: None,
+            lineup: Vec::new(),
+            current: None,
+            stick_to: None,
+            worked: Vec::new(),
+            given_up: Vec::new(),
+            recovery: Recovery::default(),
+            retry_at: None,
+            comeback: None,
+            kit: None,
+            spin: SpinGuard::new(now),
             paused: false,
             held: false,
+            suspended: false,
+            keepsake: None,
             shown: None,
             shown_time: now,
             redraw: false,
+            stale: false,
             locked: None,
             drift: None,
             want_key: true,
@@ -140,15 +188,18 @@ impl Worker {
             source_since: now,
             source_closed: false,
             blocked_since: None,
+            starved_since: None,
+            rate_checked: now,
         }
     }
 
     pub fn run(mut self) {
         // A late wake-up is a late picture.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-        if let Err(err) = self.serve() {
+        let result = catch("the video thread", || self.serve()).and_then(|result| result);
+        if let Err(err) = result {
             tracing::error!(%err, "video pipeline ended");
-            self.emit(VideoEvent::Failed(err));
+            self.sink.call_last(VideoEvent::Failed(err));
         }
     }
 
@@ -157,45 +208,69 @@ impl Worker {
         // Declared before the route, so that it outlives everything made with it.
         let _runtime = Runtime::enter()?;
         let mut route = None;
-        self.find_candidates()?;
-        let mut encoder = self.candidate("none found")?;
         loop {
-            loop {
-                match self.inbox.try_recv() {
-                    Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return Ok(()),
-                    Ok(command) => self.handle(command, &mut route),
-                    Err(TryRecvError::Empty) => break,
+            // In standby there is nothing to wake for but a command, however long it lasts.
+            let command = match self.suspended {
+                true => self.inbox.recv().map_err(|_| TryRecvError::Disconnected),
+                false => self.inbox.try_recv(),
+            };
+            match command {
+                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => break,
+                Ok(command) => {
+                    self.handle(command, &mut route);
+                    continue;
                 }
+                Err(TryRecvError::Empty) => {}
             }
-            if let Err(err) = self.step(&encoder, &mut route) {
-                if self.should_move_on(&err, &encoder, route.take()) {
-                    self.candidates.pop_front();
+            if let Some(err) = self.sink.take_panic() {
+                return Err(err);
+            }
+            self.spin.check();
+            if let Some(at) = self.retry_at {
+                if Timestamp::now() < at {
+                    self.timer.wait(&self.signal, at);
+                    continue;
                 }
-                encoder = self.candidate(&err.to_string())?;
+                self.retry_at = None;
+            }
+            self.check_comeback(&mut route);
+            if let Err(err) = self.step(&mut route) {
+                self.recover(err, &mut route)?;
             }
         }
-    }
-
-    fn emit(&self, event: VideoEvent) {
-        (self.sink.lock())(event);
-    }
-
-    fn find_candidates(&mut self) -> Result<()> {
-        let adapters = adapters()?;
-        let home = adapter_of(self.spec.source, &adapters).map(|adapter| adapter.id);
-        self.candidates = encoder::list(&adapters, home).into();
-        match &self.spec.encoder {
-            EncoderChoice::Auto => {}
-            EncoderChoice::Software => self.candidates.retain(|info| !info.is_hardware()),
-            EncoderChoice::Named(name) => self.candidates.retain(|info| info.name.contains(name)),
+        if let Some(route) = route {
+            self.hand_back(route);
         }
         Ok(())
     }
 
-    /// The best encoder that has not failed yet.
-    fn candidate(&self, last_error: &str) -> Result<EncoderInfo> {
-        let first = self.candidates.front().cloned();
-        first.ok_or_else(|| VideoError::NoEncoder(last_error.into()))
+    fn emit(&self, event: VideoEvent) {
+        // The loop above notices a panic.
+        let _ = self.sink.call(event);
+    }
+
+    /// The best encoder that has not been given up.
+    fn choose_encoder(&mut self) -> Result<EncoderInfo> {
+        if self.lineup.is_empty() {
+            let adapters = adapters()?;
+            let home = adapter_of(self.spec.source, &adapters).map(|adapter| adapter.id);
+            self.lineup = catalog::encoders(&adapters, home);
+            match &self.spec.encoder {
+                EncoderChoice::Auto => {}
+                EncoderChoice::Software => self.lineup.retain(|info| !info.is_hardware()),
+                EncoderChoice::Named(name) => self.lineup.retain(|info| info.name.contains(name)),
+            }
+        }
+        let found = self.lineup.iter().find(|info| match &self.stick_to {
+            Some(name) => info.name == *name,
+            None => !self.given_up.contains(&info.name),
+        });
+        let found = found.cloned().ok_or_else(|| {
+            let name = self.stick_to.as_deref().unwrap_or("every encoder");
+            VideoError::NoEncoder(format!("{name} is gone"))
+        })?;
+        self.current = Some(found.clone());
+        Ok(found)
     }
 
     fn handle(&mut self, command: Command, route: &mut Option<Route>) {
@@ -210,33 +285,66 @@ impl Worker {
             Command::Video(video) => self.configure(video, route.as_mut()),
             Command::Paused(paused) if paused != self.paused => {
                 self.paused = paused;
+                self.keepsake = None;
                 if let Some(route) = route {
                     self.freeze(route);
                 }
             }
-            Command::Held(held) => self.held = held,
+            Command::Held(held) => {
+                self.held = held;
+                self.ladder.restart();
+            }
             Command::KeyFrame => self.want_key = true,
-            Command::Paused(_) | Command::Stop => {}
+            Command::Suspend(working) => {
+                self.suspended = true;
+                self.leave(route);
+                self.kit = None;
+                self.comeback = None;
+                self.engine.warm().clear();
+                drop(working);
+            }
+            Command::Resume if self.suspended => {
+                self.suspended = false;
+                // A new beginning, also for a graphics card that was given up.
+                catalog::forget();
+                self.lineup.clear();
+                self.given_up.clear();
+                self.stick_to = None;
+                self.retry_at = None;
+                self.recovery = Recovery::default();
+                self.begin_again();
+            }
+            Command::Paused(_) | Command::Resume | Command::Stop => {}
         }
+    }
+
+    /// After a gap in the stream.
+    fn begin_again(&mut self) {
+        self.want_key = true;
+        self.blocked_since = None;
+        self.starved_since = None;
+        self.stale = false;
+        self.pacer.restart(Timestamp::now());
+        self.ladder.restart();
     }
 
     fn configure(&mut self, video: VideoParams, route: Option<&mut Route>) {
         let old = std::mem::replace(&mut self.spec.video, video);
-        if old == video {
-            return;
-        }
-        self.redraw = true;
         if (old.max_width, old.max_height) != (video.max_width, video.max_height) {
             self.locked = None;
             self.drift = None;
+            self.redraw = true;
         }
-        let Some(route) = route else {
-            self.pacer.set_fps(video.fps);
-            return;
-        };
+        if old.underscan_percent != video.underscan_percent {
+            self.redraw = true;
+        }
         if old.fps != video.fps {
             self.pacer.set_fps(video.fps);
-            route.encoder = None;
+        }
+        let Some(route) = route else { return };
+        if old.fps != video.fps {
+            // The encoder starts anew for this, and then takes the bitrate as well.
+            self.redraw = true;
             if let Some(subscription) = &route.capture {
                 subscription.set_fps(video.fps);
             }
@@ -244,7 +352,7 @@ impl Worker {
             && let Some(encoder) = &mut route.encoder
             && !encoder.set_bitrate(video.bitrate_kbps)
         {
-            route.encoder = None;
+            self.stale = true;
         }
     }
 
@@ -264,33 +372,75 @@ impl Worker {
         }
     }
 
+    /// Lets go of the graphics card, but not of a paused picture.
+    fn leave(&mut self, route: &mut Option<Route>) {
+        let Some(route) = route.take() else {
+            return;
+        };
+        if let Some(frozen) = &route.frozen {
+            let size = frozen.size;
+            match route.device.read_bgra(&frozen.texture, size) {
+                Ok(pixels) => self.keepsake = Some(Keepsake { size, pixels }),
+                // The stream will show black instead.
+                Err(err) => tracing::warn!(%err, "the paused picture is lost"),
+            }
+        }
+        self.shown = None;
+    }
+
+    /// Leaves a working encoder to the next pipeline.
+    fn hand_back(&self, mut route: Route) {
+        let Some(mut encoder) = route.encoder.take() else {
+            return;
+        };
+        encoder.mute();
+        let usable = encoder.info().is_hardware()
+            && encoder.has_delivered()
+            && !route.device.is_lost()
+            && encoder.quiet().is_ok();
+        let kit = usable.then(|| Kit {
+            encoder,
+            manager: route.manager.clone(),
+            device: Arc::clone(&route.device),
+        });
+        drop(route);
+        if let Some(kit) = kit {
+            self.engine.warm().put(kit);
+        }
+    }
+
     /// Sends a picture if one is due, otherwise waits for that moment or for news.
-    fn step(&mut self, info: &EncoderInfo, slot: &mut Option<Route>) -> Result<()> {
+    fn step(&mut self, slot: &mut Option<Route>) -> Result<()> {
         let route = match slot {
             Some(route) => route,
-            None => slot.insert(self.open_route(info)?),
+            None => {
+                let info = self.choose_encoder()?;
+                slot.insert(self.open_route(&info)?)
+            }
         };
-        if let Some(subscription) = &route.capture
-            && subscription.capture.is_closed()
-        {
-            self.report_source_closed();
-        }
         let now = Timestamp::now();
+        if let Some(Subscription { capture, .. }) = &route.capture {
+            if capture.is_closed() {
+                self.report_source_closed();
+            } else if now.since(self.rate_checked) > CHECK_RATE {
+                self.rate_checked = now;
+                capture.limit_rate();
+            }
+        }
+        if let Some(err) = route.encoder.as_ref().and_then(Encoder::take_failure) {
+            return Err(err);
+        }
         if self.held {
             // An encoder without pictures is not stuck.
             self.blocked_since = None;
-            self.timer
-                .wait(&self.signal, now + Duration::from_millis(100));
-            return match route.encoder.as_ref().and_then(Encoder::take_failure) {
-                Some(err) => Err(err),
-                None => Ok(()),
-            };
+            let check = now + Duration::from_millis(100);
+            self.timer.wait(&self.signal, check);
+            return Ok(());
         }
-        let due = self.pacer.next(self.is_fresh(route) || self.want_key);
+        self.adapt_size(now);
+        let urgent = self.want_key || self.redraw || self.stale || route.still.is_none();
+        let due = self.pacer.next(self.fresh(route), urgent);
         if let Some(encoder) = &route.encoder {
-            if let Some(err) = encoder.take_failure() {
-                return Err(err);
-            }
             if encoder.is_ready() {
                 self.blocked_since = None;
             } else if now >= due {
@@ -311,54 +461,68 @@ impl Worker {
             self.timer.wait(&self.signal, due);
             return Ok(());
         }
-        self.send(info, route, now)
+        self.send(route, now)
     }
 
-    /// There is a picture that has not been sent yet.
-    fn is_fresh(&self, route: &Route) -> bool {
-        if self.redraw || route.still.is_none() {
-            return true;
-        }
-        let newest = match (&route.frozen, &route.capture) {
-            (Some(frozen), _) => Some(frozen.id),
-            (None, Some(subscription)) => subscription.capture.latest_id(),
-            (None, None) => route.blank.as_ref().map(|blank| blank.id),
+    /// When the newest picture was drawn, if it has not been sent yet.
+    fn fresh(&self, route: &Route) -> Option<Timestamp> {
+        let (id, drawn) = match (&route.frozen, &route.capture) {
+            (Some(frozen), _) => (frozen.id, frozen.time),
+            (None, Some(subscription)) if !self.paused => subscription.capture.newest()?,
+            _ => return None,
         };
-        newest.is_some() && newest != self.shown
+        (Some(id) != self.shown).then_some(drawn)
     }
 
-    fn send(&mut self, info: &EncoderInfo, route: &mut Route, now: Timestamp) -> Result<()> {
+    fn send(&mut self, route: &mut Route, now: Timestamp) -> Result<()> {
         let picture = self.picture(route, now)?;
         if let Some(picture) = &picture {
-            let size = self.layout(picture, now);
-            self.open_encoder(info, route, size)?;
+            let full = self.layout(picture, now);
+            self.open_encoder(route, self.ladder.size(full))?;
         }
-        let fresh = picture
+        let step = match &route.capture {
+            Some(subscription) => subscription.capture.step(),
+            None => Duration::ZERO,
+        };
+        let new = picture
             .as_ref()
-            .is_some_and(|picture| self.redraw || self.shown != Some(picture.id));
+            .filter(|picture| self.shown != Some(picture.id));
+        let moment = |new: &Arc<Picture>| Moment {
+            drawn: new.time,
+            arrived: new.arrived,
+        };
+        let fresh = new.filter(|picture| !picture.blank).map(moment);
+        let changed = new.is_some() || self.redraw && picture.is_some();
         let (Some(converter), Some(encoder)) = (&mut route.converter, &mut route.encoder) else {
-            self.pacer.sent(now, false);
+            self.pacer.sent(now, None, step);
             return Ok(());
         };
         if !encoder.is_ready() {
             return Ok(()); // just opened; it signals when it wants the first picture
         }
         if let Some(picture) = &picture
-            && (fresh || route.still.is_none())
+            && (changed || route.still.is_none())
         {
             // First let go of the old texture, so that it can be used again.
             route.still = None;
-            route.still = converter.convert(picture, self.spec.video.underscan_percent)?;
-            self.shown = Some(picture.id);
+            if !self.engine.faults().no_textures() {
+                route.still = converter.convert(picture, self.spec.video.underscan_percent)?;
+            }
             self.shown_time = picture.time;
             self.redraw = route.still.is_none();
             if self.redraw {
+                let since = *self.starved_since.get_or_insert(now);
+                if now.since(since) > STARVED {
+                    return Err(VideoError::EncoderStalled(encoder.info().name.clone()));
+                }
                 self.timer.wait(&self.signal, now + RETRY_TEXTURE);
                 return Ok(());
             }
+            self.starved_since = None;
+            self.shown = Some(picture.id);
         }
         let Some(still) = &route.still else {
-            self.pacer.sent(now, false);
+            self.pacer.sent(now, None, step);
             return Ok(()); // a new source, and nothing older to repeat
         };
         let interval = self.spec.key_frame_interval;
@@ -367,16 +531,18 @@ impl Worker {
         let tag = Tag {
             time,
             picture_time: self.shown_time,
-            repeated: !fresh,
+            repeated: !changed,
         };
         let duration = Duration::from_secs(1) / self.spec.video.fps.max(1);
+        let hardware = encoder.info().is_hardware();
+        self.engine.faults().check(Spot::Encode { hardware })?;
         encoder.encode(still, duration, tag, key)?;
         self.last_time = time;
         if key {
             self.want_key = false;
             self.last_key = now;
         }
-        self.pacer.sent(now, fresh);
+        self.pacer.sent(now, fresh, step);
         Ok(())
     }
 
@@ -385,7 +551,10 @@ impl Worker {
         if let Some(frozen) = &route.frozen {
             return Ok(Some(Arc::clone(frozen)));
         }
-        if let Some(subscription) = &route.capture {
+        // Paused without a picture to show: black, never what is on the screen now.
+        if let Some(subscription) = &route.capture
+            && !self.paused
+        {
             if let Some(picture) = subscription.capture.latest() {
                 return Ok(Some(picture));
             }
@@ -400,7 +569,7 @@ impl Worker {
         Ok(route.blank.clone())
     }
 
-    /// Output size for this picture.
+    /// Full output size for this picture, before any reduction for a low bitrate.
     fn layout(&mut self, picture: &Picture, now: Timestamp) -> Size {
         let video = &self.spec.video;
         let max = Size::new(video.max_width, video.max_height);
@@ -441,26 +610,62 @@ impl Worker {
         }
     }
 
+    /// Makes the picture smaller or larger to suit the bitrate.
+    fn adapt_size(&mut self, now: Timestamp) {
+        let Some(full) = self.locked else { return };
+        let load = Load {
+            full,
+            fps: self.spec.video.fps,
+            kbps: self.spec.video.bitrate_kbps,
+            bytes: self.counters.bytes.load(Ordering::Relaxed),
+        };
+        if self.ladder.update(now, load) {
+            let size = self.ladder.size(full);
+            tracing::info!(?size, kbps = load.kbps, "new picture size for this bitrate");
+            self.redraw = true;
+        }
+    }
+
     fn open_route(&mut self, info: &EncoderInfo) -> Result<Route> {
+        let started = Timestamp::now();
         let adapters = adapters()?;
         let adapter = match info.adapter {
             Some(id) => adapters.iter().find(|adapter| adapter.id == id),
             None => adapter_of(self.spec.source, &adapters),
         };
         let adapter = adapter.context("find the graphics card")?;
+        let kit = self.kit.take().filter(|kit| kit.encoder.info() == info);
+        let kit = kit.or_else(|| self.engine.warm().take(info));
         let device = self.engine.device(adapter)?;
+        // Captures are shared through the device, so there must be only one.
+        let kit = kit.filter(|kit| Arc::ptr_eq(&kit.device, &device));
+        let (manager, spare) = match kit {
+            Some(kit) => (kit.manager, Some(kit.encoder)),
+            None => (device_manager(&device)?, None),
+        };
+        let warm = spare.is_some();
         let mut route = Route {
             encoder: None,
+            spare,
             still: None,
             converter: None,
             blank: None,
             frozen: None,
             capture: None,
-            manager: device_manager(&device)?,
+            manager,
             device,
+            _timer: info.is_hardware().then(FineTimer::start),
         };
         self.shown = None;
+        if self.paused
+            && let Some(Keepsake { size, pixels }) = self.keepsake.take()
+        {
+            let frozen = Picture::from_pixels(&route.device, size, &pixels)?;
+            route.frozen = Some(Arc::new(frozen));
+        }
         self.attach_source(&mut route);
+        let took = Timestamp::now().since(started);
+        tracing::debug!(?took, warm, "graphics device and capture ready");
         Ok(route)
     }
 
@@ -495,15 +700,45 @@ impl Worker {
         }
     }
 
-    fn open_encoder(&mut self, info: &EncoderInfo, route: &mut Route, size: Size) -> Result<()> {
+    fn settings(&self, size: Size) -> EncoderSettings {
+        EncoderSettings {
+            size,
+            fps: self.spec.video.fps,
+            bitrate_kbps: self.spec.video.bitrate_kbps,
+            profile: self.spec.profile,
+            rate_control: self.spec.rate_control,
+        }
+    }
+
+    /// Makes sure that the encoder has this size and the settings of now.
+    fn open_encoder(&mut self, route: &mut Route, size: Size) -> Result<()> {
+        let settings = self.settings(size);
         if let Some(encoder) = &route.encoder
-            && encoder.settings().size == size
+            && encoder.settings().same_format(&settings)
+            && !self.stale
         {
             return Ok(());
         }
-        let video = &self.spec.video;
+        let info = self.current.clone().context("choose an encoder")?;
+        let started = Timestamp::now();
+        let same_format = route
+            .encoder
+            .as_ref()
+            .is_some_and(|encoder| encoder.settings().same_format(&settings));
         // One session at a time: graphics cards allow only a few.
-        route.encoder = None;
+        let old = route.encoder.take().or_else(|| route.spare.take());
+        let hardware = info.is_hardware();
+        self.engine.faults().check(Spot::Open { hardware })?;
+        let reworked = old.and_then(|mut encoder| {
+            let (signal, deliver) = (Arc::clone(&self.signal), self.deliver(size));
+            match encoder.rework(settings, signal, deliver) {
+                Ok(()) => Some(encoder),
+                Err(err) => {
+                    tracing::debug!(%err, "opening a new encoder instead");
+                    None
+                }
+            }
+        });
         if route.converter.as_ref().is_none_or(|c| c.output() != size) {
             route.still = None;
             route.converter = None;
@@ -511,34 +746,41 @@ impl Worker {
                 Arc::clone(&route.device),
                 &route.manager,
                 size,
-                video.fps,
-                Encoder::memory(info),
+                settings.fps,
+                Encoder::memory(&info),
             )?);
         }
-        let settings = EncoderSettings {
-            size,
-            fps: video.fps,
-            bitrate_kbps: video.bitrate_kbps,
-            profile: self.spec.profile,
-            rate_control: self.spec.rate_control,
+        let reused = reworked.is_some();
+        let encoder = match reworked {
+            Some(encoder) => encoder,
+            None => Encoder::open(
+                &info,
+                settings,
+                &route.manager,
+                Arc::clone(&self.signal),
+                self.deliver(size),
+            )?,
         };
-        let encoder = Encoder::open(
-            info,
-            settings,
-            &route.manager,
-            Arc::clone(&self.signal),
-            self.deliver(size),
-        )?;
-        tracing::info!(encoder = info.name, ?size, "video encoder opened");
+        route.encoder = Some(encoder);
+        let took = Timestamp::now().since(started);
+        tracing::info!(
+            encoder = info.name,
+            ?size,
+            ?took,
+            reused,
+            "video encoder ready"
+        );
         self.counters.width.store(size.width, Ordering::Relaxed);
         self.counters.height.store(size.height, Ordering::Relaxed);
-        self.emit(VideoEvent::Started {
-            encoder: encoder.info().clone(),
-            width: size.width,
-            height: size.height,
-        });
-        route.encoder = Some(encoder);
+        if !(reused && same_format) {
+            self.emit(VideoEvent::Started {
+                encoder: info,
+                width: size.width,
+                height: size.height,
+            });
+        }
         self.want_key = true;
+        self.stale = false;
         self.blocked_since = None;
         Ok(())
     }
@@ -546,6 +788,7 @@ impl Worker {
     /// What happens to finished pictures, on the encoder's thread.
     fn deliver(&self, size: Size) -> OnUnit {
         let (sink, counters) = (Arc::clone(&self.sink), Arc::clone(&self.counters));
+        let signal = Arc::clone(&self.signal);
         Box::new(move |unit: ParsedUnit, tag: Tag| {
             let encoded = Timestamp::now();
             let add = |counter: &AtomicU64, value| counter.fetch_add(value, Ordering::Relaxed);
@@ -553,7 +796,7 @@ impl Worker {
             add(&counters.repeated, u64::from(tag.repeated));
             add(&counters.key_frames, u64::from(unit.key));
             add(&counters.bytes, unit.annex_b.len() as u64);
-            (sink.lock())(VideoEvent::Frame(AccessUnit {
+            let sent = sink.call(VideoEvent::Frame(AccessUnit {
                 time: tag.time,
                 picture_time: tag.picture_time,
                 encoded,
@@ -564,37 +807,141 @@ impl Worker {
                 height: size.height,
                 annex_b: unit.annex_b,
             }));
+            if sent.is_err() {
+                signal.set(); // so that the worker ends the pipeline at once
+            }
         })
     }
 
-    /// After a failure everything is opened again. True when that should happen with the next
-    /// encoder, because this one does not work or keeps failing.
-    fn should_move_on(
-        &mut self,
-        err: &VideoError,
-        info: &EncoderInfo,
-        route: Option<Route>,
-    ) -> bool {
-        let now = Timestamp::now();
-        tracing::warn!(%err, encoder = info.name, "video encoding failed");
-        let worked = route
+    /// After a failure everything is opened again, with the same encoder or with the next one.
+    fn recover(&mut self, err: VideoError, route: &mut Option<Route>) -> Result<()> {
+        let info = self.current.clone();
+        let name = info.as_ref().map(|info| info.name.clone());
+        let name = name.unwrap_or_default();
+        tracing::warn!(%err, encoder = name, "video encoding failed");
+        self.counters.restarts.fetch_add(1, Ordering::Relaxed);
+        let delivered = route
             .as_ref()
             .and_then(|route| route.encoder.as_ref())
             .is_some_and(Encoder::has_delivered);
-        drop(route);
-        if self.failed_at.is_none_or(|at| now.since(at) > FORGIVE) {
-            self.retries = 0;
+        if delivered && !self.worked.contains(&name) {
+            self.worked.push(name.clone());
         }
-        self.failed_at = Some(now);
-        self.want_key = true;
-        self.blocked_since = None;
-        if worked && self.retries < RETRIES {
-            self.retries += 1;
-            // After a driver restart the card needs a moment.
-            std::thread::sleep(Duration::from_millis(250));
-            return false;
+        self.leave(route);
+        self.begin_again();
+
+        let given_up = |info: &EncoderInfo| self.given_up.contains(&info.name);
+        let situation = Situation {
+            worked: self.worked.contains(&name),
+            any_worked: !self.worked.is_empty(),
+            others: (self.lineup.iter()).any(|info| info.name != name && !given_up(info)),
+        };
+        let now = Timestamp::now();
+        match self.recovery.failed(now, situation) {
+            Plan::Again(pause) => {
+                self.look_again();
+                self.stick_to = Some(name);
+                self.retry_at = Some(now + pause);
+            }
+            Plan::Next => {
+                self.stick_to = None;
+                if situation.worked && info.is_some_and(|info| info.is_hardware()) {
+                    self.wait_for_comeback(name.clone());
+                }
+                self.given_up.push(name);
+            }
+            Plan::StartOver(pause) => {
+                self.look_again();
+                self.stick_to = None;
+                self.given_up.clear();
+                self.comeback = None;
+                self.retry_at = Some(now + pause);
+            }
+            Plan::GiveUp => {
+                return Err(match err {
+                    VideoError::NoEncoder(_) => err,
+                    err => VideoError::NoEncoder(err.to_string()),
+                });
+            }
         }
-        self.retries = 0;
-        true
+        Ok(())
+    }
+
+    /// The graphics cards may have changed.
+    fn look_again(&mut self) {
+        catalog::forget();
+        self.lineup.clear();
+    }
+
+    fn wait_for_comeback(&mut self, name: String) {
+        let at = Timestamp::now() + self.recovery.next_comeback();
+        self.comeback = Some(Comeback::new(name, at));
+    }
+
+    /// Returns to a graphics card that was given up, once it has proved that it works.
+    fn check_comeback(&mut self, route: &mut Option<Route>) {
+        let Some(mut comeback) = self.comeback.take() else {
+            return;
+        };
+        match comeback.poll() {
+            News::Nothing => self.comeback = Some(comeback),
+            News::Due => {
+                // As large as it can get, because not every encoder can grow later.
+                let settings = self.settings(self.locked.unwrap_or(BLANK));
+                let signal = Arc::clone(&self.signal);
+                match comeback.begin(self.engine.clone(), settings, signal) {
+                    Ok(()) => self.comeback = Some(comeback),
+                    Err(err) => {
+                        tracing::warn!(%err, "cannot try the graphics card");
+                        self.wait_for_comeback(comeback.name);
+                    }
+                }
+            }
+            News::Failed => self.wait_for_comeback(comeback.name),
+            News::Works(kit) => {
+                tracing::info!(encoder = comeback.name, "the graphics card works again");
+                self.given_up.retain(|name| *name != comeback.name);
+                self.stick_to = None;
+                self.lineup.clear();
+                self.leave(route);
+                self.kit = Some(*kit);
+                self.begin_again();
+            }
+        }
+    }
+}
+
+/// The last line of defence: whatever makes the loop turn without waiting, it must not eat a
+/// processor. That has happened when a laptop went to standby during a capture.
+struct SpinGuard {
+    since: Timestamp,
+    turns: u32,
+    warned: bool,
+}
+
+impl SpinGuard {
+    fn new(now: Timestamp) -> Self {
+        Self {
+            since: now,
+            turns: 0,
+            warned: false,
+        }
+    }
+
+    fn check(&mut self) {
+        self.turns += 1;
+        if self.turns < MAX_TURNS {
+            return;
+        }
+        let now = Timestamp::now();
+        if now.since(self.since) > Duration::from_secs(1) {
+            (self.since, self.turns) = (now, 0);
+            return;
+        }
+        if !std::mem::replace(&mut self.warned, true) {
+            tracing::error!("the video thread turns without waiting, slowing it down");
+        }
+        // Until the second is over.
+        std::thread::sleep(Duration::from_millis(10));
     }
 }

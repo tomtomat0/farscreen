@@ -1,6 +1,7 @@
 //! The life of the windows, their pages and the browser processes behind them.
 
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     rc::Rc,
     sync::atomic::Ordering::SeqCst,
@@ -10,8 +11,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, ICoreWebView2Controller,
-    ICoreWebView2Environment,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, ICoreWebView2Environment,
 };
 use windows::{
     Win32::{
@@ -26,22 +26,26 @@ use crate::{
     error::{Result, ShellError},
     handle::{Reply, Request},
     icon::Icon,
-    inner::{Inner, TIMER_PAGES},
+    inner::{Inner, TIMER_PAGES, TIMER_SETTLED},
     placement::Rect,
     shell::{ShellEvent, WindowKind, current},
-    webview::{self, PageEvent, WebView},
+    webview::{self, Controller, PageEvent, WebView},
     win::{display_of, instance},
 };
 
 /// Logical pixels, as in the Electron version.
 const SETTINGS_SIZE: (f64, f64) = (820.0, 640.0);
 const PAGE_RETRY: Duration = Duration::from_millis(500);
+/// Closing a page less than about 250 ms after its controller came leaks two or three process handles
+/// inside the WebView2 runtime (seen in 159, also in a program with nothing else in it).
+const SETTLE: Duration = Duration::from_secs(1);
 const WINDOW_ICON: &str = "assets/icon.ico";
 
 pub(crate) enum Browser {
     None,
     Starting,
-    Ready(ICoreWebView2Environment),
+    /// With the number its exit event carries.
+    Ready(u64, ICoreWebView2Environment),
 }
 
 /// A browser whose pages are closed but whose processes have not all ended.
@@ -50,6 +54,14 @@ pub(crate) struct Leaving {
     pub since: Instant,
     /// Dropping it would also drop the exit event.
     _environment: ICoreWebView2Environment,
+}
+
+/// The page of a closed window, kept until `SETTLE` is over. In the order to drop: the page needs its
+/// window until the end.
+pub(crate) struct Settling {
+    /// A `WebView`, or a `Controller` that never got that far.
+    _view: Box<dyn Any>,
+    _page: Rc<Page>,
 }
 
 /// One window with its page.
@@ -61,6 +73,8 @@ pub(crate) struct Page {
     pub section: RefCell<Option<String>>,
     view: RefCell<Option<Rc<WebView>>>,
     starting: Cell<bool>,
+    /// When the controller came.
+    started: Cell<Option<Instant>>,
     failed_before: Cell<bool>,
     /// The page listens, and has asked for its first state.
     pub ready: Cell<bool>,
@@ -136,6 +150,7 @@ impl Inner {
             section: RefCell::new(section),
             view: RefCell::default(),
             starting: Cell::new(false),
+            started: Cell::new(None),
             failed_before: Cell::new(false),
             ready: Cell::new(false),
             painted: Cell::new(false),
@@ -235,9 +250,12 @@ impl Inner {
         };
         self.handle.0.windows[kind as usize].store(0, SeqCst);
         let was_visible = page.visible.replace(false);
+        // SAFETY: hides our own window.
+        let _ = unsafe { ShowWindow(page.hwnd, SW_HIDE) };
         // A caller may still hold the page, so do not wait for its drop.
-        drop(page.view.take());
-        drop(page);
+        if let Some(view) = page.view.take() {
+            self.close_view(view, page);
+        }
         if kind == WindowKind::Panel {
             self.stop_linger();
             self.handle.0.panel_visible.store(false, SeqCst);
@@ -274,19 +292,22 @@ impl Inner {
         let environment = match &*self.browser.borrow() {
             Browser::Starting => return,
             Browser::None => None,
-            Browser::Ready(environment) => Some(environment.clone()),
+            Browser::Ready(_, environment) => Some(environment.clone()),
         };
         let Some(environment) = environment else {
             return self.start_browser();
         };
         for page in waiting {
             page.starting.set(true);
-            let (kind, id) = (page.kind, page.id);
             let same = environment.clone();
-            let asked = webview::create_controller(&environment, page.hwnd, move |result| {
+            // Holds the window too, also when it is closed meanwhile: without a parent WebView2 gives
+            // up at once and leaves the browser it has just launched behind, suspended.
+            let (awaited, hwnd) = (self.awaited.clone(), page.hwnd);
+            let asked = webview::create_controller(&environment, hwnd, move |result| {
                 if let Some(shell) = current() {
-                    shell.view_created(kind, id, &same, result);
+                    shell.view_created(page, &same, result);
                 }
+                drop(awaited);
             });
             if let Err(e) = asked {
                 return self.views_failed(ShellError::WebView(e));
@@ -295,24 +316,29 @@ impl Inner {
     }
 
     fn start_browser(self: &Rc<Self>) {
-        let run = self.browser_run.get() + 1;
-        self.browser_run.set(run);
         self.browser.replace(Browser::Starting);
+        let awaited = self.awaited.clone();
         let started =
             webview::create_environment(&self.data_folder, &self.switches, move |result| {
                 if let Some(shell) = current() {
-                    shell.browser_started(run, result);
+                    shell.browser_started(result);
                 }
+                drop(awaited);
             });
         if let Err(e) = started {
             self.views_failed(e);
         }
     }
 
-    fn browser_started(self: &Rc<Self>, run: u64, result: WinResult<ICoreWebView2Environment>) {
-        if run != self.browser_run.get() || !matches!(*self.browser.borrow(), Browser::Starting) {
-            return; // every window was closed meanwhile
+    fn browser_started(self: &Rc<Self>, result: WinResult<ICoreWebView2Environment>) {
+        if self.open_pages().is_empty() {
+            // Every window was closed meanwhile. No process runs before the first page, so there
+            // would be no exit event either.
+            self.browser.replace(Browser::None);
+            return;
         }
+        let run = self.browser_run.get() + 1;
+        self.browser_run.set(run);
         let handle = self.handle.clone();
         let ready = result.and_then(|environment| {
             webview::on_browser_exit(&environment, move || {
@@ -322,7 +348,7 @@ impl Inner {
         });
         match ready {
             Ok(environment) => {
-                self.browser.replace(Browser::Ready(environment));
+                self.browser.replace(Browser::Ready(run, environment));
                 self.start_views();
             }
             Err(e) => self.views_failed(ShellError::WebView(e)),
@@ -331,20 +357,20 @@ impl Inner {
 
     fn view_created(
         self: &Rc<Self>,
-        kind: WindowKind,
-        id: u64,
+        page: Rc<Page>,
         environment: &ICoreWebView2Environment,
-        result: WinResult<ICoreWebView2Controller>,
+        result: WinResult<Controller>,
     ) {
-        let Some(page) = self.page(kind).filter(|p| p.id == id) else {
-            // The window was closed while its page was being created.
+        page.starting.set(false);
+        page.started.set(Some(Instant::now()));
+        let open = self.page(page.kind).is_some_and(|p| p.id == page.id);
+        if !open || page.view().is_some() {
+            // The window was closed while its page was being created, or got one from a second try.
             if let Ok(controller) = result {
-                // SAFETY: closes the controller this callback was given.
-                let _ = unsafe { controller.Close() };
+                self.close_view(controller, page);
             }
             return;
-        };
-        page.starting.set(false);
+        }
         match result.and_then(|controller| self.set_up_view(&page, environment, controller)) {
             Ok(view) => {
                 page.view.replace(Some(view.clone()));
@@ -358,11 +384,26 @@ impl Inner {
         }
     }
 
+    /// Closes the page of a window, which must not be drawn any more, as soon as that is safe.
+    fn close_view(&self, view: impl Any, page: Rc<Page>) {
+        let settled = page.started.get().is_none_or(|t| t.elapsed() >= SETTLE);
+        let settling = Settling {
+            _view: Box::new(view),
+            _page: page,
+        };
+        // Handles do not matter when the program ends.
+        if settled || self.quitting.get() {
+            return drop(settling);
+        }
+        self.settling.borrow_mut().push(settling);
+        self.set_timer(TIMER_SETTLED, SETTLE);
+    }
+
     fn set_up_view(
         &self,
         page: &Page,
         environment: &ICoreWebView2Environment,
-        controller: ICoreWebView2Controller,
+        controller: Controller,
     ) -> WinResult<Rc<WebView>> {
         let (window, id) = (page.kind, page.id);
         let handle = self.handle.clone();
@@ -434,13 +475,15 @@ impl Inner {
         self.set_timer(TIMER_PAGES, PAGE_RETRY);
     }
 
-    /// Lets the browser go when no window is left. Its processes end by themselves.
+    /// Lets the browser go when no window is left. Its processes end by themselves. One that is still
+    /// starting is dealt with when it is ready.
     fn release_browser(&self) {
-        if self.open_pages().is_empty()
-            && let Browser::Ready(environment) = self.browser.replace(Browser::None)
-        {
+        if !self.open_pages().is_empty() || !matches!(*self.browser.borrow(), Browser::Ready(..)) {
+            return;
+        }
+        if let Browser::Ready(run, environment) = self.browser.replace(Browser::None) {
             self.leaving.borrow_mut().push(Leaving {
-                run: self.browser_run.get(),
+                run,
                 since: Instant::now(),
                 _environment: environment,
             });

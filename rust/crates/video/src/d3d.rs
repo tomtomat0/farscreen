@@ -4,10 +4,11 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::{HMODULE, HWND, LUID};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SDK_VERSION,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -156,18 +157,8 @@ impl Device {
     /// A BGRA texture that the video processor can read.
     pub fn bgra_texture(&self, size: Size, pixels: Option<&[u8]>) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: size.width,
-            Height: size.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-            ..Default::default()
+            ..bgra_desc(size)
         };
         let data = pixels.map(|pixels| {
             assert_eq!(pixels.len(), size.width as usize * size.height as usize * 4);
@@ -192,19 +183,82 @@ impl Device {
     /// Copies the top left `size` of a BGRA texture into one of its own.
     pub fn copy_bgra(&self, source: &ID3D11Texture2D, size: Size) -> Result<ID3D11Texture2D> {
         let copy = self.bgra_texture(size, None)?;
-        let area = D3D11_BOX {
-            left: 0,
-            top: 0,
-            front: 0,
-            right: size.width,
-            bottom: size.height,
-            back: 1,
-        };
+        let area = whole(size);
         unsafe {
             self.context
                 .CopySubresourceRegion(&copy, 0, 0, 0, 0, source, 0, Some(&area));
         }
         Ok(copy)
+    }
+
+    /// Like [`Device::read_bgra`], but halves the picture on the graphics card while it stays at
+    /// least as large as `wanted`. Returns the pixels and their size.
+    pub fn read_reduced(
+        &self,
+        source: &ID3D11Texture2D,
+        size: Size,
+        wanted: Size,
+    ) -> Result<(Vec<u8>, Size)> {
+        const WHAT: &str = "make a small picture";
+        let ratio = (size.width / wanted.width.max(1)).min(size.height / wanted.height.max(1));
+        let level = ratio.max(1).ilog2();
+        let desc = D3D11_TEXTURE2D_DESC {
+            MipLevels: level + 1,
+            MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            ..bgra_desc(size)
+        };
+        let area = whole(size);
+        let (mut texture, mut view) = (None, None);
+        let reduced = unsafe {
+            self.d3d
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .context(WHAT)?;
+            let texture = texture.context(WHAT)?;
+            self.d3d
+                .CreateShaderResourceView(&texture, None, Some(&mut view))
+                .context(WHAT)?;
+            self.context
+                .CopySubresourceRegion(&texture, 0, 0, 0, 0, source, 0, Some(&area));
+            self.context.GenerateMips(&view.context(WHAT)?);
+            texture
+        };
+        let size = Size::new(size.width >> level, size.height >> level);
+        Ok((self.read(&reduced, level, size)?, size))
+    }
+
+    /// The top left `size` of a BGRA texture in ordinary memory, rows tightly packed.
+    pub fn read_bgra(&self, source: &ID3D11Texture2D, size: Size) -> Result<Vec<u8>> {
+        self.read(source, 0, size)
+    }
+
+    fn read(&self, source: &ID3D11Texture2D, level: u32, size: Size) -> Result<Vec<u8>> {
+        const WHAT: &str = "read a picture back from the graphics card";
+        let desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..bgra_desc(size)
+        };
+        let mut staging = None;
+        unsafe { self.d3d.CreateTexture2D(&desc, None, Some(&mut staging)) }.context(WHAT)?;
+        let staging = staging.context(WHAT)?;
+        let area = whole(size);
+        let row = size.width as usize * 4;
+        let mut pixels = Vec::with_capacity(row * size.height as usize);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            let context = &self.context;
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, source, level, Some(&area));
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context(WHAT)?;
+            for y in 0..size.height as usize {
+                let start = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(start, row));
+            }
+            context.Unmap(&staging, 0);
+        }
+        Ok(pixels)
     }
 }
 
@@ -215,6 +269,31 @@ impl Drop for Device {
             self.context.ClearState();
             self.context.Flush();
         }
+    }
+}
+
+fn bgra_desc(size: Size) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        Width: size.width,
+        Height: size.height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        ..Default::default()
+    }
+}
+
+fn whole(size: Size) -> D3D11_BOX {
+    D3D11_BOX {
+        right: size.width,
+        bottom: size.height,
+        back: 1,
+        ..Default::default()
     }
 }
 

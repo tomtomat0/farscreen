@@ -138,8 +138,12 @@ fn holding_back_needs_no_key_frame() {
     pause(4000);
     assert_eq!(pipeline.stats().frames, before);
     pipeline.set_held(false);
+    // After seconds without work, Intel's encoder sometimes needs half a second to wake up.
     pause(1000);
-    let sent = pipeline.stats().frames - before;
+    let awake = pipeline.stats().frames;
+    assert!(awake > before + 10, "{} pictures", awake - before);
+    pause(1000);
+    let sent = pipeline.stats().frames - awake;
     assert!((28..=32).contains(&sent), "{sent} pictures in a second");
     pipeline.stop();
     assert_eq!(frames(&log).iter().filter(|unit| unit.key).count(), 1);

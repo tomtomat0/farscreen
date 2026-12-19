@@ -40,6 +40,7 @@ pub struct Tray {
     owner: HWND,
     /// Message the icon sends to `owner`.
     message: u32,
+    /// Explorer has the icon as described in `shown`.
     added: Cell<bool>,
     shown: RefCell<Shown>,
     icon: RefCell<Option<Icon>>,
@@ -111,12 +112,8 @@ impl Tray {
         for (to, from) in data.szTip[..room].iter_mut().zip(next.tip.encode_utf16()) {
             *to = from;
         }
-        let done = if added {
-            notify(NIM_MODIFY, &data)
-        } else {
-            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            notify(NIM_ADD, &data) && notify(NIM_SETVERSION, &data)
-        };
+        data.Anonymous.uVersion = NOTIFYICON_VERSION_4; // only read by NIM_SETVERSION
+        let done = place(added, |message| notify(message, &data));
         drop(previous);
         self.added.set(done);
         *self.shown.borrow_mut() = next;
@@ -127,12 +124,16 @@ impl Tray {
         }
     }
 
-    /// Also for TaskbarCreated. That mostly means Explorer restarted and forgot the icon, but it comes
-    /// after a DPI change too, and adding an icon that is still there fails.
+    /// For TaskbarCreated: Explorer has restarted and forgot the icon, or the DPI has changed. The
+    /// next `update` adds it again.
+    pub fn forget(&self) {
+        self.added.set(false);
+    }
+
+    /// Also when adding it seemed to fail, as Explorer may have it anyway.
     pub fn remove(&self) {
-        if self.added.replace(false) {
-            notify(NIM_DELETE, &self.data());
-        }
+        self.added.set(false);
+        notify(NIM_DELETE, &self.data());
     }
 
     pub fn rect(&self) -> Option<Rect> {
@@ -188,10 +189,15 @@ impl Tray {
     }
 }
 
-impl Drop for Tray {
-    fn drop(&mut self) {
-        self.remove();
+/// Changes the icon, or adds it. A failure does not say whether Explorer has the icon: it may have
+/// been too busy to answer in time, or only refused the version. NIM_ADD fails for an icon that is
+/// there, now and on every later try, so whatever is there goes first.
+fn place(added: bool, mut notify: impl FnMut(NOTIFY_ICON_MESSAGE) -> bool) -> bool {
+    if added && notify(NIM_MODIFY) {
+        return true;
     }
+    notify(NIM_DELETE);
+    notify(NIM_ADD) && notify(NIM_SETVERSION)
 }
 
 fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
@@ -266,4 +272,67 @@ pub fn point_from_wparam(wparam: usize) -> (i32, i32) {
         y: i32::from((wparam >> 16) as u16 as i16),
     };
     (p.x, p.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Explorer, refusing the calls whose numbers are in `refuse`. A refused NIM_ADD has still added
+    /// the icon, as after a timeout.
+    struct Explorer {
+        has_icon: bool,
+        calls: usize,
+        refuse: &'static [usize],
+    }
+
+    impl Explorer {
+        fn notify(&mut self, message: NOTIFY_ICON_MESSAGE) -> bool {
+            let refused = self.refuse.contains(&self.calls);
+            self.calls += 1;
+            let had = self.has_icon;
+            match message {
+                NIM_ADD => self.has_icon = true,
+                NIM_DELETE if !refused => self.has_icon = false,
+                _ => {}
+            }
+            !refused && had != (message == NIM_ADD)
+        }
+    }
+
+    #[test]
+    fn the_icon_comes_back_after_any_refusal() {
+        // The numbers count: delete, add, version, then modify.
+        for refuse in [
+            &[][..],
+            &[1],
+            &[2],
+            &[3],
+            &[3, 4],
+            &[3, 5],
+            &[1, 4],
+            &[2, 5],
+        ] {
+            let mut explorer = Explorer {
+                has_icon: false,
+                calls: 0,
+                refuse,
+            };
+            let mut added = false;
+            for _ in 0..4 {
+                added = place(added, |m| explorer.notify(m));
+            }
+            assert!(added && explorer.has_icon, "{refuse:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_is_one_call() {
+        let mut calls = Vec::new();
+        assert!(place(true, |m| {
+            calls.push(m);
+            true
+        }));
+        assert_eq!(calls, [NIM_MODIFY]);
+    }
 }

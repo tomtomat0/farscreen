@@ -1,0 +1,15 @@
+{
+  "src/shared/model.ts": "034ca5f780abe2c6",
+  "src/shared/commands.ts": "441481d5ddb50f01",
+  "src/shared/engine.ts": "f7c983a8d2a10062",
+  "src/shared/ipc.ts": "acc99c95dbe13438",
+  "src/shared/web.ts": "a471d5e23d2322f3",
+  "src/web/receiver/bye.ts": "ad141c0ae16a5ceb",
+  "src/main/core/command-bus.ts": "5c1cf31b86d0c275",
+  "src/main/server/hub.ts": "0f47e193ccf37b07",
+  "src/main/server/validate.ts": "432ff951fac796dc",
+  "src/main/sessions/index.ts": "5d9a070853862491",
+  "src/main/shell/index.ts": "ddd5c097ea7ebc26",
+  "src/main/shell/settings.ts": "256c39d532462bdf",
+  "src/main/shell/store.ts": "6adaf15c2be44a46"
+}

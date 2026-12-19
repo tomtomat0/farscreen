@@ -1,0 +1,25 @@
+[package]
+name = "farscreen-discovery"
+description = "mDNS, SSDP, the receiver registry and pinned receivers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+farscreen-core.workspace = true
+farscreen-model.workspace = true
+farscreen-net.workspace = true
+futures-util.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+farscreen-core = { workspace = true, features = ["testing"] }

@@ -10,24 +10,73 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/tomtomat0/farscreen"
 publish = false
 
-# Every third-party crate is declared here once; member crates use `name.workspace = true`.
+# Every crate is declared here once; member crates use `name.workspace = true` and add the features
+# that only they need. A default feature that is on here cannot be switched off by a member.
 [workspace.dependencies]
+farscreen-airplay = { path = "crates/airplay" }
+farscreen-browser = { path = "crates/browser" }
+farscreen-cast = { path = "crates/cast" }
+farscreen-codec = { path = "crates/codec" }
+farscreen-core = { path = "crates/core" }
+farscreen-crypto = { path = "crates/crypto" }
+farscreen-discovery = { path = "crates/discovery" }
+farscreen-dlna = { path = "crates/dlna" }
+farscreen-engine = { path = "crates/engine" }
+farscreen-fairplay = { path = "crates/fairplay" }
+farscreen-media = { path = "crates/media" }
+farscreen-model = { path = "crates/model" }
+farscreen-net = { path = "crates/net" }
+farscreen-platform = { path = "crates/platform" }
+farscreen-raop = { path = "crates/raop" }
+farscreen-rtc = { path = "crates/rtc" }
+farscreen-server = { path = "crates/server" }
+farscreen-sessions = { path = "crates/sessions" }
+farscreen-shell = { path = "crates/shell" }
+farscreen-store = { path = "crates/store" }
+farscreen-streams = { path = "crates/streams" }
+farscreen-update = { path = "crates/update" }
+farscreen-video = { path = "crates/video" }
+
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1"
+aws-lc-rs = "1.20"
+base64 = "0.23.1"
 bytes = "1"
 crossbeam-channel = "0.5"
 futures-util = "0.3"
+getrandom = "0.4.4"
+http = "1.6"
+http-body = "1.1"
+http-body-util = "0.1.5"
+httpdate = "1.0.4"
+hyper = { version = "1.13.1", default-features = false, features = ["http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+md-5 = "0.11"
+num-bigint = "0.4.8"
 opus = "0.4"
 parking_lot = "0.12"
+percent-encoding = "2.3.2"
+# No `ring` feature anywhere: aws-lc-rs is the only crypto provider.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+socket2 = { version = "0.6.7", features = ["all"] }
 str0m = "0.26"
 thiserror = "2"
+# `rt-multi-thread` is for spike-e2e and the `send` example of rtc only. The program itself has no
+# worker threads; move the feature to rtc's dev-dependencies when spike-e2e goes.
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs", "process"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-tungstenite = "0.30"
+tokio-util = "0.7.20"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+url = "2.5.9"
 windows = "0.101"
 windows-core = "0.101"
+winresource = { version = "0.1.34", default-features = false }
 
 [profile.dev]
 debug = "line-tables-only"

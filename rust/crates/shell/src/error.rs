@@ -20,6 +20,8 @@ pub enum ShellError {
     DataFolder(PathBuf, std::io::Error),
     #[error("the state snapshot is not valid: {0}")]
     State(#[from] serde_json::Error),
+    #[error("{0:?} cannot be a global hotkey")]
+    Hotkey(String),
     #[error("a shell already runs on this thread")]
     AlreadyRunning,
 }

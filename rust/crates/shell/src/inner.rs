@@ -19,6 +19,7 @@ use windows::{
         Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC, InvalidateRect},
         UI::{
             HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU},
             Shell::{NIN_SELECT, NINF_KEY},
             WindowsAndMessaging::*,
         },
@@ -30,15 +31,17 @@ use crate::{
     assets::Assets,
     error::ShellError,
     handle::{Reply, Request, ShellHandle, WM_WAKE},
+    hotkey::Registered,
     instance::WM_SHOW_REQUEST,
     menu::{Action, tray_menu},
-    pages::{Browser, Leaving, Page},
-    placement::{Rect, panel_bounds},
+    pages::{Browser, Leaving, Page, Settling},
+    placement::{Rect, dragged_to, panel_bounds},
+    power::Power,
     shell::{Apartment, Origin, ShellEvent, ShellHandler, ShellOptions, WindowKind},
     state::ThemeChoice,
     theme::Theme,
     tray::{Tray, point_from_wparam},
-    win::{display_of, from_win, loword, on_some_display, window_rect},
+    win::{display_of, from_win, loword, on_some_display, post, window_rect},
 };
 
 /// Logical pixels, as in the Electron version.
@@ -50,6 +53,8 @@ const REOPEN_GUARD: Duration = Duration::from_millis(300);
 /// Explorer sends NIN_KEYSELECT twice for the Enter key.
 const KEY_REPEAT: Duration = Duration::from_millis(200);
 const TRAY_RETRY: Duration = Duration::from_secs(5);
+/// Longest wait for a browser that is still starting when the program ends.
+const BROWSER_WAIT: Duration = Duration::from_secs(3);
 
 /// shellapi.h: the icon was chosen with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
@@ -57,6 +62,7 @@ const WM_TRAY: u32 = WM_APP + 2;
 const TIMER_LINGER: usize = 1;
 const TIMER_TRAY: usize = 2;
 pub(crate) const TIMER_PAGES: usize = 3;
+pub(crate) const TIMER_SETTLED: usize = 4;
 
 pub(crate) struct Inner {
     pub assets: Rc<dyn Assets>,
@@ -71,20 +77,27 @@ pub(crate) struct Inner {
     control: HWND,
     taskbar_created: u32,
     pub tray: Tray,
+    hotkeys: Registered,
+    power: Power,
     pub theme: Cell<Theme>,
     /// By `WindowKind`.
     pub pages: [RefCell<Option<Rc<Page>>>; 2],
     pub next_page: Cell<u64>,
     pub browser: RefCell<Browser>,
-    /// Counts environments, so that late callbacks of an old one are recognised.
+    /// Counts environments, so that each exit event finds its own.
     pub browser_run: Cell<u64>,
     pub leaving: RefCell<Vec<Leaving>>,
+    pub settling: RefCell<Vec<Settling>>,
+    /// Every WebView2 callback that is still to come holds a clone.
+    pub awaited: Rc<()>,
     hidden_by_blur: Cell<Option<Instant>>,
     key_select: Cell<Option<Instant>>,
     /// Where the user dragged the pinned panel; it opens there again.
     moved_to: Cell<Option<(i32, i32)>>,
     placing: Cell<bool>,
     pub quitting: Cell<bool>,
+    /// `end_session` was called.
+    session_over: Cell<bool>,
     /// Last, so that COM ends after everything above.
     _com: Apartment,
 }
@@ -99,7 +112,10 @@ impl Inner {
     ) -> Self {
         let handle = ShellHandle::default();
         handle.0.pinned.store(options.pinned, SeqCst);
-        handle.0.attach(control);
+        let target = control.0 as isize;
+        handle
+            .0
+            .attach(move || post(HWND(target as *mut _), WM_WAKE, 0, 0));
         Self {
             assets: Rc::from(options.assets),
             data_folder: options.data_folder,
@@ -114,17 +130,22 @@ impl Inner {
             // SAFETY: the name is a constant string.
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             tray: Tray::new(control, WM_TRAY),
+            hotkeys: Registered::default(),
+            power: Power::watch(control),
             theme: Cell::new(Theme::read(ThemeChoice::System)),
             pages: Default::default(),
             next_page: Cell::new(1),
             browser: RefCell::new(Browser::None),
             browser_run: Cell::new(0),
             leaving: RefCell::default(),
+            settling: RefCell::default(),
+            awaited: Rc::new(()),
             hidden_by_blur: Cell::new(None),
             key_select: Cell::new(None),
             moved_to: Cell::new(None),
             placing: Cell::new(false),
             quitting: Cell::new(false),
+            session_over: Cell::new(false),
             _com: com,
         }
     }
@@ -137,12 +158,63 @@ impl Inner {
     pub fn shut_down(self: &Rc<Self>) {
         self.quitting.set(true);
         self.handle.0.detach();
+        // First what the user sees and other programs wait for; the rest may take a moment.
+        self.tray.remove();
+        self.hotkeys.replace(self.control, Vec::new());
         self.close_page(WindowKind::Panel);
         self.close_page(WindowKind::Settings);
+        self.finish_callbacks();
+        self.settling.take();
         self.leaving.take();
-        self.tray.remove();
         // SAFETY: created on this thread.
         let _ = unsafe { DestroyWindow(self.control) };
+    }
+
+    /// A browser that is still starting is a suspended process, and WebView2 needs this thread to
+    /// wake it up. Without this it would stay behind for ever.
+    fn finish_callbacks(&self) {
+        let deadline = Instant::now() + BROWSER_WAIT;
+        while Rc::strong_count(&self.awaited) > 1 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tracing::warn!("the browser did not finish starting before the program ended");
+                return;
+            }
+            let mut msg = MSG::default();
+            // SAFETY: the usual message loop, with a time limit. WM_QUIT has been handled already.
+            unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    None,
+                    left.as_millis() as u32 + 1,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+
+    /// Ends the message loop; the rest happens when `Shell` is dropped.
+    fn quit(&self) {
+        // Later it would end a loop that this thread runs afterwards.
+        if !self.quitting.get() {
+            // SAFETY: both only concern this thread.
+            unsafe {
+                // The loop of an open tray menu would not end for a WM_QUIT.
+                let _ = EndMenu();
+                PostQuitMessage(0);
+            }
+        }
+    }
+
+    fn end_session(&self) {
+        if !self.session_over.replace(true) {
+            self.handler.end_session();
+            self.quit();
+        }
     }
 
     pub fn problem(&self, error: ShellError) {
@@ -163,8 +235,17 @@ impl Inner {
 
     // -- requests and messages ------------------------------------------------------------------
 
+    pub fn run_missed_requests(self: &Rc<Self>) {
+        if self.handle.0.missed() {
+            self.run_requests();
+        }
+    }
+
     fn run_requests(self: &Rc<Self>) {
-        for request in self.handle.0.take() {
+        for _ in 0..self.handle.0.received() {
+            let Some(request) = self.handle.0.next() else {
+                return; // a nested call has run them
+            };
             match request {
                 Request::StateChanged => self.refresh(),
                 Request::ShowPanel => self.show_panel(),
@@ -220,8 +301,12 @@ impl Inner {
                         });
                     }
                 }
-                // SAFETY: ends the message loop of this thread; the rest happens when Shell is dropped.
-                Request::Quit => unsafe { PostQuitMessage(0) },
+                Request::SetHotkeys(hotkeys) => {
+                    for (id, error) in self.hotkeys.replace(self.control, hotkeys) {
+                        self.handler.event(ShellEvent::HotkeyRefused { id, error });
+                    }
+                }
+                Request::Quit => self.quit(),
                 #[cfg(feature = "testing")]
                 Request::DevTools {
                     window,
@@ -252,12 +337,45 @@ impl Inner {
         if hwnd == self.control {
             return self.control_message(msg, wparam, lparam);
         }
-        let page = self.open_pages().into_iter().find(|p| p.hwnd == hwnd)?;
-        match page.kind {
-            WindowKind::Panel => self.panel_message(&page, msg, wparam),
-            WindowKind::Settings => self.settings_message(&page, msg, wparam, lparam),
+        let Some(page) = self.open_pages().into_iter().find(|p| p.hwnd == hwnd) else {
+            // Closed already, but WebView2 still needs the window. By default it would be destroyed.
+            return (msg == WM_CLOSE).then_some(LRESULT(0));
+        };
+        let close = || match page.kind {
+            WindowKind::Panel => self.hide_panel(),
+            WindowKind::Settings => self.close_page(WindowKind::Settings),
+        };
+        match msg {
+            // The close button, Alt+F4 and the taskbar come this way.
+            WM_SYSCOMMAND if wparam.0 as u32 & 0xfff0 == SC_CLOSE => close(),
+            // This one without the other comes from a program that wants this one to end. While a
+            // window is visible, taskkill does not ask the control window.
+            WM_CLOSE => {
+                // In case the browser handles an Alt+F4 in its own way.
+                // SAFETY: a plain query.
+                if unsafe { GetAsyncKeyState(VK_MENU.0.into()) } < 0 {
+                    close();
+                } else {
+                    self.quit();
+                }
+            }
+            _ => return self.other_page_message(&page, msg, wparam, lparam),
         }
-        .or_else(|| self.page_message(&page, msg, wparam, lparam))
+        Some(LRESULT(0))
+    }
+
+    fn other_page_message(
+        self: &Rc<Self>,
+        page: &Page,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        match page.kind {
+            WindowKind::Panel => self.panel_message(page, msg, wparam),
+            WindowKind::Settings => self.settings_message(page, msg, wparam, lparam),
+        }
+        .or_else(|| self.page_message(page, msg, wparam, lparam))
     }
 
     fn control_message(
@@ -267,6 +385,18 @@ impl Inner {
         lparam: LPARAM,
     ) -> Option<LRESULT> {
         match msg {
+            // Installers, updaters and taskkill end a program by closing its windows.
+            WM_CLOSE => self.quit(),
+            // Only `shut_down` destroys it. Whoever else managed to must not leave a program without
+            // a way to reach it.
+            WM_DESTROY => self.quit(),
+            WM_QUERYENDSESSION => return Some(LRESULT(1)),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    self.end_session();
+                }
+            }
+            _ if self.quitting.get() => return None,
             WM_WAKE => self.run_requests(),
             WM_SHOW_REQUEST => self.show_panel(),
             WM_TRAY => match loword(lparam.0 as usize) {
@@ -298,6 +428,7 @@ impl Inner {
                     }
                     TIMER_TRAY => self.refresh(),
                     TIMER_PAGES => self.start_views(),
+                    TIMER_SETTLED => drop(self.settling.take()),
                     _ => {}
                 }
             }
@@ -311,9 +442,20 @@ impl Inner {
                 }
                 return None;
             }
-            WM_ENDSESSION if wparam.0 != 0 => self.handler.event(ShellEvent::SessionEnd),
+            WM_HOTKEY => {
+                if let Some(id) = self.hotkeys.pressed(lparam.0) {
+                    self.handler.event(ShellEvent::Hotkey(id));
+                }
+            }
+            WM_POWERBROADCAST => {
+                // SAFETY: the arguments of the message being handled.
+                if let Some(event) = unsafe { self.power.message(wparam.0, lparam.0) } {
+                    self.handler.event(event);
+                }
+                return Some(LRESULT(1));
+            }
             _ if msg == self.taskbar_created => {
-                self.tray.remove();
+                self.tray.forget();
                 self.refresh();
             }
             _ => return None,
@@ -338,18 +480,12 @@ impl Inner {
             }
             // Only a drag by the user ends here, not our own SetWindowPos.
             WM_EXITSIZEMOVE => {
-                let home = self.panel_target();
-                if let Some(at) = window_rect(page.hwnd)
-                    .filter(|at| (at.x - home.x).abs() > 4 || (at.y - home.y).abs() > 4)
-                    && self.handle.pinned()
+                if self.handle.pinned()
+                    && let Some(at) = window_rect(page.hwnd)
                 {
-                    self.moved_to.set(Some((at.x, at.y)));
+                    self.moved_to.set(dragged_to(at, self.panel_target()));
                 }
                 None
-            }
-            WM_CLOSE => {
-                self.hide_panel();
-                Some(LRESULT(0))
             }
             _ => None,
         }
@@ -380,10 +516,6 @@ impl Inner {
                     view.set_visible(wparam.0 as u32 != SIZE_MINIMIZED);
                 }
                 None
-            }
-            WM_CLOSE => {
-                self.close_page(WindowKind::Settings);
-                Some(LRESULT(0))
             }
             _ => None,
         }

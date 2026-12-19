@@ -146,7 +146,7 @@ impl Recovery {
         self.report(state)
     }
 
-    fn over(&self) -> bool {
+    pub fn over(&self) -> bool {
         matches!(self.reported, RtcState::Failed | RtcState::Closed)
     }
 

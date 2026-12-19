@@ -14,11 +14,14 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-use windows::core::{Interface, Ref, factory};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+use windows::core::{Interface, PCWSTR, Ref, factory};
 
 use crate::clock::{Timestamp, ticks};
 use crate::d3d::{Device, monitor_handle, texture_size};
@@ -53,7 +56,9 @@ pub(crate) struct Picture {
     pub texture: ID3D11Texture2D,
     /// The part of the texture, from the top left, that holds the picture.
     pub size: Size,
+    /// When it was drawn, or a little later: Windows gives the time when the screen shows it.
     pub time: Timestamp,
+    pub arrived: Timestamp,
     /// Unique in the process, so that "have I sent this one" is a comparison.
     pub id: u64,
     pub blank: bool,
@@ -79,6 +84,7 @@ impl Picture {
                 buffer.height.min(content.Height.max(1) as u32),
             ),
             time: Timestamp(frame.0.SystemRelativeTime()?.duration),
+            arrived: Timestamp::now(),
             id: next_id(),
             blank: false,
             _frame: Some(frame),
@@ -91,6 +97,7 @@ impl Picture {
             texture: device.copy_bgra(&self.texture, self.size)?,
             size: self.size,
             time: self.time,
+            arrived: self.arrived,
             id: next_id(),
             blank: self.blank,
             _frame: None,
@@ -100,11 +107,20 @@ impl Picture {
     pub fn black(device: &Device, size: Size) -> Result<Self> {
         let pixels = vec![0; size.width as usize * size.height as usize * 4];
         Ok(Self {
-            texture: device.bgra_texture(size, Some(&pixels))?,
+            blank: true,
+            ..Self::from_pixels(device, size, &pixels)?
+        })
+    }
+
+    /// From BGRA pixels in rows without gaps.
+    pub fn from_pixels(device: &Device, size: Size, pixels: &[u8]) -> Result<Self> {
+        Ok(Self {
+            texture: device.bgra_texture(size, Some(pixels))?,
             size,
             time: Timestamp::now(),
+            arrived: Timestamp::now(),
             id: next_id(),
-            blank: true,
+            blank: false,
             _frame: None,
         })
     }
@@ -127,6 +143,17 @@ struct Shared {
     pool_size: Mutex<SizeInt32>,
     latest: Mutex<Latest>,
     listeners: Mutex<Vec<Listener>>,
+    rate: Mutex<Rate>,
+}
+
+/// How often pictures arrive at most.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Rate {
+    /// Refreshes per picture.
+    every: u32,
+    refresh: Duration,
+    /// Time between two pictures while the source changes all the time.
+    step: Duration,
 }
 
 struct Latest {
@@ -151,17 +178,7 @@ impl Capture {
         if !is_supported() {
             return Err(VideoError::CaptureUnsupported);
         }
-        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .context("open screen capture")?;
-        let item: GraphicsCaptureItem = match target {
-            CaptureTarget::Monitor(raw) => unsafe { interop.CreateForMonitor(monitor_handle(raw)) },
-            CaptureTarget::Window(raw) => unsafe { interop.CreateForWindow(HWND(raw as *mut _)) },
-        }
-        // The call has no other likely reason to fail than a handle that is no longer valid.
-        .map_err(|err| {
-            tracing::info!(%err, ?target, "capture source not available");
-            VideoError::SourceGone
-        })?;
+        let item = capture_item(target)?;
         let size = usable(item.Size().context("read the source size")?);
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&device.winrt, FORMAT, BUFFERS, size)
@@ -183,6 +200,7 @@ impl Capture {
                 stopped: false,
             }),
             listeners: Mutex::new(Vec::new()),
+            rate: Mutex::new(Rate::default()),
         });
         // Weak: Windows may keep the handler longer than the capture lives.
         let weak = Arc::downgrade(&shared);
@@ -214,9 +232,11 @@ impl Capture {
         self.shared.latest.lock().picture.clone()
     }
 
-    pub fn latest_id(&self) -> Option<u64> {
+    /// Id and drawing time of the newest picture.
+    pub fn newest(&self) -> Option<(u64, Timestamp)> {
         let latest = self.shared.latest.lock();
-        latest.picture.as_ref().map(|picture| picture.id)
+        let picture = latest.picture.as_ref()?;
+        Some((picture.id, picture.time))
     }
 
     /// The window was closed or the screen was disconnected. Windows has an event for this, but
@@ -251,18 +271,132 @@ impl Capture {
         }
     }
 
-    /// Windows copies every screen update for us, up to the refresh rate of the screen. Twice
-    /// the wanted rate keeps pictures fresh without paying for the rest.
-    fn limit_rate(&self) {
-        let fps = self.shared.listeners.lock().iter().map(|l| l.fps).max();
-        let interval = Duration::from_secs(1) / (fps.unwrap_or(1).max(1) * 2);
-        let span = TimeSpan {
-            duration: ticks(interval),
-        };
-        if let Err(err) = self.session.SetMinUpdateInterval(span) {
-            tracing::debug!(%err, "the capture rate cannot be limited");
-        }
+    /// The time between two pictures while the source changes all the time.
+    pub fn step(&self) -> Duration {
+        self.shared.rate.lock().step
     }
+
+    /// Sets how often Windows copies the source for us. To be called again now and then: windows
+    /// move to other screens, and laptops change their refresh rate with the power supply.
+    pub fn limit_rate(&self) {
+        let refresh = self.refresh();
+        let listeners = self.shared.listeners.lock();
+        let wanted = listeners
+            .iter()
+            .map(|listener| refreshes_per_picture(refresh, listener.fps, listener.signal.is_some()))
+            .min();
+        drop(listeners);
+        let every = wanted.unwrap_or(1);
+        let mut rate = self.shared.rate.lock();
+        if (rate.every, rate.refresh) == (every, refresh) {
+            return;
+        }
+        let pause = shortest_pause(refresh, every);
+        let span = TimeSpan {
+            duration: ticks(pause),
+        };
+        let step = match self.session.SetMinUpdateInterval(span) {
+            Ok(()) if every > 1 => pause,
+            Ok(()) => refresh,
+            Err(err) => {
+                // Not before Windows 11 24H2. Then every refresh arrives.
+                tracing::debug!(%err, "the capture rate cannot be limited");
+                refresh
+            }
+        };
+        tracing::debug!(every, ?refresh, ?pause, ?step, "capture rate");
+        *rate = Rate {
+            every,
+            refresh,
+            step,
+        };
+    }
+
+    /// The refresh interval of the screen that shows the source.
+    fn refresh(&self) -> Duration {
+        let monitor = match self.target {
+            CaptureTarget::Monitor(raw) => monitor_handle(raw),
+            CaptureTarget::Window(raw) => unsafe {
+                MonitorFromWindow(HWND(raw as *mut _), MONITOR_DEFAULTTONEAREST)
+            },
+        };
+        let hertz = refresh_rate(monitor).unwrap_or(60);
+        Duration::from_secs(1) / hertz
+    }
+}
+
+/// Windows leaks a handle for every item it makes. Thumbnails of all windows every few seconds
+/// would add up, so the items of windows are kept until these close. Items of screens are not:
+/// nothing tells reliably whether a monitor handle still means the same screen.
+fn capture_item(target: CaptureTarget) -> Result<GraphicsCaptureItem> {
+    /// A window handle can be used again, but hardly by the same thread.
+    type Window = (isize, u32);
+    static KNOWN: Mutex<Vec<(Window, GraphicsCaptureItem)>> = Mutex::new(Vec::new());
+    let thread = |raw| unsafe { GetWindowThreadProcessId(HWND(raw as *mut _), None) };
+
+    let mut known = KNOWN.lock();
+    known.retain(|((raw, owner), _)| thread(*raw) == *owner);
+    if let CaptureTarget::Window(raw) = target
+        && let Some((_, item)) = known.iter().find(|((other, _), _)| *other == raw)
+    {
+        return Ok(item.clone());
+    }
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .context("open screen capture")?;
+    let item: GraphicsCaptureItem = match target {
+        CaptureTarget::Monitor(raw) => unsafe { interop.CreateForMonitor(monitor_handle(raw)) },
+        CaptureTarget::Window(raw) => unsafe { interop.CreateForWindow(HWND(raw as *mut _)) },
+    }
+    // The call has no other likely reason to fail than a handle that is no longer valid.
+    .map_err(|err| {
+        tracing::info!(%err, ?target, "capture source not available");
+        VideoError::SourceGone
+    })?;
+    if let CaptureTarget::Window(raw) = target {
+        known.push(((raw, thread(raw)), item.clone()));
+    }
+    Ok(item)
+}
+
+/// In Hz. Windows reports 0 or 1 where it does not know.
+fn refresh_rate(monitor: HMONITOR) -> Option<u32> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe {
+        GetMonitorInfoW(monitor, (&raw mut info).cast()).ok().ok()?;
+        let name = PCWSTR(info.szDevice.as_ptr());
+        EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode)
+            .ok()
+            .ok()?;
+    }
+    (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+}
+
+/// How many refreshes of the screen share one picture. Every picture is a copy of the whole
+/// source, which costs the graphics card time, so not more than needed. But pictures that Windows
+/// holds back for a while come late and at uneven times, and choosing among all of them gives
+/// the most even movement. `live` pipelines, which send pictures as they come, need that most.
+fn refreshes_per_picture(refresh: Duration, fps: u32, live: bool) -> u32 {
+    let refreshes = 1.0 / f64::from(fps.max(1)) / refresh.as_secs_f64();
+    let choices = if live { 4.0 } else { 2.0 };
+    // More than about 120 per second is more than anyone can see.
+    let fast_screen = 0.01 / refresh.as_secs_f64();
+    // The small addition is for rates like 59.94 Hz.
+    ((refreshes / choices).max(fast_screen) + 0.05).max(1.0) as u32
+}
+
+/// What to ask Windows for. It cuts the time down to milliseconds, and counts from when the last
+/// picture was due. Slightly too long, and every now and then a picture would be missing.
+fn shortest_pause(refresh: Duration, every: u32) -> Duration {
+    if every <= 1 {
+        return refresh / 2;
+    }
+    let wanted = refresh * every - Duration::from_micros(200);
+    Duration::from_millis(wanted.as_millis() as u64)
 }
 
 impl Drop for Capture {
@@ -355,5 +489,39 @@ fn usable(size: SizeInt32) -> SizeInt32 {
     SizeInt32 {
         Width: size.Width.max(1),
         Height: size.Height.max(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_capture_rate_fits_the_screen() {
+        let every = |hertz: u32, fps, live| {
+            refreshes_per_picture(Duration::from_secs(1) / hertz, fps, live)
+        };
+        assert_eq!(every(60, 60, true), 1);
+        assert_eq!(every(60, 30, false), 1);
+        assert_eq!(every(120, 60, true), 1);
+        assert_eq!(every(120, 60, false), 1);
+        assert_eq!(every(120, 30, true), 1);
+        assert_eq!(every(120, 30, false), 2);
+        assert_eq!(every(165, 60, true), 1);
+        assert_eq!(every(240, 60, true), 2);
+        assert_eq!(every(240, 30, false), 4);
+        assert_eq!(every(60, 1, false), 30);
+    }
+
+    #[test]
+    fn windows_is_never_asked_for_too_few_pictures() {
+        for hertz in [50, 60, 75, 100, 120, 144, 165, 240, 360] {
+            let refresh = Duration::from_secs(1) / hertz;
+            for every in 1..8 {
+                let pause = shortest_pause(refresh, every);
+                assert!(pause < refresh * every, "{hertz} {every}");
+                assert!(pause > refresh * (every - 1), "{hertz} {every}");
+            }
+        }
     }
 }

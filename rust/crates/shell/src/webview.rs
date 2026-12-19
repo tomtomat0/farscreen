@@ -34,6 +34,10 @@ use crate::{
 /// Served by us through WebResourceRequested. A `.localhost` name never leaves this computer, and
 /// https makes the page a secure context, which the clipboard needs.
 pub const ORIGIN: &str = "https://farscreen.localhost/";
+/// The policy of src/ui/index.html, sent as a header too so that it does not depend on the page.
+/// `frame-ancestors` only works in a header.
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    img-src http://127.0.0.1:* data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const BRIDGE: &str = include_str!("bridge.js");
 
 /// Oldest runtime with every interface that must not fail (drag regions and dropped files).
@@ -111,10 +115,11 @@ pub fn on_browser_exit(
 pub fn create_controller(
     environment: &ICoreWebView2Environment,
     parent: HWND,
-    done: impl FnOnce(WinResult<ICoreWebView2Controller>) + 'static,
+    done: impl FnOnce(WinResult<Controller>) + 'static,
 ) -> WinResult<()> {
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
         move |status, controller| {
+            let controller = controller.map(Controller);
             done(status.and_then(|()| controller.ok_or_else(|| E_POINTER.into())));
             Ok(())
         },
@@ -138,9 +143,19 @@ pub enum PageEvent {
     },
 }
 
+/// Closed on drop: otherwise the browser processes stay until the last COM reference is gone.
+pub struct Controller(ICoreWebView2Controller);
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        // SAFETY: on the thread that created it.
+        let _ = unsafe { self.0.Close() };
+    }
+}
+
 /// The web content of one window. Closed on drop.
 pub struct WebView {
-    controller: ICoreWebView2Controller,
+    controller: Controller,
     view: ICoreWebView2,
     size: Cell<(i32, i32)>,
     revealed: Cell<bool>,
@@ -149,7 +164,7 @@ pub struct WebView {
 impl WebView {
     pub fn new(
         environment: &ICoreWebView2Environment,
-        controller: ICoreWebView2Controller,
+        controller: Controller,
         assets: std::rc::Rc<dyn Assets>,
         theme: &Theme,
         dev: bool,
@@ -157,7 +172,7 @@ impl WebView {
     ) -> WinResult<Self> {
         // SAFETY (whole function): COM calls on the thread that created the objects, with
         // pointers to locals that outlive each call.
-        let view = unsafe { controller.CoreWebView2()? };
+        let view = unsafe { controller.0.CoreWebView2()? };
         let this = Self {
             controller,
             view,
@@ -222,6 +237,14 @@ impl WebView {
                 })),
                 &mut token,
             )?;
+            // The pages have no frames, so there is nothing to allow. This keeps the document out; it
+            // is the policy that keeps the request from being sent at all.
+            self.view.add_FrameNavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                    args.map_or(Ok(()), |a| a.SetCancel(true))
+                })),
+                &mut token,
+            )?;
             self.view.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
                     args.map_or(Ok(()), |a| a.SetHandled(true))
@@ -261,7 +284,8 @@ impl WebView {
             let response = match found {
                 Some((path, bytes)) => {
                     let headers = format!(
-                        "Content-Type: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff",
+                        "Content-Type: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+                         Content-Security-Policy: {POLICY}",
                         content_type(path)
                     );
                     unsafe {
@@ -371,6 +395,7 @@ impl WebView {
         unsafe {
             // Painted by the browser until the page has content, so nothing flashes white.
             self.controller
+                .0
                 .cast::<ICoreWebView2Controller2>()?
                 .SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
                     A: 255,
@@ -403,7 +428,7 @@ impl WebView {
         let (width, height) = self.size.get();
         let top = if self.revealed.get() { 0 } else { height };
         let _ = unsafe {
-            self.controller.SetBounds(RECT {
+            self.controller.0.SetBounds(RECT {
                 left: 0,
                 top,
                 right: width,
@@ -415,7 +440,7 @@ impl WebView {
     /// Hidden pages stop painting, see `visibilitychange`, and give memory back.
     pub fn set_visible(&self, visible: bool) {
         unsafe {
-            let _ = self.controller.SetIsVisible(visible);
+            let _ = self.controller.0.SetIsVisible(visible);
             if let Ok(view) = self.view.cast::<ICoreWebView2_19>() {
                 let level = if visible {
                     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
@@ -430,13 +455,14 @@ impl WebView {
     pub fn focus(&self) {
         let _ = unsafe {
             self.controller
+                .0
                 .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
         };
     }
 
     /// Popups of the page (lists of a `<select>`) need to know where the window went.
     pub fn parent_moved(&self) {
-        let _ = unsafe { self.controller.NotifyParentWindowPositionChanged() };
+        let _ = unsafe { self.controller.0.NotifyParentWindowPositionChanged() };
     }
 
     #[cfg(feature = "testing")]
@@ -459,13 +485,6 @@ impl WebView {
                 &handler,
             )
         }
-    }
-}
-
-impl Drop for WebView {
-    fn drop(&mut self) {
-        // Without Close the browser processes stay until the last COM reference is gone.
-        let _ = unsafe { self.controller.Close() };
     }
 }
 
@@ -505,6 +524,14 @@ fn file_paths(args: &ICoreWebView2WebMessageReceivedEventArgs) -> WinResult<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_header_allows_what_the_page_allows() {
+        let page = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../src/ui/index.html");
+        let html = std::fs::read_to_string(page).unwrap_or_default();
+        let own = POLICY.trim_end_matches("; frame-ancestors 'none'");
+        assert!(html.contains(&format!("content=\"{own}\"")), "{own}");
+    }
 
     #[test]
     fn only_our_own_page_may_talk_to_us() {

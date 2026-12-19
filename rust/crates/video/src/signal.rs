@@ -1,11 +1,16 @@
 //! Waiting for "something happened" or a precise moment, whichever comes first.
 
+use std::sync::Once;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
-    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
+    INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetEvent, SetProcessInformation, SetWaitableTimer, TIMER_ALL_ACCESS,
+    WaitForMultipleObjects,
 };
 use windows::core::PCWSTR;
 
@@ -79,5 +84,44 @@ impl PreciseTimer {
 impl Drop for PreciseTimer {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Finer sleeps for this process, as long as one of these exists.
+///
+/// Intel's encoder sleeps between looks at whether a picture is done. With the usual timer of
+/// Windows that makes it deliver 64 times per second at fixed moments. At 60 fps these drift
+/// through the pictures, and about every 15th one had to wait and was shown twice or never.
+pub(crate) struct FineTimer(());
+
+impl FineTimer {
+    pub fn start() -> Self {
+        // Windows 11 ignores the wish of programs without a visible window, like one that sits in
+        // the notification area, unless they insist.
+        static INSIST: Once = Once::new();
+        INSIST.call_once(|| {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+                StateMask: 0,
+            };
+            // Fails before Windows 11, which does not need it.
+            let _ = unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    (&raw const state).cast(),
+                    size_of_val(&state) as u32,
+                )
+            };
+        });
+        unsafe { timeBeginPeriod(1) };
+        Self(())
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        unsafe { timeEndPeriod(1) };
     }
 }

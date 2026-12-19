@@ -11,9 +11,11 @@ use std::{
 
 use serde::Serialize;
 use serde_json::Value;
-use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
-use crate::{error::ShellError, shell::WindowKind, win::post};
+#[cfg(doc)]
+use crate::shell::ShellEvent;
+use crate::{error::ShellError, hotkey::Hotkey, shell::WindowKind};
 
 pub(crate) const WM_WAKE: u32 = WM_APP + 1;
 
@@ -75,6 +77,7 @@ pub(crate) enum Request {
     BrowserGone {
         run: u64,
     },
+    SetHotkeys(Vec<(u16, Hotkey)>),
     Quit,
     #[cfg(feature = "testing")]
     DevTools {
@@ -85,12 +88,35 @@ pub(crate) enum Request {
     },
 }
 
+/// Posts WM_WAKE to the control window; false when Windows refused.
+type Wake = Box<dyn Fn() -> bool + Send>;
+
+/// Everything about the queue is behind one lock, so these always hold:
+/// - `state_queued` is true exactly while a `StateChanged` is in `requests`;
+/// - `woken` is true only from a successful post until the shell receives it, and every request that
+///   arrives meanwhile is there when the shell looks.
+#[derive(Default)]
+struct Queue {
+    requests: VecDeque<Request>,
+    state_queued: bool,
+    woken: bool,
+    wake: Option<Wake>,
+    closed: bool,
+}
+
+impl Queue {
+    fn add(&mut self, request: Request) {
+        self.requests.push_back(request);
+        if !self.woken {
+            // PostMessage only appends to a list, so it is fine under the lock.
+            self.woken = self.wake.as_ref().is_some_and(|wake| wake());
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Shared {
-    queue: Mutex<VecDeque<Request>>,
-    /// The control window, 0 before and after the life of the shell.
-    control: AtomicIsize,
-    state_waiting: AtomicBool,
+    queue: Mutex<Queue>,
     /// Dialogs that keep the panel open although it lost the focus.
     pub dialogs: AtomicUsize,
     pub pinned: AtomicBool,
@@ -101,34 +127,68 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub fn attach(&self, control: HWND) {
-        self.control.store(control.0 as isize, SeqCst);
+    pub fn attach(&self, wake: impl Fn() -> bool + Send + 'static) {
+        self.lock().wake = Some(Box::new(wake));
     }
 
+    /// From here on requests are dropped.
     pub fn detach(&self) {
-        self.control.store(0, SeqCst);
-        self.lock().clear();
+        let left = {
+            let mut queue = self.lock();
+            queue.closed = true;
+            queue.wake = None;
+            take(&mut queue.requests)
+        };
+        // Not under the lock: a request may hold something that pushes another one when dropped.
+        drop(left);
     }
 
-    pub fn take(&self) -> VecDeque<Request> {
-        self.state_waiting.store(false, SeqCst);
-        take(&mut *self.lock())
+    /// The wake-up arrived. Returns how many requests to run now; later ones send their own, so a
+    /// handler that keeps adding requests cannot lock the message loop out.
+    pub fn received(&self) -> usize {
+        let mut queue = self.lock();
+        queue.woken = false;
+        queue.requests.len()
+    }
+
+    /// Requests wait but no wake-up is on its way, because Windows refused it. That happens when the
+    /// message queue is full, so the message loop has messages to handle and looks here after each.
+    pub fn missed(&self) -> bool {
+        let queue = self.lock();
+        !queue.woken && !queue.requests.is_empty()
+    }
+
+    /// One at a time: a request may handle messages, and with them the next wake-up, before it is
+    /// done. The requests behind it then still run in order.
+    pub fn next(&self) -> Option<Request> {
+        let mut queue = self.lock();
+        let request = queue.requests.pop_front()?;
+        if matches!(request, Request::StateChanged) {
+            // Before the state is read, so a change from here on asks for another look.
+            queue.state_queued = false;
+        }
+        Some(request)
     }
 
     pub fn push(&self, request: Request) {
-        let control = self.control.load(SeqCst);
-        let first = {
-            let mut queue = self.lock();
-            queue.push_back(request);
-            queue.len() == 1
-        };
-        // One wake-up empties the whole queue.
-        if first && control != 0 {
-            post(HWND(control as *mut _), WM_WAKE, 0, 0);
+        let mut queue = self.lock();
+        if queue.closed {
+            drop(queue);
+            drop(request); // not under the lock, see `detach`
+        } else {
+            queue.add(request);
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<Request>> {
+    fn push_state_changed(&self) {
+        let mut queue = self.lock();
+        if !queue.closed && !queue.state_queued {
+            queue.state_queued = true;
+            queue.add(Request::StateChanged);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -141,9 +201,7 @@ impl ShellHandle {
     /// The app state changed. The shell asks [`crate::ShellHandler::snapshot`] for it when it is
     /// ready, so a burst of changes costs one snapshot.
     pub fn state_changed(&self) {
-        if !self.0.state_waiting.swap(true, SeqCst) {
-            self.0.push(Request::StateChanged);
-        }
+        self.0.push_state_changed();
     }
 
     pub fn show_panel(&self) {
@@ -180,6 +238,13 @@ impl ShellHandle {
 
     pub fn quit(&self) {
         self.0.push(Request::Quit);
+    }
+
+    /// Replaces all global hotkeys, so two of them can also swap their keys. The ids are the app's
+    /// own and come back in [`ShellEvent::Hotkey`] when one is pressed, and in
+    /// [`ShellEvent::HotkeyRefused`] when another program already uses the keys.
+    pub fn set_hotkeys(&self, hotkeys: Vec<(u16, Hotkey)>) {
+        self.0.push(Request::SetHotkeys(hotkeys));
     }
 
     /// Hold the guard while a system dialog is open for `window`, so that the panel does not hide
@@ -320,15 +385,17 @@ impl Drop for Reply {
 mod tests {
     use super::*;
 
+    fn drain(shell: &ShellHandle) -> Vec<Request> {
+        std::iter::from_fn(|| shell.0.next()).collect()
+    }
+
     #[test]
     fn every_command_gets_one_answer() {
         let shell = ShellHandle::default();
         Reply::to(shell.clone(), WindowKind::Panel, 1, 1).send(CommandResult::ok());
         drop(Reply::to(shell.clone(), WindowKind::Panel, 1, 2));
         Reply::ignored().send(CommandResult::ok());
-        let answers: Vec<_> = shell
-            .0
-            .take()
+        let answers: Vec<_> = drain(&shell)
             .into_iter()
             .map(|r| match r {
                 Request::Answer { id, result, .. } => (id, result.ok),
@@ -342,9 +409,115 @@ mod tests {
     fn bursts_of_changes_are_one_request() {
         let shell = ShellHandle::default();
         (0..5).for_each(|_| shell.state_changed());
-        assert_eq!(shell.0.take().len(), 1);
+        assert_eq!(drain(&shell).len(), 1);
         shell.state_changed();
-        assert_eq!(shell.0.take().len(), 1);
+        assert_eq!(drain(&shell).len(), 1);
+    }
+
+    /// A change that comes after the wake-up but before its request ran used to leave the flag set
+    /// with nothing in the queue, and every later change was ignored.
+    #[test]
+    fn a_change_between_wake_up_and_request_is_not_the_last_one() {
+        let shell = ShellHandle::default();
+        shell.state_changed();
+        shell.0.received();
+        shell.state_changed();
+        assert_eq!(drain(&shell).len(), 1);
+        shell.state_changed();
+        assert_eq!(drain(&shell).len(), 1);
+    }
+
+    #[test]
+    fn one_wake_up_per_batch_and_a_refused_one_is_noticed() {
+        let shell = ShellHandle::default();
+        let (sent, accept) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (count, ok) = (sent.clone(), accept.clone());
+        shell.0.attach(move || {
+            count.fetch_add(1, SeqCst);
+            ok.load(SeqCst)
+        });
+        shell.show_panel();
+        shell.hide_panel();
+        assert_eq!((sent.load(SeqCst), shell.0.missed()), (1, false));
+        assert_eq!(shell.0.received(), 2);
+        assert_eq!(drain(&shell).len(), 2);
+        accept.store(false, SeqCst);
+        shell.show_panel();
+        assert!(shell.0.missed());
+        accept.store(true, SeqCst);
+        shell.hide_panel(); // the next one tries again
+        assert_eq!((sent.load(SeqCst), shell.0.missed()), (3, false));
+        assert_eq!(drain(&shell).len(), 2);
+    }
+
+    #[test]
+    fn a_closed_shell_keeps_nothing() {
+        let shell = ShellHandle::default();
+        let reply = Reply::to(shell.clone(), WindowKind::Panel, 1, 1);
+        shell.show_panel();
+        shell.0.detach();
+        drop(reply);
+        shell.state_changed();
+        shell.quit();
+        assert!(shell.0.next().is_none());
+    }
+
+    /// Several threads push while one drains, with a third of the wake-ups refused. Nothing may get
+    /// lost, stay behind or change its order, and the last state must be seen.
+    #[test]
+    fn stress() {
+        const THREADS: u64 = 8;
+        const EACH: u64 = 20_000;
+        let shell = ShellHandle::default();
+        let state = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (wake, woken) = std::sync::mpsc::channel();
+        let tries = AtomicUsize::new(0);
+        shell
+            .0
+            .attach(move || !tries.fetch_add(1, SeqCst).is_multiple_of(3) && wake.send(()).is_ok());
+        let producers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let (shell, state) = (shell.clone(), state.clone());
+                std::thread::spawn(move || {
+                    for id in 0..EACH {
+                        Reply::to(shell.clone(), WindowKind::Panel, thread, id)
+                            .send(CommandResult::ok());
+                        state.fetch_add(1, SeqCst);
+                        shell.state_changed();
+                    }
+                })
+            })
+            .collect();
+        let (mut next, mut seen) = ([0; THREADS as usize], 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while next.iter().sum::<u64>() < THREADS * EACH || seen < THREADS * EACH {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stuck at {next:?}, {seen}"
+            );
+            // The message loop: a wake-up, or another message (here: some time) and then a look.
+            let due = match woken.recv_timeout(std::time::Duration::from_millis(1)) {
+                Ok(()) => true,
+                Err(_) => shell.0.missed(),
+            };
+            for _ in 0..if due { shell.0.received() } else { 0 } {
+                match shell.0.next() {
+                    Some(Request::Answer { page, id, .. }) => {
+                        assert_eq!(id, next[page as usize]);
+                        next[page as usize] += 1;
+                    }
+                    Some(Request::StateChanged) => seen = state.load(SeqCst),
+                    _ => break,
+                }
+            }
+        }
+        for producer in producers {
+            assert!(producer.join().is_ok());
+        }
+        assert!(shell.0.next().is_none());
     }
 
     #[test]

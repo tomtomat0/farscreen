@@ -1,0 +1,33 @@
+{
+  "strings": {
+    "ReceiverFamily": ["airplay","browser","cast","dlna"],
+    "ReceiverKind": ["browser","computer","group","phone","speaker","tv","unknown"],
+    "LatencyClass": ["realtime","seconds"],
+    "ReceiverAuth": ["none","password","pin","unsupported"],
+    "DiscoverySource": ["manual","mdns","ssdp","web"],
+    "MediaKind": ["audio","image","video"],
+    "RepeatMode": ["all","off","one"],
+    "PlaybackState": ["buffering","ended","error","idle","loading","paused","playing"],
+    "SessionState": ["active","connecting","error","paused","reconnecting"],
+    "TransportKind": ["airplay-mirror","hls","live-http","media-url","pcm","webrtc"],
+    "QualityPreset": ["auto","balanced","data-saver","max","sharp"],
+    "SettingsKey": ["autoUpdate","convertUnsupportedMedia","deviceName","enableAirplay","enableCast","enableDlna","frameRate","keepAwake","launchAtLogin","maxHeight","muteLocalAudio","panelShortcut","preferMotion","quality","remoteEnabled","remoteInputEnabled","sendAudio","serverPort","showNotifications","stopShortcut","surroundPassthrough","theme","underscanPercent"],
+    "NoticeLevel": ["error","info","warning"],
+    "UpdateStatus": ["checking","downloading","error","idle","ready","unavailable"],
+    "FarscreenErrorCode": ["auth-failed","auth-required","busy","cancelled","closed","internal","invalid","rejected","source-gone","unreachable","unsupported"],
+    "CommandType": ["app.checkForUpdates","app.hidePanel","app.installUpdate","app.openExternal","app.openReceiverPage","app.openSettings","app.openSystemCast","app.quit","app.setPanelPinned","discovery.rescan","input.key","input.pointerButton","input.pointerMove","input.scroll","input.text","media.add","media.browse","media.clear","media.move","media.next","media.pause","media.play","media.previous","media.remove","media.resume","media.seek","media.setRepeat","media.setShuffle","media.setSubtitle","media.stop","notice.dismiss","receiver.addByAddress","receiver.cancelAuth","receiver.connect","receiver.disconnect","receiver.forget","receiver.setMuted","receiver.setVolume","receiver.submitAuth","remote.resetPairing","remote.setCodeEntryOpen","session.pause","session.resume","sessions.stopAll","settings.reset","settings.update","source.select","sources.refresh","virtualDisplay.disable","virtualDisplay.enable","virtualDisplay.refresh"],
+    "RemoteKey": ["ArrowDown","ArrowLeft","ArrowRight","ArrowUp","Backspace","Delete","End","Enter","Escape","F11","F5","Home","MediaNextTrack","MediaPlayPause","MediaPreviousTrack","PageDown","PageUp","Space","Tab","VolumeDown","VolumeMute","VolumeUp"],
+    "CommandOrigin": ["internal","panel","remote","settings","tray"],
+    "WindowKind": ["panel","settings"]
+  },
+  "tags": {
+    "SourceSpec": {"tag":"kind","values":["audio","display","media","window"]},
+    "Command": {"tag":"type","values":["app.checkForUpdates","app.hidePanel","app.installUpdate","app.openExternal","app.openReceiverPage","app.openSettings","app.openSystemCast","app.quit","app.setPanelPinned","discovery.rescan","input.key","input.pointerButton","input.pointerMove","input.scroll","input.text","media.add","media.browse","media.clear","media.move","media.next","media.pause","media.play","media.previous","media.remove","media.resume","media.seek","media.setRepeat","media.setShuffle","media.setSubtitle","media.stop","notice.dismiss","receiver.addByAddress","receiver.cancelAuth","receiver.connect","receiver.disconnect","receiver.forget","receiver.setMuted","receiver.setVolume","receiver.submitAuth","remote.resetPairing","remote.setCodeEntryOpen","session.pause","session.resume","sessions.stopAll","settings.reset","settings.update","source.select","sources.refresh","virtualDisplay.disable","virtualDisplay.enable","virtualDisplay.refresh"]},
+    "UiSignal": {"tag":"type","values":["section","shown"]},
+    "ReceiverToServer": {"tag":"t","values":["hello","leave","media.state","pong","rename","rtc.signal","rtc.state","volume"]},
+    "ServerToReceiver": {"tag":"t","values":["bye","idle","media.load","media.pause","media.play","media.seek","media.stop","media.subtitle","paused","ping","rtc.signal","rtc.start","rtc.stop","volume","welcome"]},
+    "RemoteToServer": {"tag":"t","values":["command","hello","pong","previews"]},
+    "ServerToRemote": {"tag":"t","values":["bye","denied","ping","preview","result","state","welcome"]},
+    "RtcSignal": {"tag":"type","values":["answer","candidate","end-of-candidates","offer"]}
+  }
+}

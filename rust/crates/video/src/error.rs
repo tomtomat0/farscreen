@@ -20,6 +20,9 @@ pub enum VideoError {
     NoEncoder(String),
     #[error("a worker thread could not be started: {0}")]
     Thread(String),
+    /// A bug in this crate or in the callback of a pipeline.
+    #[error("crashed in {0}")]
+    Panicked(String),
 }
 
 impl VideoError {
@@ -50,4 +53,17 @@ impl<T> Context<T> for Option<T> {
             source: windows::Win32::Foundation::E_POINTER.into(),
         })
     }
+}
+
+/// Turns a panic into an error, so that it is reported at once instead of as a silent standstill.
+pub(crate) fn catch<T>(what: &str, work: impl FnOnce() -> T) -> Result<T> {
+    // Whatever was being changed is dropped by the callers after a panic, never used again.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|payload| {
+        let text = payload
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "no message".into());
+        VideoError::Panicked(format!("{what}: {text}"))
+    })
 }

@@ -1,0 +1,15 @@
+[package]
+name = "farscreen-model"
+description = "State, commands, settings and web messages shared by every part of Farscreen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+# Without float_roundtrip a fraction can come back changed in its last digit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true

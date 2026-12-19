@@ -1,0 +1,33 @@
+[package]
+name = "farscreen-airplay"
+description = "Driver for AirPlay: pairing, control, playback and mirroring"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+farscreen-core.workspace = true
+farscreen-crypto.workspace = true
+farscreen-fairplay.workspace = true
+farscreen-model.workspace = true
+farscreen-net.workspace = true
+farscreen-raop.workspace = true
+futures-util.workspace = true
+http.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+farscreen-core = { workspace = true, features = ["testing"] }

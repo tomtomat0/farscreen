@@ -9,52 +9,38 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
     IMFAttributes, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFSample, IMFShutdown,
-    IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MEError, METransformHaveOutput,
-    METransformNeedInput, MF_E_SHUTDOWN, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MEError, METransformDrainComplete,
+    METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_MPEG_SEQUENCE_HEADER,
     MF_MT_MPEG2_PROFILE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFCreateMemoryBuffer, MFCreateSample, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_MESSAGE_TYPE, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264,
     eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
     eAVEncH264VProfile_ConstrainedBase, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
 
+use crate::catalog::{self, EncoderInfo};
 use crate::clock::Timestamp;
 use crate::convert::{Memory, Still};
-use crate::d3d::{Adapter, AdapterId};
-use crate::error::{Context, Result, VideoError};
+use crate::error::{Context, Result, VideoError, catch};
+use crate::faults::event_gate;
 use crate::geometry::Size;
 use crate::h264::{ParsedUnit, StreamParser};
-use crate::mf::{attribute_string, attribute_u32, create_attributes, nv12_type, video_type};
+use crate::mf::{Runtime, attribute_u32, nv12_type, video_type};
+use crate::outlet::Outlet;
 use crate::signal::Signal;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EncoderInfo {
-    pub name: String,
-    /// The graphics card it runs on; None for the software encoder.
-    pub adapter: Option<AdapterId>,
-}
-
-impl EncoderInfo {
-    pub fn is_hardware(&self) -> bool {
-        self.adapter.is_some()
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -83,8 +69,8 @@ impl Profile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateControl {
-    /// Peaks of at most a fifth above the bitrate, evened out within half a second. For links
-    /// that must not see bursts (WebRTC).
+    /// Evened out within half a second, for links that must not see bursts (WebRTC). The bitrate
+    /// may rise to twice its first value before that costs a key frame.
     Steady,
     /// Peaks of half above the bitrate, evened out within a second.
     PeakLimited,
@@ -97,6 +83,18 @@ pub(crate) struct EncoderSettings {
     pub bitrate_kbps: u32,
     pub profile: Profile,
     pub rate_control: RateControl,
+}
+
+impl EncoderSettings {
+    /// Only the bitrate differs, if anything, and that can change while the encoder runs.
+    pub fn same_format(&self, other: &Self) -> bool {
+        let bitrate_kbps = self.bitrate_kbps;
+        *self
+            == Self {
+                bitrate_kbps,
+                ..*other
+            }
+    }
 }
 
 /// Travels with a picture through the encoder.
@@ -115,105 +113,32 @@ const MAX_IN_FLIGHT: usize = 3;
 /// Key frames are placed by the caller, by time. Encoders want some number; this is 18 minutes at
 /// 30 fps.
 const ENDLESS_GOP: u32 = 0x7fff;
+/// How long the encoder may take to finish the pictures it has before its format changes.
+const DRAIN: Duration = Duration::from_millis(500);
+/// How long to wait for the event thread of a closed encoder.
+const JOIN: Duration = Duration::from_secs(2);
 
 fn bits_per_second(kbps: u32) -> u32 {
     kbps.max(64).saturating_mul(1000)
 }
 
-struct Found {
-    info: EncoderInfo,
-    activate: IMFActivate,
-}
-
-/// Hardware encoders of `adapter`, or the software encoder for None.
-fn find(adapter: Option<AdapterId>) -> Result<Vec<Found>> {
-    const WHAT: &str = "list the video encoders";
-    let input = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
-    };
-    let output = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
-    };
-    let attributes = create_attributes().context(WHAT)?;
-    let kind = match adapter {
-        Some(id) => {
-            unsafe { attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, &id.bytes()) }.context(WHAT)?;
-            MFT_ENUM_FLAG_HARDWARE
-        }
-        None => MFT_ENUM_FLAG_SYNCMFT,
-    };
-    let (mut list, mut count) = (std::ptr::null_mut(), 0);
-    unsafe {
-        MFTEnum2(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_ENUM_FLAG(kind.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
-            Some(&input),
-            Some(&output),
-            &attributes,
-            &mut list,
-            &mut count,
-        )
-    }
-    .context(WHAT)?;
-    let mut found = Vec::new();
-    for index in 0..count as usize {
-        // Takes over the reference that the list held.
-        let Some(activate) = (unsafe { list.add(index).read() }) else {
-            continue;
-        };
-        let name = attribute_string(&activate, &MFT_FRIENDLY_NAME_Attribute)
-            .unwrap_or_else(|| "unnamed encoder".into());
-        found.push(Found {
-            info: EncoderInfo { name, adapter },
-            activate,
-        });
-    }
-    unsafe { CoTaskMemFree(Some(list.cast())) };
-    Ok(found)
-}
-
-/// Every encoder in the order they should be tried: on the adapter that shows the source, on the
-/// others, in software. The first call in a process makes Windows wake every graphics card, which
-/// takes up to 1.3 seconds on a laptop with two; later calls are immediate.
-pub(crate) fn list(adapters: &[Adapter], home: Option<AdapterId>) -> Vec<EncoderInfo> {
-    let mut ids: Vec<AdapterId> = adapters.iter().map(|adapter| adapter.id).collect();
-    ids.sort_by_key(|id| Some(*id) != home);
-    let mut infos: Vec<EncoderInfo> = ids
-        .into_iter()
-        .map(Some)
-        .chain([None])
-        .flat_map(|adapter| {
-            find(adapter).unwrap_or_else(|err| {
-                tracing::warn!(%err, ?adapter, "no encoders from this graphics card");
-                Vec::new()
-            })
-        })
-        .map(|found| found.info)
-        .collect();
-    // Intel's driver registers the same encoder twice.
-    infos.dedup();
-    infos
-}
-
 pub(crate) struct Encoder {
     info: EncoderInfo,
     settings: EncoderSettings,
-    limits: Limits,
+    /// Upper limit of the bitrate, in bits per second.
+    peak: u32,
     activate: IMFActivate,
     transform: IMFTransform,
     codec: ICodecAPI,
     shared: Arc<Shared>,
     driver: Driver,
+    /// Dropped last.
+    _runtime: Runtime,
 }
 
-/// What the peak bitrate and the rate buffer were last computed from.
-#[derive(Debug, Clone, Copy, Default)]
-struct Limits {
-    mean: u32,
-    peak: u32,
-}
+// Encoder objects are free-threaded: hardware encoders once the async model is unlocked, and the
+// software encoder is only called from the thread that owns it.
+unsafe impl Send for Encoder {}
 
 /// Hardware encoders announce by event when they want a picture or have one ready. The software
 /// encoder does its work inside the calls.
@@ -228,11 +153,31 @@ struct Shared {
     pending: Mutex<VecDeque<(i64, Tag)>>,
     delivered: AtomicBool,
     failure: Mutex<Option<VideoError>>,
-    signal: Arc<Signal>,
+    /// Who to wake. Changes when the encoder moves on to another pipeline.
+    signal: Mutex<Arc<Signal>>,
+    outlet: Outlet<(ParsedUnit, Tag)>,
+    /// The encoder has given back everything it had and waits for a new start.
+    drained: Mutex<bool>,
+    drained_changed: Condvar,
+    /// From here on the end of the event stream is no failure.
+    closing: AtomicBool,
+}
+
+impl Shared {
+    fn wake(&self) {
+        self.signal.lock().set();
+    }
+
+    fn fail(&self, err: VideoError) {
+        *self.failure.lock() = Some(err);
+        self.drained_changed.notify_all();
+        self.wake();
+    }
 }
 
 impl Encoder {
-    /// Takes tens of milliseconds, up to about half a second on some graphics cards.
+    /// Takes about 0.3 seconds on Intel graphics, and leaks three handles inside that driver. Use
+    /// [`Encoder::rework`] where there already is one.
     pub fn open(
         info: &EncoderInfo,
         settings: EncoderSettings,
@@ -240,44 +185,45 @@ impl Encoder {
         signal: Arc<Signal>,
         on_unit: OnUnit,
     ) -> Result<Self> {
-        // A used activation object hands out its old, shut down encoder, so look it up again.
-        let found = find(info.adapter)?
-            .into_iter()
-            .find(|found| found.info == *info)
-            .ok_or_else(|| VideoError::NoEncoder(format!("{} is gone", info.name)))?;
+        let runtime = Runtime::enter()?;
+        let activate = catalog::activation(info)?;
         let transform: IMFTransform =
-            unsafe { found.activate.ActivateObject() }.context("open the encoder")?;
-        // From here on, dropping `encoder` shuts the hardware session down again.
+            unsafe { activate.ActivateObject() }.context("open the encoder")?;
         let shared = Arc::new(Shared {
             wanted: AtomicU32::new(0),
             pending: Mutex::new(VecDeque::new()),
             delivered: AtomicBool::new(false),
             failure: Mutex::new(None),
-            signal,
+            signal: Mutex::new(signal),
+            outlet: outlet(on_unit),
+            drained: Mutex::new(false),
+            drained_changed: Condvar::new(),
+            closing: AtomicBool::new(false),
         });
         let output = Output {
             transform: transform.clone(),
             shared: Arc::clone(&shared),
             parser: StreamParser::default(),
             own_buffer: None,
-            on_unit,
         };
         let codec = match transform.cast() {
             Ok(codec) => codec,
             Err(err) => {
-                let _ = unsafe { found.activate.ShutdownObject() };
+                let _ = unsafe { activate.ShutdownObject() };
                 return Err(err).context("control the encoder");
             }
         };
+        // From here on, dropping `encoder` shuts the hardware session down again.
         let mut encoder = Self {
-            info: found.info,
+            info: info.clone(),
             settings,
-            limits: Limits::default(),
-            activate: found.activate,
+            peak: 0,
+            activate,
             transform,
             codec,
             shared,
             driver: Driver::Calls(output),
+            _runtime: runtime,
         };
         encoder.start(manager)?;
         Ok(encoder)
@@ -300,34 +246,26 @@ impl Encoder {
                 .context("unlock the encoder")?;
             let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
             let pointer = manager.as_raw() as usize;
-            unsafe {
-                self.transform
-                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, pointer)
-            }
-            .context("give the encoder the graphics device")?;
+            self.message(
+                MFT_MESSAGE_SET_D3D_MANAGER,
+                pointer,
+                "give the encoder the graphics device",
+            )?;
         }
-        self.configure();
-        self.set_types()?;
-        if let Driver::Calls(output) = &mut self.driver {
-            output.read_header();
-            output.prepare()?;
-        }
-        unsafe {
-            self.transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-                .context("start the encoder")?;
-            self.transform
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-                .context("start the encoder")?;
-        }
+        self.start_stream()?;
         if hardware {
             let events: IMFMediaEventGenerator =
                 self.transform.cast().context("listen to the encoder")?;
+            let runtime = Runtime::enter()?;
             let Driver::Calls(output) = std::mem::replace(&mut self.driver, Driver::Events(None))
             else {
                 unreachable!("start runs once")
             };
-            let task = Task { events, output };
+            let task = Task {
+                events,
+                output,
+                _runtime: runtime,
+            };
             let thread = std::thread::Builder::new()
                 .name("farscreen-encoder".into())
                 .spawn(move || task.run())
@@ -335,6 +273,88 @@ impl Encoder {
             self.driver = Driver::Events(Some(thread));
         }
         Ok(())
+    }
+
+    /// Chooses the formats and lets the pictures in.
+    fn start_stream(&mut self) -> Result<()> {
+        const WHAT: &str = "start the encoder";
+        self.configure();
+        self.set_types()?;
+        if let Driver::Calls(output) = &mut self.driver {
+            output.read_header();
+            output.prepare()?;
+        }
+        self.message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0, WHAT)?;
+        self.message(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0, WHAT)
+    }
+
+    fn message(&self, message: MFT_MESSAGE_TYPE, value: usize, what: &'static str) -> Result<()> {
+        unsafe { self.transform.ProcessMessage(message, value) }.context(what)
+    }
+
+    /// Continues with another picture size, frame rate or receiver. Takes milliseconds where
+    /// opening a new encoder takes a third of a second. The next picture must be a key frame.
+    /// After an error the encoder is of no use any more. Intel's cannot grow beyond the size it was
+    /// opened with, nor back to it once its bitrate was raised far at a smaller size.
+    pub fn rework(
+        &mut self,
+        settings: EncoderSettings,
+        signal: Arc<Signal>,
+        on_unit: OnUnit,
+    ) -> Result<()> {
+        const WHAT: &str = "change the encoder's format";
+        if !matches!(self.driver, Driver::Events(_)) {
+            return Err(VideoError::NoEncoder(format!(
+                "{} is made for one format",
+                self.info.name
+            )));
+        }
+        self.quiet()?;
+        self.message(MFT_MESSAGE_NOTIFY_END_STREAMING, 0, WHAT)?;
+        // Intel's encoder refuses a new format as long as it has an old one.
+        unsafe {
+            self.transform.SetInputType(0, None, 0).context(WHAT)?;
+            self.transform.SetOutputType(0, None, 0).context(WHAT)?;
+        }
+        let shared = &self.shared;
+        shared.pending.lock().clear();
+        shared.wanted.store(0, Ordering::Release);
+        shared.delivered.store(false, Ordering::Release);
+        *shared.signal.lock() = signal;
+        shared.outlet.replace(callback(on_unit));
+        *shared.drained.lock() = false;
+        self.settings = settings;
+        self.peak = 0;
+        self.start_stream()
+    }
+
+    /// Lets the encoder finish what it has. Afterwards it does nothing until [`Encoder::rework`].
+    pub fn quiet(&mut self) -> Result<()> {
+        let mut drained = self.shared.drained.lock();
+        if *drained {
+            return Ok(());
+        }
+        self.message(MFT_MESSAGE_COMMAND_DRAIN, 0, "finish the pictures")?;
+        let shared = &self.shared;
+        let until = std::time::Instant::now() + DRAIN;
+        while !*drained {
+            if let Some(err) = shared.failure.lock().take() {
+                return Err(err);
+            }
+            if shared
+                .drained_changed
+                .wait_until(&mut drained, until)
+                .timed_out()
+            {
+                return Err(VideoError::EncoderStalled(self.info.name.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Nothing is delivered from here on, see [`Outlet::close`].
+    pub fn mute(&self) {
+        self.shared.outlet.close();
     }
 
     /// Settings that only take effect before the formats are chosen. None is essential, and
@@ -351,16 +371,18 @@ impl Encoder {
     }
 
     /// Sets the average rate together with its limits. Intel answers a change of the limits with a
-    /// key frame, so small changes leave them alone, see `set_bitrate`.
+    /// key frame, and a change of the rate alone without one. So the peak leaves room for raises.
+    /// That does not make Intel's output any less even: what it sends in 100 ms follows the
+    /// average, whatever the peak.
     fn apply_bitrate(&mut self, kbps: u32) -> bool {
         let bits = bits_per_second(kbps);
         let (peak, buffer) = match self.settings.rate_control {
-            RateControl::Steady => (u64::from(bits) * 6 / 5, bits / 2),
+            RateControl::Steady => (u64::from(bits) * 2, bits / 2),
             RateControl::PeakLimited => (u64::from(bits) * 3 / 2, bits),
         };
         let peak = peak.min(u64::from(u32::MAX)) as u32;
         // Raise the ceiling before the rate and lower it after, so that the two never conflict.
-        let rising = bits >= self.limits.peak;
+        let rising = bits >= self.peak;
         let ceiling = || self.set("peak bitrate", &CODECAPI_AVEncCommonMaxBitRate, peak);
         if rising {
             ceiling();
@@ -370,7 +392,7 @@ impl Encoder {
             ceiling();
         }
         self.set("rate buffer", &CODECAPI_AVEncCommonBufferSize, buffer);
-        self.limits = Limits { mean: bits, peak };
+        self.peak = peak;
         done
     }
 
@@ -479,15 +501,19 @@ impl Encoder {
         Ok(())
     }
 
-    /// Takes effect within a second. Large changes may come with a key frame. False when the
-    /// encoder has to be opened again instead.
+    /// Takes effect within a second and costs no key frame. False when the encoder has to be
+    /// reworked instead: above twice (`PeakLimited`: one and a half times) the rate it was started
+    /// with.
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
         let bits = bits_per_second(kbps);
-        let within_limits = bits <= self.limits.peak && bits >= self.limits.mean / 3;
-        let done = if within_limits {
+        let done = if bits <= self.peak {
             self.apply_mean(bits)
-        } else {
+        } else if matches!(self.driver, Driver::Calls(_)) {
             self.apply_bitrate(kbps)
+        } else {
+            // Intel's encoder would send a key frame for new limits anyway. Worse, once they have
+            // changed while it runs, it fails or falls silent when it is reworked.
+            false
         };
         if done {
             self.settings.bitrate_kbps = kbps;
@@ -498,6 +524,8 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
+        self.shared.outlet.close();
+        self.shared.closing.store(true, Ordering::Release);
         unsafe {
             let _ = self
                 .transform
@@ -519,9 +547,11 @@ impl Drop for Encoder {
     }
 }
 
-/// A driver that never returns from a wait must not hang the whole app.
+/// A driver that never returns from a wait must not hang the whole app. The thread that is left
+/// behind can do no harm: its callback is gone, and it keeps Media Foundation up for itself.
 fn join_or_abandon(thread: JoinHandle<()>, name: &str) {
-    for _ in 0..400 {
+    let until = std::time::Instant::now() + JOIN;
+    while std::time::Instant::now() < until {
         if thread.is_finished() {
             let _ = thread.join();
             return;
@@ -535,19 +565,21 @@ fn join_or_abandon(thread: JoinHandle<()>, name: &str) {
 struct Task {
     events: IMFMediaEventGenerator,
     output: Output,
+    /// Dropped last, also when nobody waits for this thread any more.
+    _runtime: Runtime,
 }
 
-// Encoder objects are free-threaded once the async model is unlocked.
+// See `Encoder`.
 unsafe impl Send for Task {}
 
 impl Task {
     fn run(mut self) {
-        if let Err(err) = self.process() {
-            let shared = &self.output.shared;
-            if err.hresult() != Some(MF_E_SHUTDOWN) {
-                *shared.failure.lock() = Some(err);
-                shared.signal.set();
-            }
+        let shared = Arc::clone(&self.output.shared);
+        let result = catch("the encoder thread", || self.process()).and_then(|result| result);
+        if let Err(err) = result
+            && !shared.closing.load(Ordering::Acquire)
+        {
+            shared.fail(err);
         }
     }
 
@@ -557,13 +589,17 @@ impl Task {
             let wait = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0);
             let event = unsafe { self.events.GetEvent(wait) }.context(WHAT)?;
             let kind = unsafe { event.GetType() }.context(WHAT)?;
+            event_gate();
             let shared = &self.output.shared;
             if kind == METransformNeedInput.0 as u32 {
                 shared.wanted.fetch_add(1, Ordering::AcqRel);
-                shared.signal.set();
+                shared.wake();
             } else if kind == METransformHaveOutput.0 as u32 {
                 self.output.pull()?;
-                self.output.shared.signal.set();
+                self.output.shared.wake();
+            } else if kind == METransformDrainComplete.0 as u32 {
+                *shared.drained.lock() = true;
+                shared.drained_changed.notify_all();
             } else if kind == MEError.0 as u32 {
                 unsafe { event.GetStatus() }
                     .and_then(|status| status.ok())
@@ -573,6 +609,14 @@ impl Task {
     }
 }
 
+fn callback(mut on_unit: OnUnit) -> Box<dyn FnMut((ParsedUnit, Tag)) + Send> {
+    Box::new(move |(unit, tag)| on_unit(unit, tag))
+}
+
+fn outlet(on_unit: OnUnit) -> Outlet<(ParsedUnit, Tag)> {
+    Outlet::new(callback(on_unit))
+}
+
 /// Takes finished pictures out of the encoder.
 struct Output {
     transform: IMFTransform,
@@ -580,7 +624,6 @@ struct Output {
     parser: StreamParser,
     /// For encoders that write into memory of ours.
     own_buffer: Option<u32>,
-    on_unit: OnUnit,
 }
 
 impl Output {
@@ -660,7 +703,7 @@ impl Output {
             && let Some(tag) = self.take_tag(time)
         {
             self.shared.delivered.store(true, Ordering::Release);
-            (self.on_unit)(unit, tag);
+            self.shared.outlet.call((unit, tag))?;
         }
         Ok(true)
     }

@@ -19,6 +19,8 @@
 //!   --pause-at S-S             freeze the picture in between
 //!   --settle S                 show the memory S seconds after the end, when drivers have let go
 //!   --cycles N                 start and stop N times, and print memory and handles each time
+//!   --gap S                    pause between the cycles, default 0.2
+//!   --suspend-at S-S           release everything in between, as for standby
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -43,6 +45,7 @@ struct Options {
     to_window: Option<(f64, isize)>,
     seconds: f64,
     cycles: u32,
+    gap: f64,
     settle: f64,
     /// When to do what, in order.
     actions: Vec<(f64, Action)>,
@@ -55,6 +58,8 @@ enum Action {
     Fps(u32),
     Pause(bool),
     Window(isize),
+    Suspend,
+    Resume,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -68,10 +73,11 @@ fn main() -> anyhow::Result<()> {
         .init();
     let (options, spec) = parse()?;
     println!("idle: {}", usage()?);
+    let engine = VideoEngine::new();
     for cycle in 1..=options.cycles {
-        let summary = record(&options, &spec)?;
-        // Give the driver a moment to let go.
-        std::thread::sleep(Duration::from_millis(200));
+        let summary = record(&engine, &options, &spec)?;
+        // Also gives the driver a moment to let go.
+        std::thread::sleep(Duration::from_secs_f64(options.gap));
         if options.cycles > 1 {
             println!("cycle {cycle:2}: {summary}; after stop {}", usage()?);
         } else {
@@ -85,9 +91,8 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn record(options: &Options, spec: &PipelineSpec) -> anyhow::Result<String> {
+fn record(engine: &VideoEngine, options: &Options, spec: &PipelineSpec) -> anyhow::Result<String> {
     let log = Arc::new(Mutex::new(Log::create(&options.out)?));
-    let engine = VideoEngine::new();
     let opened = Timestamp::now();
     let cpu_before = cpu_time()?;
     let pipeline = {
@@ -114,18 +119,25 @@ fn record(options: &Options, spec: &PipelineSpec) -> anyhow::Result<String> {
     let running = usage()?;
     let cpu = cpu_time()? - cpu_before;
     let wall = start.elapsed().as_secs_f64();
+    let stopping = Instant::now();
     pipeline.stop();
+    let stopped = stopping.elapsed().as_millis();
 
     let mut log = log.lock().unwrap();
     log.out.flush()?;
     if options.cycles > 1 {
-        return Ok(format!("{} frames", log.frames.len()));
+        let first = log.frames.first().context("nothing was recorded")?;
+        let first = first.encoded.since(opened).as_millis();
+        let count = log.frames.len();
+        return Ok(format!(
+            "{count} frames, first after {first} ms, stopped in {stopped} ms"
+        ));
     }
     for note in &log.notes {
         println!("{note}");
     }
     log.report(options, opened)?;
-    println!("stats: {stats:?}");
+    println!("stats: {stats:?}, stopped in {stopped} ms");
     println!(
         "cpu: {:.2} s in {wall:.1} s = {:.1}% of one core",
         cpu.as_secs_f64(),
@@ -152,6 +164,12 @@ fn act(pipeline: &Pipeline, video: &mut VideoParams, action: Action) {
         }
         Action::Pause(paused) => pipeline.set_paused(paused),
         Action::Window(window) => pipeline.set_source(Some(CaptureTarget::Window(window))),
+        Action::Suspend => {
+            let start = Instant::now();
+            let done = pipeline.suspend(Duration::from_secs(2));
+            println!("suspended: {done} after {:?}", start.elapsed());
+        }
+        Action::Resume => pipeline.resume(),
     }
 }
 
@@ -264,6 +282,10 @@ impl Log {
             steady().map(|f| ms(f.encoded, f.picture_time)).collect(),
         );
         print_spread(
+            "drawn to sent (new pictures)",
+            steady().map(|f| ms(f.time, f.picture_time)).collect(),
+        );
+        print_spread(
             "sent to encoded (all)",
             frames
                 .iter()
@@ -310,7 +332,8 @@ fn print_spread(what: &str, mut values: Vec<f64>) {
     values.sort_by(f64::total_cmp);
     let at = |share: f64| values[((values.len() - 1) as f64 * share).round() as usize];
     println!(
-        "{what}: p50 {:.1} ms, p95 {:.1} ms, p99 {:.1} ms, max {:.1} ms",
+        "{what}: p5 {:.1} ms, p50 {:.1} ms, p95 {:.1} ms, p99 {:.1} ms, max {:.1} ms",
+        at(0.05),
         at(0.5),
         at(0.95),
         at(0.99),
@@ -352,6 +375,7 @@ fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
         to_window: None,
         seconds: 10.0,
         cycles: 1,
+        gap: 0.2,
         settle: 0.0,
         actions: Vec::new(),
     };
@@ -435,6 +459,12 @@ fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
                 options.actions.push((from.parse()?, Action::Pause(true)));
                 options.actions.push((to.parse()?, Action::Pause(false)));
             }
+            "--suspend-at" => {
+                let (from, to) = value.split_once('-').context("looks like 2-4")?;
+                options.actions.push((from.parse()?, Action::Suspend));
+                options.actions.push((to.parse()?, Action::Resume));
+            }
+            "--gap" => options.gap = value.parse()?,
             "--settle" => options.settle = value.parse()?,
             "--cycles" => options.cycles = value.parse()?,
             _ => bail!("unknown option {name}"),

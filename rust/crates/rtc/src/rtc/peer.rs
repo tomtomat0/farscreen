@@ -7,11 +7,13 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use parking_lot::Mutex;
 use serde::Serialize;
 use str0m::bwe::{Bitrate, BweKind};
@@ -21,7 +23,7 @@ use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTi
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as Str0mEvent, IceConnectionState, Input, Output, Rtc};
 
-use super::h264::{H264Framing, Preparer};
+use super::h264::{H264Framing, Prepared, Preparer};
 use super::net::{Socket, local_addresses};
 use super::recovery::{Path, Recovery, RtcState, Step};
 use super::signal::RtcSignal;
@@ -48,6 +50,10 @@ const QUEUE_RECOVERED: Duration = Duration::from_millis(100);
 /// A picture still waiting after this long means that the next one should not be encoded yet.
 const BACKLOG: Duration = Duration::from_millis(80);
 const BACKLOG_CLEARED: Duration = Duration::from_millis(15);
+/// Answers that do not fit before the connection counts as failed. Connecting resets the count.
+const MAX_BAD_ANSWERS: u32 = 4;
+/// Far more than any receiver has. They come from the network, so there has to be a limit.
+const MAX_EARLY: usize = 64;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MediaKinds {
@@ -65,6 +71,9 @@ pub struct RtcOptions {
     pub ports: Option<RangeInclusive<u16>>,
     /// Also offer 127.0.0.1, for a receiver page on this computer.
     pub loopback: bool,
+    /// Offer the addresses of this computer in its networks. Tests turn this off, because Windows
+    /// asks about the firewall for every new program that listens on one.
+    pub network: bool,
     /// Lets the receiver delay the picture until it matches the sound. Off, both play as soon as
     /// possible, like the Electron version.
     pub lip_sync: bool,
@@ -83,6 +92,7 @@ impl Default for RtcOptions {
             audio_kbps: 128,
             ports: None,
             loopback: true,
+            network: true,
             lip_sync: false,
             start_with_key_frame: true,
         }
@@ -159,9 +169,31 @@ pub struct RtcStats {
     pub key_frame_requests: u64,
 }
 
+/// A picture in its final form, cheap to clone for several connections.
+#[derive(Debug, Clone)]
+pub(crate) struct Picture {
+    pub prepared: Prepared,
+    /// The encoder says that decoding can start here.
+    pub key: bool,
+    pub captured: Instant,
+}
+
+impl Picture {
+    /// None when the frame has no picture in it, only parameter sets for later.
+    pub fn new(frame: &VideoFrame, preparer: &mut Preparer) -> Option<Self> {
+        let prepared = preparer.prepare(&frame.data, frame.framing)?;
+        Some(Self {
+            key: frame.key || prepared.key,
+            prepared,
+            captured: frame.captured,
+        })
+    }
+}
+
 enum Command {
     Signal(RtcSignal),
     Video(VideoFrame),
+    Picture(Picture),
     Audio(AudioPacket),
     Media(MediaKinds),
     Rates { video_kbps: u32, audio_kbps: u32 },
@@ -172,6 +204,8 @@ enum Command {
 
 struct Link {
     commands: Sender<Command>,
+    /// Media among the commands. Only that has a limit: a signal must neither be lost nor wait.
+    waiting: AtomicUsize,
     wake: Arc<Event>,
     stats: Mutex<Option<RtcStats>>,
 }
@@ -184,16 +218,17 @@ impl Link {
     }
 
     fn media(&self, command: Command) -> bool {
-        let sent = match self.commands.try_send(command) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                tracing::warn!("the connection thread is stuck, media was dropped");
-                false
-            }
-            Err(TrySendError::Disconnected(_)) => false,
-        };
+        if self.waiting.fetch_add(1, Ordering::Relaxed) >= QUEUE {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+            tracing::warn!("the connection thread is stuck, media was dropped");
+            return false;
+        }
+        if self.commands.send(command).is_err() {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+            return false; // the connection is over
+        }
         self.wake.set();
-        sent
+        true
     }
 }
 
@@ -210,6 +245,17 @@ impl MediaSender {
     pub fn audio(&self, packet: AudioPacket) -> bool {
         self.0.media(Command::Audio(packet))
     }
+
+    pub(crate) fn picture(&self, picture: Picture) -> bool {
+        self.0.media(Command::Picture(picture))
+    }
+
+    pub(crate) fn set_rates(&self, video_kbps: u32, audio_kbps: u32) {
+        self.0.control(Command::Rates {
+            video_kbps,
+            audio_kbps,
+        });
+    }
 }
 
 /// The sending end of one connection. Dropping it closes the connection.
@@ -225,11 +271,21 @@ impl fmt::Debug for RtcPeer {
 }
 
 impl RtcPeer {
-    /// Starts connecting: the first event is the offer. `on_event` runs on the connection's
-    /// thread and must return quickly; it may use a [`MediaSender`] but not wait for this object.
+    /// Starts connecting: the first event is the offer, or `Failed` when the connection could not
+    /// be set up. The last state is always `Failed` or `Closed`. `on_event` runs on the
+    /// connection's thread and must return quickly; it may use a [`MediaSender`] but not wait for
+    /// this object.
     pub fn start(
         options: RtcOptions,
         on_event: impl FnMut(RtcEvent) + Send + 'static,
+    ) -> Result<Self, RtcError> {
+        Self::start_with(options, on_event, new_rtc)
+    }
+
+    fn start_with(
+        options: RtcOptions,
+        on_event: impl FnMut(RtcEvent) + Send + 'static,
+        build: impl FnOnce(&RtcOptions, Instant) -> Rtc + Send + 'static,
     ) -> Result<Self, RtcError> {
         if !options.media.video && !options.media.audio {
             return Err(RtcError::NoMedia);
@@ -240,23 +296,24 @@ impl RtcPeer {
         if sockets.is_empty() {
             return Err(RtcError::NoAddress);
         }
-        let (commands, inbox) = bounded(QUEUE);
+        let (commands, inbox) = unbounded();
         let link = Arc::new(Link {
             commands,
+            waiting: AtomicUsize::new(0),
             wake,
             stats: Mutex::new(None),
         });
-        let worker = Worker::new(
+        let parts = Parts {
             options,
             sockets,
-            link.clone(),
+            link: link.clone(),
             inbox,
             timer,
-            Box::new(on_event),
-        );
+            on_event: Box::new(on_event),
+        };
         let thread = thread::Builder::new()
             .name("farscreen-rtc".into())
-            .spawn(move || worker.run())?;
+            .spawn(move || parts.run(build))?;
         Ok(Self {
             link,
             thread: Some(thread),
@@ -280,13 +337,11 @@ impl RtcPeer {
 
     /// Tells the bandwidth estimation about new encoder settings.
     pub fn set_rates(&self, video_kbps: u32, audio_kbps: u32) {
-        self.link.control(Command::Rates {
-            video_kbps,
-            audio_kbps,
-        });
+        self.media().set_rates(video_kbps, audio_kbps);
     }
 
-    /// Looks for a new network path now, for example after the computer changed networks.
+    /// Looks for a new network path, for example after the computer changed networks. Waits for
+    /// the answer when an offer is on its way.
     pub fn restart_ice(&self) {
         self.link.control(Command::RestartIce);
     }
@@ -317,17 +372,27 @@ impl Drop for RtcPeer {
     }
 }
 
-fn bind_sockets(options: &RtcOptions, existing: &[Socket], wake: &Arc<Event>) -> Vec<Socket> {
-    let mut addresses: Vec<Ipv4Addr> = match local_addresses() {
-        Ok(list) => list.into_iter().map(|a| a.ip).collect(),
-        Err(err) => {
-            tracing::warn!(%err, "network addresses cannot be listed");
-            Vec::new()
-        }
-    };
+/// The addresses to use now. An error only concerns those of the networks.
+fn usable_addresses(options: &RtcOptions) -> std::io::Result<Vec<Ipv4Addr>> {
+    let mut addresses = Vec::new();
+    if options.network {
+        addresses.extend(local_addresses()?.into_iter().map(|a| a.ip));
+    }
     if options.loopback {
         addresses.push(Ipv4Addr::LOCALHOST);
     }
+    Ok(addresses)
+}
+
+fn bind_sockets(options: &RtcOptions, existing: &[Socket], wake: &Arc<Event>) -> Vec<Socket> {
+    let mut addresses = usable_addresses(options).unwrap_or_else(|err| {
+        tracing::warn!(%err, "network addresses cannot be listed");
+        options
+            .loopback
+            .then_some(Ipv4Addr::LOCALHOST)
+            .into_iter()
+            .collect()
+    });
     addresses.retain(|ip| existing.iter().all(|s| s.address.ip() != *ip));
     let bind = |ip: Ipv4Addr| {
         Socket::bind(ip, options.ports.as_ref(), wake)
@@ -350,6 +415,7 @@ struct Track {
 /// An offer the other side has not answered yet.
 struct PendingOffer {
     change: SdpPendingOffer,
+    sdp: String,
     video: Option<Mid>,
     audio: Option<Mid>,
     restart: bool,
@@ -360,6 +426,55 @@ struct PendingOffer {
 struct Mids {
     video: Option<Mid>,
     audio: Option<Mid>,
+}
+
+/// The parts of an SDP answer that tell which offer it belongs to.
+#[derive(Debug, PartialEq, Eq)]
+struct Outline<'a> {
+    mids: Vec<&'a str>,
+    ufrag: Option<&'a str>,
+}
+
+impl<'a> Outline<'a> {
+    fn of(sdp: &'a str) -> Self {
+        let values = |name: &'static str| {
+            sdp.lines()
+                .filter_map(move |line| line.strip_prefix(name))
+                .map(str::trim)
+        };
+        Self {
+            mids: values("a=mid:").collect(),
+            ufrag: values("a=ice-ufrag:").next(),
+        }
+    }
+}
+
+/// What the thread starts with.
+struct Parts {
+    options: RtcOptions,
+    sockets: Vec<Socket>,
+    link: Arc<Link>,
+    inbox: Receiver<Command>,
+    timer: Timer,
+    on_event: Box<dyn FnMut(RtcEvent) + Send>,
+}
+
+impl Parts {
+    /// Builds and runs the connection. str0m has assertions, from the creation of its certificate
+    /// on, and a panic here would end the thread in silence. The owner would wait for ever.
+    fn run(mut self, build: impl FnOnce(&RtcOptions, Instant) -> Rtc) {
+        let epoch = Instant::now();
+        let built = catch_unwind(AssertUnwindSafe(|| build(&self.options, epoch)));
+        let Ok(rtc) = built else {
+            tracing::error!("the connection could not be set up");
+            (self.on_event)(RtcEvent::State(RtcState::Failed));
+            return;
+        };
+        let mut worker = Worker::new(self, rtc, epoch);
+        if catch_unwind(AssertUnwindSafe(|| worker.run())).is_err() {
+            worker.crashed();
+        }
+    }
 }
 
 struct Worker {
@@ -374,10 +489,17 @@ struct Worker {
     recovery: Recovery,
     ice: IceConnectionState,
     mids: Mids,
+    /// The same in the order of the SDP.
+    lines: Vec<Mid>,
     video: Option<Track>,
     audio: Option<Track>,
     pending: Option<PendingOffer>,
+    /// What to do once the pending offer is answered.
     offer_again: bool,
+    restart_again: bool,
+    /// ICE user name in the last accepted answer. A new one shows that the other side restarted.
+    remote_ufrag: Option<String>,
+    bad_answers: u32,
     /// Candidates that came before the answer they belong to.
     early: Vec<Candidate>,
     /// Zero of all media times.
@@ -399,18 +521,18 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(
-        options: RtcOptions,
-        sockets: Vec<Socket>,
-        link: Arc<Link>,
-        inbox: Receiver<Command>,
-        timer: Timer,
-        on_event: Box<dyn FnMut(RtcEvent) + Send>,
-    ) -> Self {
-        let epoch = Instant::now();
+    fn new(parts: Parts, rtc: Rtc, epoch: Instant) -> Self {
+        let Parts {
+            options,
+            sockets,
+            link,
+            inbox,
+            timer,
+            on_event,
+        } = parts;
         let need_key = options.start_with_key_frame;
         Self {
-            rtc: new_rtc(&options, epoch),
+            rtc,
             options,
             link,
             inbox,
@@ -420,10 +542,14 @@ impl Worker {
             recovery: Recovery::new(),
             ice: IceConnectionState::New,
             mids: Mids::default(),
+            lines: Vec::new(),
             video: None,
             audio: None,
             pending: None,
             offer_again: false,
+            restart_again: false,
+            remote_ufrag: None,
+            bad_answers: 0,
             early: Vec::new(),
             epoch,
             last_received: None,
@@ -440,7 +566,7 @@ impl Worker {
         }
     }
 
-    fn run(mut self) {
+    fn run(&mut self) {
         self.offer(false);
         let mut ready = true;
         // str0m wants to be emptied completely after every single change.
@@ -491,6 +617,18 @@ impl Worker {
         *self.link.stats.lock() = None;
         if let Some(step) = last {
             self.step(step);
+        }
+    }
+
+    /// After a panic nothing of str0m may be used again.
+    fn crashed(&mut self) {
+        tracing::error!("the connection crashed");
+        *self.link.stats.lock() = None;
+        if self.recovery.finish(RtcState::Failed).is_some() {
+            // The callback may be what panicked.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                (self.on_event)(RtcEvent::State(RtcState::Failed));
+            }));
         }
     }
 
@@ -616,9 +754,10 @@ impl Worker {
 
     fn step(&mut self, step: Step) {
         match step {
-            Step::RestartIce => self.restart_ice(),
+            Step::RestartIce => self.repair(),
             Step::Report(state) => {
                 if state == RtcState::Connected {
+                    self.bad_answers = 0;
                     self.apply_rates();
                 } else {
                     *self.link.stats.lock() = None;
@@ -699,8 +838,22 @@ impl Worker {
     }
 
     fn command(&mut self, command: Command) {
+        if matches!(
+            command,
+            Command::Video(_) | Command::Picture(_) | Command::Audio(_)
+        ) {
+            self.link.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        if self.recovery.over() {
+            return; // only waits to be closed
+        }
         match command {
-            Command::Video(frame) => self.send_video(&frame),
+            Command::Video(frame) => {
+                if let Some(picture) = Picture::new(&frame, &mut self.h264) {
+                    self.send_video(picture);
+                }
+            }
+            Command::Picture(picture) => self.send_video(picture),
             Command::Audio(packet) => self.send_audio(packet),
             Command::Signal(RtcSignal::Answer { sdp }) => self.answer(&sdp),
             Command::Signal(RtcSignal::Candidate { candidate, .. }) => {
@@ -723,7 +876,7 @@ impl Worker {
                 self.options.audio_kbps = audio_kbps;
                 self.apply_rates();
             }
-            Command::RestartIce => self.restart_ice(),
+            Command::RestartIce => self.offer(true),
             Command::Outage(duration) => self.outage_until = Some(Instant::now() + duration),
             Command::Close => unreachable!("handled by the loop"),
         }
@@ -740,22 +893,38 @@ impl Worker {
 
     // ---- negotiation --------------------------------------------------------------------------
 
-    fn restart_ice(&mut self) {
-        tracing::info!("restarting ICE");
-        self.offer(true);
+    /// The path is lost. An offer without an answer by now may be lost as well.
+    fn repair(&mut self) {
+        match &self.pending {
+            None => self.offer(true),
+            Some(pending) => {
+                if !pending.restart {
+                    (self.offer_again, self.restart_again) = (true, true);
+                }
+                self.follow_network_changes();
+                self.repeat_offer();
+            }
+        }
     }
 
+    /// Offers what is missing, with or without an ICE restart.
+    ///
+    /// While an offer is unanswered, this waits for the answer. Nothing may replace an offer: the
+    /// other side could have seen it, str0m names the media differently in every offer, and a
+    /// browser accepts no new name in an old place. Such an offer ends the connection there.
     fn offer(&mut self, restart: bool) {
-        // While an offer is unanswered, only an ICE restart may replace it.
-        if self.pending.is_some() && !restart {
+        if self.pending.is_some() {
             self.offer_again = true;
+            self.restart_again |= restart;
             return;
         }
         self.offer_again = false;
-        // Before the first answer there is nothing to restart, only an offer to repeat.
-        let restart = restart && self.recovery.state() != RtcState::New;
-        let first = self.recovery.state() == RtcState::New && self.pending.is_none();
+        let restart = std::mem::take(&mut self.restart_again) || restart;
+        // Before the first answer there is nothing to restart.
+        let first = self.recovery.state() == RtcState::New;
+        let restart = restart && !first;
         if restart {
+            tracing::info!("restarting ICE");
             self.follow_network_changes();
         }
         let streams = if self.options.lip_sync {
@@ -799,49 +968,73 @@ impl Worker {
         let sdp = offer.to_sdp_string();
         self.pending = Some(PendingOffer {
             change,
+            sdp: sdp.clone(),
             video,
             audio,
             restart,
         });
         (self.on_event)(RtcEvent::Signal(RtcSignal::Offer { sdp }));
         if first {
-            let mid = video.or(audio).or(self.mids.video).or(self.mids.audio);
-            for address in self.sockets.iter().map(|s| s.address).collect::<Vec<_>>() {
-                if let Some(candidate) = self.add_local_candidate(address) {
-                    (self.on_event)(RtcEvent::Signal(RtcSignal::Candidate {
-                        candidate,
-                        sdp_mid: mid.map(|m| m.to_string()),
-                        sdp_mline_index: Some(0),
-                    }));
-                }
+            for socket in 0..self.sockets.len() {
+                self.add_local_candidate(self.sockets[socket].address);
             }
+            self.signal_candidates();
+        } else {
+            // Later offers contain all candidates already.
+            (self.on_event)(RtcEvent::Signal(RtcSignal::EndOfCandidates));
         }
-        // Later offers contain all candidates already.
+    }
+
+    /// Sends the pending offer once more, word for word, so that either copy can be answered.
+    fn repeat_offer(&mut self) {
+        let Some(sdp) = self.pending.as_ref().map(|p| p.sdp.clone()) else {
+            return;
+        };
+        (self.on_event)(RtcEvent::Signal(RtcSignal::Offer { sdp }));
+        // The first offer has none, and new addresses may have come since the later ones.
+        self.signal_candidates();
+    }
+
+    fn signal_candidates(&mut self) {
+        let pending = self.pending.as_ref();
+        let first = self
+            .lines
+            .first()
+            .copied()
+            .or_else(|| pending.and_then(|p| p.video.or(p.audio)))
+            .map(|mid| mid.to_string());
+        for i in 0..self.sockets.len() {
+            // Without an ICE user name they count for the offer they follow.
+            let Ok(candidate) = Candidate::host(self.sockets[i].address, Protocol::Udp) else {
+                continue;
+            };
+            (self.on_event)(RtcEvent::Signal(RtcSignal::Candidate {
+                candidate: candidate.to_sdp_string(),
+                sdp_mid: first.clone(),
+                sdp_mline_index: Some(0),
+            }));
+        }
         (self.on_event)(RtcEvent::Signal(RtcSignal::EndOfCandidates));
     }
 
-    fn add_local_candidate(&mut self, address: SocketAddr) -> Option<String> {
-        let candidate = Candidate::host(address, Protocol::Udp)
-            .inspect_err(|err| tracing::debug!(%err, "a local address is of no use"))
-            .ok()?;
-        let line = self
-            .rtc
-            .add_local_candidate(candidate)
-            .map(Candidate::to_sdp_string);
-        self.drain();
-        line
+    fn add_local_candidate(&mut self, address: SocketAddr) {
+        match Candidate::host(address, Protocol::Udp) {
+            Ok(candidate) => {
+                self.rtc.add_local_candidate(candidate);
+                self.drain();
+            }
+            Err(err) => tracing::debug!(%err, "a local address is of no use"),
+        }
     }
 
     /// Opens sockets on addresses that are new and closes those on addresses that are gone.
     fn follow_network_changes(&mut self) {
-        let Ok(current) = local_addresses() else {
+        let Ok(current) = usable_addresses(&self.options) else {
             return;
         };
         let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sockets)
             .into_iter()
-            .partition(|s| {
-                s.address.ip().is_loopback() || current.iter().any(|a| s.address.ip() == a.ip)
-            });
+            .partition(|s| current.iter().any(|ip| s.address.ip() == *ip));
         self.sockets = kept;
         for socket in gone {
             if let Ok(candidate) = Candidate::host(socket.address, Protocol::Udp) {
@@ -856,31 +1049,58 @@ impl Worker {
         }
     }
 
+    /// Why this answer is not one to the pending offer. str0m finds out only after it has taken
+    /// over half of the answer, which cannot be undone.
+    fn misfit(&self, pending: &PendingOffer, answer: &Outline) -> Option<&'static str> {
+        let added = [pending.video, pending.audio].into_iter().flatten();
+        let expected = self.lines.iter().copied().chain(added);
+        if !expected
+            .map(|mid| mid.to_string())
+            .eq(answer.mids.iter().copied())
+        {
+            return Some("it is about other media");
+        }
+        let Some(ufrag) = answer.ufrag else {
+            return Some("it has no ICE user name");
+        };
+        let restarted = self.remote_ufrag.as_ref().is_some_and(|old| old != ufrag);
+        match (self.remote_ufrag.is_some(), pending.restart) {
+            (true, true) if !restarted => Some("it is older than the restart"),
+            (true, false) if restarted => Some("it has a restart nobody asked for"),
+            _ => None,
+        }
+    }
+
     fn answer(&mut self, sdp: &str) {
-        let Some(pending) = self.pending.take() else {
-            // An answer is not marked with the offer it belongs to. One too many means that the
-            // one before was for a replaced offer, so the two ends do not agree now.
-            if matches!(
-                self.recovery.state(),
-                RtcState::Connecting | RtcState::Disconnected
-            ) {
-                tracing::debug!("an answer too many, offering again");
-                self.offer(true);
+        let outline = Outline::of(sdp);
+        let Some(pending) = &self.pending else {
+            return self.extra_answer(&outline);
+        };
+        let parsed = match self.misfit(pending, &outline) {
+            Some(reason) => Err(reason.to_owned()),
+            None => SdpAnswer::from_sdp_string(sdp).map_err(|err| err.to_string()),
+        };
+        let answer = match parsed {
+            Ok(answer) => answer,
+            Err(reason) => {
+                tracing::warn!(reason, "an answer does not fit the offer, repeating it");
+                if self.bad_answer() {
+                    self.repeat_offer();
+                }
+                return;
             }
+        };
+        self.remote_ufrag = outline.ufrag.map(str::to_owned);
+        let Some(pending) = self.pending.take() else {
             return;
         };
-        let applied = SdpAnswer::from_sdp_string(sdp)
-            .map_err(|err| err.to_string())
-            .and_then(|answer| {
-                self.rtc
-                    .sdp_api()
-                    .accept_answer(pending.change, answer)
-                    .map_err(|err| err.to_string())
-            });
-        if let Err(err) = applied {
-            tracing::warn!(err, "the receiver's answer was refused");
+        if let Err(err) = self.rtc.sdp_api().accept_answer(pending.change, answer) {
+            // It fits, so another offer would only get the same answer.
+            tracing::warn!(%err, "the receiver's answer was refused");
             return self.give_up();
         }
+        self.lines
+            .extend([pending.video, pending.audio].into_iter().flatten());
         self.mids.video = self.mids.video.or(pending.video);
         self.mids.audio = self.mids.audio.or(pending.audio);
         if self.drain().is_none() {
@@ -919,6 +1139,34 @@ impl Worker {
         }
     }
 
+    /// An answer although no offer is open. After a repeated offer that is the second copy.
+    fn extra_answer(&mut self, answer: &Outline) {
+        if answer.ufrag == self.remote_ufrag.as_deref()
+            || !matches!(
+                self.recovery.state(),
+                RtcState::Connecting | RtcState::Disconnected
+            )
+        {
+            return;
+        }
+        // The other side restarted ICE without being asked, so the two ends do not agree.
+        tracing::debug!("an answer too many, offering again");
+        if self.bad_answer() {
+            self.offer(true);
+        }
+    }
+
+    /// Counts an answer that does not fit. False when it was the last one.
+    fn bad_answer(&mut self) -> bool {
+        self.bad_answers += 1;
+        if self.bad_answers > MAX_BAD_ANSWERS {
+            tracing::warn!("the receiver's answers never fit the offers");
+            self.give_up();
+            return false;
+        }
+        true
+    }
+
     fn give_up(&mut self) {
         if let Some(step) = self.recovery.finish(RtcState::Failed) {
             self.step(step);
@@ -941,8 +1189,13 @@ impl Worker {
             tracing::debug!("a remote candidate cannot be used");
             return;
         };
-        if self.pending.is_some() {
-            self.early.push(candidate);
+        // Browsers say which answer a candidate belongs to.
+        let known =
+            candidate.ufrag().is_some() && candidate.ufrag() == self.remote_ufrag.as_deref();
+        if self.pending.is_some() && !known {
+            if self.early.len() < MAX_EARLY {
+                self.early.push(candidate);
+            }
         } else {
             self.rtc.add_remote_candidate(candidate);
         }
@@ -950,10 +1203,7 @@ impl Worker {
 
     // ---- media --------------------------------------------------------------------------------
 
-    fn send_video(&mut self, frame: &VideoFrame) {
-        let Some(picture) = self.h264.prepare(&frame.data, frame.framing) else {
-            return;
-        };
+    fn send_video(&mut self, picture: Picture) {
         let Some(Track { mid, pt }) = self.video else {
             return;
         };
@@ -962,13 +1212,13 @@ impl Worker {
             return;
         }
         self.watch_queue(mid);
-        if self.congested || (self.need_key && !picture.key && !frame.key) {
+        if self.congested || (self.need_key && !picture.key) {
             self.stats.frames_dropped += 1;
             return;
         }
-        let time = frame.captured.saturating_duration_since(self.epoch);
+        let time = picture.captured.saturating_duration_since(self.epoch);
         let time = MediaTime::from_90khz((time.as_nanos() * 9 / 100_000) as u64);
-        if self.write(mid, pt, frame.captured, time, picture.data) {
+        if self.write(mid, pt, picture.captured, time, picture.prepared.data) {
             self.need_key = false;
             self.stats.frames_sent += 1;
             self.frames_last_second += 1;
@@ -984,7 +1234,7 @@ impl Worker {
             return;
         }
         let time = MediaTime::new(packet.frame_index, Frequency::FORTY_EIGHT_KHZ);
-        if self.write(mid, pt, packet.captured, time, packet.data) {
+        if self.write(mid, pt, packet.captured, time, packet.data.into()) {
             self.stats.audio_packets_sent += 1;
         }
     }
@@ -995,7 +1245,7 @@ impl Worker {
         pt: Pt,
         captured: Instant,
         time: MediaTime,
-        data: Vec<u8>,
+        data: Arc<[u8]>,
     ) -> bool {
         let Some(writer) = self.rtc.writer(mid) else {
             return false;
@@ -1064,4 +1314,266 @@ fn new_rtc(options: &RtcOptions, now: Instant) -> Rtc {
     // Checks every second, so that silence means an outage (see SILENCE).
     config.set_max_stun_rto(Duration::from_secs(1));
     config.build(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::{Page, Sender, options};
+    use super::*;
+
+    const UP: [RtcState; 2] = [RtcState::Connecting, RtcState::Connected];
+
+    fn ufrag(sdp: &str) -> String {
+        Outline::of(sdp).ufrag.unwrap().to_owned()
+    }
+
+    fn answer_sdp(signal: RtcSignal) -> String {
+        match signal {
+            RtcSignal::Answer { sdp } => sdp,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The worker without its thread. Whatever it says is in the channel.
+    fn worker() -> (Worker, Receiver<RtcEvent>) {
+        let (tell, events) = unbounded();
+        let wake = Arc::new(Event::new().unwrap());
+        let (commands, inbox) = unbounded();
+        let options = options();
+        let epoch = Instant::now();
+        let rtc = new_rtc(&options, epoch);
+        let parts = Parts {
+            sockets: bind_sockets(&options, &[], &wake),
+            options,
+            link: Arc::new(Link {
+                commands,
+                waiting: AtomicUsize::new(0),
+                wake,
+                stats: Mutex::new(None),
+            }),
+            inbox,
+            timer: Timer::new().unwrap(),
+            on_event: Box::new(move |event| {
+                let _ = tell.send(event);
+            }),
+        };
+        (Worker::new(parts, rtc, epoch), events)
+    }
+
+    fn offers(events: &Receiver<RtcEvent>) -> Vec<String> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                RtcEvent::Signal(RtcSignal::Offer { sdp }) => Some(sdp),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_restart_before_the_first_answer_waits_for_it() {
+        let (mut sender, mut page) = (Sender::new(options()), Page::new());
+        let first = sender.offer().unwrap();
+        sender.peer.restart_ice();
+        sender.peer.restart_ice();
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !sender
+                .events
+                .try_iter()
+                .any(|e| matches!(e, RtcEvent::Signal(RtcSignal::Offer { .. }))),
+            "nothing may replace an offer that the page could have seen"
+        );
+        let answer = page.answer(&first).unwrap();
+        sender.peer.signal(answer);
+        let second = sender.offer().unwrap();
+        assert_ne!(ufrag(&first), ufrag(&second), "the restart was forgotten");
+        assert_eq!(Outline::of(&first).mids, Outline::of(&second).mids);
+        let answer = page.answer(&second).unwrap();
+        sender.peer.signal(answer);
+        assert!(sender.connects(&mut page), "{:?}", sender.states);
+        assert_eq!(sender.states, UP);
+    }
+
+    #[test]
+    fn media_and_a_restart_wait_for_the_first_answer_together() {
+        let mut only_video = options();
+        only_video.media.audio = false;
+        let (mut sender, mut page) = (Sender::new(only_video), Page::new());
+        let first = sender.offer().unwrap();
+        sender.peer.add_media(MediaKinds {
+            video: false,
+            audio: true,
+        });
+        sender.peer.restart_ice();
+        let answer = page.answer(&first).unwrap();
+        sender.peer.signal(answer);
+        let second = sender.offer().unwrap();
+        assert_ne!(ufrag(&first), ufrag(&second));
+        assert_eq!(Outline::of(&second).mids.len(), 2);
+        let answer = page.answer(&second).unwrap();
+        sender.peer.signal(answer);
+        assert!(sender.connects(&mut page), "{:?}", sender.states);
+    }
+
+    #[test]
+    fn a_running_connection_survives_restarts_in_a_row() {
+        let (mut sender, mut page) = (Sender::new(options()), Page::new());
+        assert!(sender.connects(&mut page), "{:?}", sender.states);
+        for _ in 0..3 {
+            sender.peer.restart_ice();
+        }
+        let media = sender.peer.media();
+        let mut sent = 0;
+        let done = sender.until(&mut page, |_, page| {
+            if sent < 200 {
+                sent += 1;
+                media.audio(AudioPacket {
+                    data: vec![0xfc, 0, 0],
+                    frame_index: sent * 960,
+                    captured: Instant::now(),
+                });
+            }
+            page.audio.len() > 150
+        });
+        assert!(done, "{:?}, {} packets", sender.states, page.audio.len());
+        assert_eq!(sender.states, UP);
+    }
+
+    #[test]
+    fn an_answer_to_something_else_brings_the_offer_again() {
+        let (mut sender, mut page) = (Sender::new(options()), Page::new());
+        let first = sender.offer().unwrap();
+        let other = Sender::new(options()).offer().unwrap();
+        let wrong = Page::new().answer(&other).unwrap();
+        sender.peer.signal(wrong);
+        assert_eq!(sender.offer().as_ref(), Some(&first));
+        sender.peer.signal(RtcSignal::Answer {
+            sdp: "nonsense".into(),
+        });
+        assert_eq!(sender.offer().as_ref(), Some(&first));
+        let answer = page.answer(&first).unwrap();
+        // The page answers every copy of an offer. The second answer changes nothing.
+        sender.peer.signal(answer.clone());
+        sender.peer.signal(answer);
+        assert!(sender.connects(&mut page), "{:?}", sender.states);
+        assert_eq!(sender.states, UP);
+    }
+
+    #[test]
+    fn answers_that_never_fit_end_the_connection() {
+        let mut sender = Sender::new(options());
+        let first = sender.offer().unwrap();
+        let mut repeated = 0;
+        loop {
+            sender.peer.signal(RtcSignal::Answer {
+                sdp: "v=0\r\na=mid:zzz\r\na=ice-ufrag:abcd\r\n".into(),
+            });
+            match sender.offer() {
+                Some(sdp) => assert_eq!(sdp, first),
+                None => break,
+            }
+            repeated += 1;
+        }
+        assert_eq!(repeated, MAX_BAD_ANSWERS);
+        assert_eq!(sender.states, [RtcState::Failed]);
+    }
+
+    #[test]
+    fn an_old_answer_does_not_pass_for_the_answer_to_a_restart() {
+        let (mut worker, events) = worker();
+        let mut page = Page::new();
+        worker.offer(false);
+        let first = offers(&events).remove(0);
+        let old = answer_sdp(page.answer(&first).unwrap());
+        worker.answer(&old);
+        worker.offer(true);
+        let restart = offers(&events).remove(0);
+        worker.answer(&old);
+        assert_eq!(offers(&events), [restart.clone()]);
+        let new = answer_sdp(page.answer(&restart).unwrap());
+        worker.answer(&new);
+        assert!(worker.pending.is_none());
+        assert_eq!(worker.remote_ufrag, Some(ufrag(&new)));
+        assert!(offers(&events).is_empty());
+    }
+
+    /// Otherwise a lost offer would leave every later attempt waiting for its answer.
+    #[test]
+    fn a_repair_repeats_an_offer_that_may_be_lost() {
+        let (mut worker, events) = worker();
+        let mut page = Page::new();
+        worker.offer(false);
+        let first = offers(&events).remove(0);
+        worker.answer(&answer_sdp(page.answer(&first).unwrap()));
+        worker.repair();
+        worker.repair();
+        worker.repair();
+        let restarts = offers(&events);
+        assert_eq!(restarts.len(), 3);
+        assert!(restarts.iter().all(|sdp| *sdp == restarts[0]));
+        assert_ne!(ufrag(&restarts[0]), ufrag(&first));
+        worker.answer(&answer_sdp(page.answer(&restarts[0]).unwrap()));
+        assert!(worker.pending.is_none() && !worker.offer_again);
+    }
+
+    /// Reports only the end, and does not keep the owner waiting when it is closed.
+    fn fails(
+        build: impl FnOnce(&RtcOptions, Instant) -> Rtc + Send + 'static,
+        mut on_event: impl FnMut(&RtcEvent) + Send + 'static,
+    ) {
+        let (tell, events) = unbounded();
+        let peer = RtcPeer::start_with(
+            options(),
+            move |event| {
+                let _ = tell.send(event.clone());
+                on_event(&event);
+            },
+            build,
+        )
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let states: Vec<_> = std::iter::from_fn(|| events.recv_deadline(end).ok())
+            .filter(|event| matches!(event, RtcEvent::State(_)))
+            .collect();
+        assert!(Instant::now() < end, "the thread is still there");
+        assert_eq!(states, [RtcEvent::State(RtcState::Failed)]);
+        let media = peer.media();
+        peer.restart_ice();
+        drop(peer);
+        for _ in 0..QUEUE * 2 {
+            assert!(!media.audio(AudioPacket {
+                data: Vec::new(),
+                frame_index: 0,
+                captured: end,
+            }));
+        }
+    }
+
+    #[test]
+    fn a_panic_while_building_is_reported() {
+        fails(|_, _| panic!("no certificate, on purpose"), |_| {});
+    }
+
+    #[test]
+    fn a_panic_while_running_is_reported() {
+        fails(new_rtc, |event| {
+            assert!(
+                !matches!(event, RtcEvent::Signal(RtcSignal::Offer { .. })),
+                "on purpose"
+            );
+        });
+    }
+
+    #[test]
+    fn closing_is_reported_before_and_after_connecting() {
+        for connect in [false, true] {
+            let (mut sender, mut page) = (Sender::new(options()), Page::new());
+            assert!(!connect || sender.connects(&mut page));
+            let Sender { peer, events, .. } = sender;
+            drop(peer);
+            let last = events.try_iter().last();
+            assert_eq!(last, Some(RtcEvent::State(RtcState::Closed)));
+        }
+    }
 }

@@ -5,6 +5,8 @@ mod net;
 mod peer;
 mod recovery;
 mod signal;
+#[cfg(test)]
+mod testing;
 
 pub use net::{LocalAddress, local_addresses};
 pub use peer::{

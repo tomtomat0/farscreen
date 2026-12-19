@@ -4,26 +4,46 @@
                     [--settle <s>] [--switches <text>]
 
 Memory is the private working set (Win32_PerfRawData_PerfProc_Process.WorkingSetPrivate) summed over
-the program and all its descendants, as it was measured for the Electron version.
+the program and all its descendants, as it was measured for the Electron version. Browser processes
+are also found by the user data folder in their command line: one whose parent is gone, or that was
+never woken up, is no descendant. Those are counted in the total and as "orphans".
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import queue
 import time
 
-QUERY = (
+# The default of the example.
+DATA = os.path.join(tempfile.gettempdir(), "farscreen-tray-example")
+PROCESSES = (
     "Get-CimInstance Win32_PerfRawData_PerfProc_Process | "
-    "Select-Object Name,IDProcess,CreatingProcessID,WorkingSetPrivate,ThreadCount | ConvertTo-Json -Compress"
+    "Select-Object Name,IDProcess,CreatingProcessID,WorkingSetPrivate,ThreadCount"
 )
+BROWSERS = "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Select-Object ProcessId,CommandLine"
+
+
+def query(text):
+    # Always an array, also for no row or one, and not in the code page of the console.
+    text = f"[Console]::OutputEncoding = [Text.Encoding]::UTF8; ConvertTo-Json -Compress @({text})"
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", text], capture_output=True, encoding="utf-8", check=True).stdout
+    return json.loads(out)
+
+
+def browsers_of(data):
+    """Ids of every browser process that uses this user data folder, whoever its parent is."""
+    folder = os.path.abspath(data).lower()
+    return {r["ProcessId"] for r in query(BROWSERS)
+            if re.search(re.escape(folder) + r"([\\/\"\s]|$)", (r["CommandLine"] or "").lower())}
 
 
 def tree(root):
-    out = subprocess.run(["powershell", "-NoProfile", "-Command", QUERY], capture_output=True, text=True, check=True).stdout
-    rows = {r["IDProcess"]: r for r in json.loads(out) if r["IDProcess"]}
+    rows = {r["IDProcess"]: r for r in query(PROCESSES) if r["IDProcess"]}
     found, todo = {}, [root]
     while todo:
         pid = todo.pop()
@@ -31,15 +51,18 @@ def tree(root):
             continue
         found[pid] = rows[pid]
         todo += [p for p, r in rows.items() if r["CreatingProcessID"] == pid]
-    return list(found.values())
+    return rows, found
 
 
-def memory(root):
-    rows = tree(root)
+def memory(root, data):
+    by_folder = browsers_of(data)
+    everything, family = tree(root)
+    orphans = {pid: everything[pid] for pid in by_folder if pid in everything and pid not in family}
+    rows = [*family.values(), *orphans.values()]
     mb = lambda r: r["WorkingSetPrivate"] / 1048576
     browser = [r for r in rows if r["Name"].startswith("msedgewebview2")]
     own = next((mb(r) for r in rows if r["IDProcess"] == root), 0)
-    return {"total": round(sum(map(mb, rows)), 1), "own": round(own, 1), "browsers": len(browser)}
+    return {"total": round(sum(map(mb, rows)), 1), "own": round(own, 1), "browsers": len(browser), "orphans": len(orphans)}
 
 
 class Example:
@@ -88,7 +111,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("exe")
     p.add_argument("--dist")
-    p.add_argument("--data")
+    p.add_argument("--data", default=DATA)
     p.add_argument("--switches")
     p.add_argument("--linger", type=int, default=3000)
     p.add_argument("--cycles", type=int, default=3)
@@ -98,16 +121,19 @@ def main():
     for name in ("dist", "data", "switches"):
         if getattr(a, name):
             args += ["--" + name, getattr(a, name)]
-    app = Example(a.exe, args)
+    before = browsers_of(a.data)
+    if before:
+        sys.exit(f"browser processes of an earlier run still use {a.data}: {sorted(before)}")
+    app = Example(os.path.abspath(a.exe), args)
     pid = app.process.pid
     try:
         time.sleep(a.settle)
-        print("tray only  ", memory(pid), flush=True)
+        print("tray only  ", memory(pid, a.data), flush=True)
         for n in range(a.cycles):
             app.step("show")
             cold = duration(app.step("wait painted"), "Painted")
             time.sleep(a.settle)
-            opened = memory(pid)
+            opened = memory(pid, a.data)
             app.step("hide")
             time.sleep(0.5)
             app.step("show")
@@ -116,9 +142,11 @@ def main():
             gone = duration(app.step("wait gone"), "BrowserGone")
             time.sleep(a.settle)
             print(f"cycle {n + 1:2}  cold {cold} ms, warm {warm} ms, browser gone {gone} ms after closing;",
-                  "open", opened, "after", memory(pid), flush=True)
+                  "open", opened, "after", memory(pid, a.data), flush=True)
     finally:
         app.quit()
+    time.sleep(a.settle)
+    print("browser processes left after quitting:", len(browsers_of(a.data)))
 
 
 if __name__ == "__main__":
