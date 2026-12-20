@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "settings": {
+    "deviceName": "Studio",
+    "quality": "sharp",
+    "frameRate": 30,
+    "maxHeight": 0,
+    "sendAudio": true,
+    "muteLocalAudio": false,
+    "underscanPercent": 2.5,
+    "preferMotion": false,
+    "convertUnsupportedMedia": true,
+    "surroundPassthrough": true,
+    "launchAtLogin": false,
+    "autoUpdate": true,
+    "showNotifications": true,
+    "keepAwake": true,
+    "remoteEnabled": false,
+    "remoteInputEnabled": false,
+    "serverPort": 4811,
+    "enableCast": true,
+    "enableDlna": true,
+    "enableAirplay": true,
+    "theme": "dark",
+    "panelShortcut": "Alt+F9",
+    "stopShortcut": ""
+  },
+  "credentials": {
+    "airplay:AA:BB": "djEwzpvT0sUVf59wWnAnyDC6QtzGLHAqk29t01C0pUSphmX8UQMKB8qVzDPPnsQD01FG4GIKOjC+tSxN+RYdao+DrjpCRvhT5+xk9WBMqQ+tNR2CuRIye2JWvQq4lgAU80EHN68capugEXdi7y5U3uAS8F9L9aU=",
+    "raop:CC": "djEwEf9IuGc5trkqjs7szhq7IFpdRwAk+AfH1RyDy3ON2NBtcFrJC8AOcK3XQlinLHDjmLL87zQ=",
+    "remote.pairing": "djEwIZw3vdLAFjKz5EU3abAp5KPRDyueNult2VqFZpCQ9WzPKGqoaZ4THUwB8w2WzFUXh1wtey4rKuZVe7HIygSNFtyI6h1EkoeWAgjjKzQhhAZ8lenNl0Q="
+  },
+  "pinned": [
+    {
+      "address": "192.168.1.50",
+      "receivers": [
+        {
+          "id": "dlna:uuid-1",
+          "family": "dlna",
+          "name": "Living room TV",
+          "kind": "tv",
+          "model": "X1",
+          "host": "192.168.1.50",
+          "port": 1400,
+          "capabilities": {
+            "liveVideo": true,
+            "liveAudio": true,
+            "mediaVideo": true,
+            "mediaAudio": true,
+            "images": true,
+            "volume": true,
+            "liveLatency": "seconds"
+          },
+          "auth": "none",
+          "paired": false,
+          "source": "manual",
+          "online": true,
+          "lastSeen": 1766000000123,
+          "meta": {
+            "location": "http://192.168.1.50:1400/desc.xml"
+          }
+        }
+      ]
+    },
+    {
+      "address": "tv.local",
+      "receivers": []
+    }
+  ],
+  "values": {
+    "launchedBefore": true,
+    "airplay.senderId": "A1B2C3D4E5F6",
+    "nested": {
+      "list": [
+        1,
+        2.5,
+        "x",
+        null,
+        true,
+        {
+          "deep": {}
+        }
+      ],
+      "ünï": "cödé"
+    }
+  }
+}
