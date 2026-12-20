@@ -1,0 +1,217 @@
+//! The socket under every connection: counts connections and writes `HTTP/1.1` where hyper wrote
+//! `HTTP/1.0` (ARCHITECTURE 4.2).
+//!
+//! hyper adds chunked encoding to every HTTP/1.1 answer without a length and leaves it out only
+//! for HTTP/1.0. TVs got `HTTP/1.1 200` without length and without chunks from Node, so a live
+//! answer is marked as 1.0 and its first line is corrected here. Answers to HTTP/1.0 requests get
+//! the same correction, because Node always said 1.1.
+//!
+//! hyper wants the socket of a connection with upgrades to be `Send`, so the state shared with the
+//! request handler is in `Arc` atomics, the one exception to the `Rc` rule.
+
+use futures_util::task::AtomicWaker;
+use std::future::poll_fn;
+use std::io::{self, IoSlice};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll, ready};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
+
+const OLD: &[u8] = b"HTTP/1.0 ";
+
+/// What the request handler and the socket of one connection share.
+#[derive(Default)]
+pub struct Shared {
+    /// Set right before an answer whose head says HTTP/1.0 is handed to hyper.
+    patch: AtomicBool,
+    /// Flushes that hyper asked for. hyper only flushes the socket when its own buffer is empty.
+    flushes: AtomicU64,
+    flushed: AtomicWaker,
+}
+
+impl Shared {
+    /// Waits until hyper has written everything it holds, so that the next head starts a write
+    /// and nothing of an earlier answer comes before it. Then the next head gets `HTTP/1.1`.
+    pub async fn patch_next_head(&self) {
+        let start = self.flushes.load(Ordering::Acquire);
+        if std::env::var("NO_WAIT").is_ok() { self.patch.store(true, Ordering::Release); return; }
+        poll_fn(|cx| {
+            self.flushed.register(cx.waker());
+            if self.flushes.load(Ordering::Acquire) > start {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        self.patch.store(true, Ordering::Release);
+    }
+}
+
+/// Holds one place among the connections, and gives it back when dropped.
+pub struct Slot {
+    total: Arc<AtomicUsize>,
+    address: Option<Arc<AtomicUsize>>,
+}
+
+impl Slot {
+    /// Takes a place unless `total` or `address` (when counted) has reached its limit.
+    pub fn take(
+        total: &Arc<AtomicUsize>,
+        max_total: usize,
+        address: Option<(&Arc<AtomicUsize>, usize)>,
+    ) -> Option<Self> {
+        let address = match address {
+            Some((count, max)) => {
+                if count.fetch_add(1, Ordering::AcqRel) >= max {
+                    count.fetch_sub(1, Ordering::AcqRel);
+                    return None;
+                }
+                Some(count.clone())
+            }
+            None => None,
+        };
+        if total.fetch_add(1, Ordering::AcqRel) >= max_total {
+            total.fetch_sub(1, Ordering::AcqRel);
+            if let Some(count) = address {
+                count.fetch_sub(1, Ordering::AcqRel);
+            }
+            return None;
+        }
+        Some(Self {
+            total: total.clone(),
+            address,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.total.fetch_sub(1, Ordering::AcqRel);
+        if let Some(count) = &self.address {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// A TCP connection as hyper sees it.
+pub struct Socket {
+    stream: TcpStream,
+    shared: Arc<Shared>,
+    /// Bytes of the corrected first line that are still to be written.
+    head: Option<([u8; 8], usize)>,
+    _slot: Slot,
+}
+
+impl Socket {
+    /// Wraps an accepted stream that holds `slot`.
+    pub fn new(stream: TcpStream, shared: Arc<Shared>, slot: Slot) -> Self {
+        Self {
+            stream,
+            shared,
+            head: None,
+            _slot: slot,
+        }
+    }
+
+    /// Whether the next bytes to write are the corrected first line, starting one when a correction
+    /// is due and `data` begins a head.
+    fn begin_patch(&mut self, data: &[u8]) -> bool {
+        if self.head.is_none() && self.shared.patch.swap(false, Ordering::AcqRel) {
+            if data.starts_with(OLD) {
+                let mut line = [0; 8];
+                line.copy_from_slice(&data[..8]);
+                line[7] = b'1';
+                self.head = Some((line, 0));
+            } else {
+                tracing::error!("an answer did not start a write; its first line stays");
+            }
+        }
+        self.head.is_some()
+    }
+
+    fn poll_patched(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let Some((line, done)) = self.head else {
+            return Poll::Ready(Ok(0));
+        };
+        let n = ready!(Pin::new(&mut self.stream).poll_write(cx, &line[done..]))?;
+        self.head = (done + n < line.len()).then_some((line, done + n));
+        Poll::Ready(Ok(n))
+    }
+}
+
+impl AsyncRead for Socket {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Socket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if !data.is_empty() && this.begin_patch(data) {
+            return this.poll_patched(cx);
+        }
+        Pin::new(&mut this.stream).poll_write(cx, data)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        // hyper writes the head as the first slice of its queue.
+        if let Some(first) = bufs.iter().find(|b| !b.is_empty())
+            && this.begin_patch(first)
+        {
+            return this.poll_patched(cx);
+        }
+        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        std::env::var("FLAT").is_err()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        ready!(Pin::new(&mut this.stream).poll_flush(cx))?;
+        this.shared.flushes.fetch_add(1, Ordering::AcqRel);
+        this.shared.flushed.wake();
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_are_limited_and_given_back() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let one = Arc::new(AtomicUsize::new(0));
+        let a = Slot::take(&total, 3, Some((&one, 2))).unwrap();
+        let b = Slot::take(&total, 3, Some((&one, 2))).unwrap();
+        assert!(Slot::take(&total, 3, Some((&one, 2))).is_none());
+        let c = Slot::take(&total, 3, None).unwrap();
+        assert!(Slot::take(&total, 3, None).is_none());
+        drop((a, b, c));
+        assert_eq!(total.load(Ordering::Acquire), 0);
+        assert_eq!(one.load(Ordering::Acquire), 0);
+    }
+}

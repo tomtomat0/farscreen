@@ -1,0 +1,341 @@
+//! Ported from test/server/hub.test.ts. "host and origin rules" is in `origin.rs`. "message
+//! validation rebuilds known fields and rejects the rest" tests model's validation, which is
+//! model's own (`farscreen_model::validate`), so it is not repeated here.
+
+use super::{LOOPBACK, Rig, until};
+use crate::HubLimits;
+use farscreen_core::testing::{receiver_hello, remote_hello};
+use farscreen_core::{Lease, WebHub, spawn_logged, spawn_scoped};
+use farscreen_model::{BYE_RELOAD, BYE_SHUTDOWN, ReceiverToServer};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const DEVICE: &str = "device-0123456789abcdef";
+
+/// A scripted web page: collects messages and answers pings unless told not to.
+struct Page {
+    out: mpsc::UnboundedSender<Message>,
+    messages: Rc<RefCell<Vec<Value>>>,
+    closed: Rc<Cell<bool>>,
+    answer_pings: Rc<Cell<bool>>,
+    /// Dropping the page cuts its connection, like `terminate()` in `ws`.
+    _task: Lease,
+}
+
+impl Page {
+    /// Connects; `Err` holds the status of a refused upgrade.
+    async fn open(port: u16, origin: Option<&str>, host: Option<&str>) -> Result<Self, u16> {
+        let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+        if let Some(origin) = origin {
+            request.headers_mut().insert("origin", origin.parse().unwrap());
+        }
+        if let Some(host) = host {
+            request.headers_mut().insert("host", host.parse().unwrap());
+        }
+        let stream = TcpStream::connect((LOOPBACK, port)).await.unwrap();
+        let ws = match tokio_tungstenite::client_async(request, stream).await {
+            Ok((ws, _)) => ws,
+            Err(tokio_tungstenite::tungstenite::Error::Http(answer)) => {
+                return Err(answer.status().as_u16());
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let (out, mut outgoing) = mpsc::unbounded_channel::<Message>();
+        let messages: Rc<RefCell<Vec<Value>>> = Rc::default();
+        let closed: Rc<Cell<bool>> = Rc::default();
+        let answer = Rc::new(Cell::new(true));
+        let (pings, seen, ended) = (answer.clone(), messages.clone(), closed.clone());
+        let sender = out.clone();
+        let task = spawn_scoped("test page", async move {
+            let (mut sink, mut stream) = ws.split();
+            loop {
+                tokio::select! {
+                    message = outgoing.recv() => match message {
+                        Some(message) => {
+                            if sink.send(message).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = sink.close().await;
+                            break;
+                        }
+                    },
+                    frame = stream.next() => match frame {
+                        Some(Ok(Message::Text(text))) => {
+                            let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                            if value["t"] == "ping" && answer.get() {
+                                let _ = out.send(Message::text(json!({ "t": "pong" }).to_string()));
+                            } else {
+                                messages.borrow_mut().push(value);
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => break,
+                    },
+                }
+            }
+            closed.set(true);
+            Ok(())
+        });
+        Ok(Self {
+            out: sender,
+            messages: seen,
+            closed: ended,
+            answer_pings: pings,
+            _task: task,
+        })
+    }
+
+    fn send(&self, value: Value) {
+        let _ = self.out.send(Message::text(value.to_string()));
+    }
+
+    fn send_raw(&self, message: Message) {
+        let _ = self.out.send(message);
+    }
+
+    /// Waits for the next message of type `t` and takes it.
+    async fn next(&self, t: &str) -> Value {
+        let mut found = None;
+        until(|| {
+            let mut messages = self.messages.borrow_mut();
+            if let Some(i) = messages.iter().position(|m| m["t"] == t) {
+                found = Some(messages.remove(i));
+            }
+            found.is_some()
+        })
+        .await;
+        found.unwrap()
+    }
+
+    async fn closed(&self) {
+        until(|| self.closed.get()).await;
+    }
+}
+
+fn hello(v: u32) -> Value {
+    let mut hello = serde_json::to_value(receiver_hello(DEVICE)).unwrap();
+    hello["t"] = json!("hello");
+    hello["v"] = json!(v);
+    hello
+}
+
+#[tokio::test(flavor = "local")]
+async fn upgrades_from_foreign_origins_or_names_are_refused() {
+    let rig = Rig::start(|_| {}).await;
+    let _receivers = rig.server.hub().receivers();
+    let port = rig.port();
+    let foreign_host = format!("evil.example:{port}");
+    let foreign_origin = format!("http://evil.example:{port}");
+    for (origin, host) in [
+        (Some("http://evil.example"), None),
+        (Some("null"), None),
+        (Some(foreign_origin.as_str()), Some(foreign_host.as_str())),
+    ] {
+        let refused = Page::open(port, origin, host).await;
+        assert_eq!(refused.err(), Some(403), "{origin:?} {host:?}");
+    }
+    let own = format!("http://127.0.0.1:{port}");
+    let good = Page::open(port, Some(&own), None).await.ok().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!good.closed.get());
+}
+
+#[tokio::test(flavor = "local")]
+async fn greeting_rules_version_check_and_dispatch() {
+    let rig = Rig::start(|o| o.hub.hello = Duration::from_millis(100)).await;
+    let port = rig.port();
+    let hub = rig.server.hub();
+    let mut receivers = hub.receivers().unwrap();
+    assert!(hub.receivers().is_none(), "taken once");
+    let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+    let closes = Rc::new(Cell::new(0));
+    let (seen2, closes2) = (seen.clone(), closes.clone());
+    spawn_logged("test receivers", async move {
+        while let Some((hello, mut page)) = receivers.recv().await {
+            seen2.borrow_mut().push(hello.device_id.clone());
+            page.out.send(farscreen_model::ServerToReceiver::Idle);
+            let (seen, closes) = (seen2.clone(), closes2.clone());
+            spawn_logged("test page messages", async move {
+                while let Some(message) = page.incoming.recv().await {
+                    let name = match message {
+                        ReceiverToServer::Leave { .. } => "leave",
+                        _ => "other",
+                    };
+                    seen.borrow_mut().push(name.into());
+                }
+                closes.set(closes.get() + 1);
+                Ok(())
+            });
+        }
+        Ok(())
+    });
+
+    let silent = Page::open(port, None, None).await.ok().unwrap();
+    silent.closed().await;
+
+    // Nobody took the phones.
+    let no_handler = Page::open(port, None, None).await.ok().unwrap();
+    no_handler.send(json!({ "t": "hello", "role": "remote", "v": 1, "name": "Phone" }));
+    let bye = no_handler.next("bye").await;
+    assert!(bye["reason"].as_str().unwrap().contains("still starting"), "{bye}");
+
+    let old = Page::open(port, None, None).await.ok().unwrap();
+    old.send(hello(0));
+    assert_eq!(old.next("bye").await["reason"], BYE_RELOAD);
+
+    let page = Page::open(port, None, None).await.ok().unwrap();
+    page.send(hello(1));
+    page.next("idle").await;
+    // The greeting deadline no longer applies.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    page.send_raw(Message::text("garbage"));
+    page.send(json!({ "t": "pong" }));
+    page.send(json!({ "t": "leave", "sessionId": "s" }));
+    until(|| seen.borrow().iter().any(|s| s == "leave")).await;
+    drop(page);
+    until(|| closes.get() == 1).await;
+    assert_eq!(*seen.borrow(), [DEVICE, "leave"], "pongs stay in the hub");
+}
+
+#[tokio::test(flavor = "local")]
+async fn limits_size_rate_invalid_messages_binary_connections_per_address() {
+    let rig = Rig::start(|o| {
+        o.hub = HubLimits {
+            max_payload: 2000,
+            message_burst: 30.0,
+            messages_per_sec: 1.0,
+            max_invalid: 3,
+            max_per_address: 2,
+            ..HubLimits::default()
+        }
+    })
+    .await;
+    let port = rig.port();
+    let _receivers = rig.server.hub().receivers();
+    let join = || async {
+        let page = Page::open(port, None, None).await.ok().unwrap();
+        page.send(hello(1));
+        page
+    };
+    let big = join().await;
+    big.send(json!({ "t": "rename", "name": "x".repeat(5000) }));
+    big.closed().await;
+
+    let fast = join().await;
+    for _ in 0..40 {
+        fast.send(json!({ "t": "pong" }));
+    }
+    let bye = fast.next("bye").await;
+    assert!(bye["reason"].as_str().unwrap().contains("Too many messages"), "{bye}");
+
+    let junk = join().await;
+    for _ in 0..5 {
+        junk.send(json!({ "t": "nope" }));
+    }
+    let bye = junk.next("bye").await;
+    assert!(bye["reason"].as_str().unwrap().contains("invalid"), "{bye}");
+
+    let binary = join().await;
+    binary.send_raw(Message::binary(vec![1, 2, 3]));
+    let bye = binary.next("bye").await;
+    assert!(bye["reason"].as_str().unwrap().contains("Binary"), "{bye}");
+    for page in [&fast, &junk, &binary] {
+        page.closed().await;
+    }
+
+    let a = join().await;
+    let b = join().await;
+    until(|| rig.server.hub().connected() == 2).await;
+    assert_eq!(Page::open(port, None, None).await.err(), Some(503));
+    drop((a, b));
+}
+
+#[tokio::test(flavor = "local")]
+async fn pings_keep_live_pages_and_drop_dead_ones_stop_says_goodbye() {
+    let rig = Rig::start(|o| {
+        o.hub.ping = Duration::from_millis(30);
+        o.hub.max_missed_pings = 3;
+    })
+    .await;
+    let mut receivers = rig.server.hub().receivers().unwrap();
+    let closed = Rc::new(Cell::new(0));
+    let counter = closed.clone();
+    spawn_logged("test receivers", async move {
+        while let Some((_hello, mut page)) = receivers.recv().await {
+            let counter = counter.clone();
+            spawn_logged("test page", async move {
+                while page.incoming.recv().await.is_some() {}
+                counter.set(counter.get() + 1);
+                Ok(())
+            });
+        }
+        Ok(())
+    });
+    let live = Page::open(rig.port(), None, None).await.ok().unwrap();
+    live.send(hello(1));
+    let dead = Page::open(rig.port(), None, None).await.ok().unwrap();
+    dead.answer_pings.set(false);
+    dead.send(hello(1));
+    dead.closed().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!live.closed.get());
+    until(|| closed.get() == 1).await;
+    rig.server.stop().await;
+    assert_eq!(live.next("bye").await["reason"], BYE_SHUTDOWN);
+    until(|| closed.get() == 2).await;
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_phone_gets_an_answer_to_a_command_it_may_not_send() {
+    let rig = Rig::start(|_| {}).await;
+    let mut remotes = rig.server.hub().remotes().unwrap();
+    let held = Rc::new(RefCell::new(Vec::new()));
+    let keep = held.clone();
+    spawn_logged("test remotes", async move {
+        while let Some((_hello, page)) = remotes.recv().await {
+            keep.borrow_mut().push(page);
+        }
+        Ok(())
+    });
+    let phone = Page::open(rig.port(), None, None).await.ok().unwrap();
+    let mut hello = serde_json::to_value(remote_hello(Some("key"), None)).unwrap();
+    hello["t"] = json!("hello");
+    phone.send(hello);
+    until(|| held.borrow().len() == 1).await;
+    phone.send(json!({ "t": "command", "id": 7, "command": { "type": "app.quit" } }));
+    let result = phone.next("result").await;
+    assert_eq!(result["id"], 7);
+    assert_eq!(result["result"]["ok"], false);
+    assert_eq!(result["result"]["errorCode"], "invalid");
+    let page = held.borrow_mut().remove(0);
+    page.out.close("bye now");
+    assert_eq!(phone.next("bye").await["reason"], "bye now");
+    phone.closed().await;
+}
+
+#[tokio::test(flavor = "local")]
+async fn the_upgrade_answer_is_spelled_as_ws_wrote_it() {
+    let rig = Rig::start(|_| {}).await;
+    let request = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes()).await.unwrap();
+    let mut head = vec![0; 1024];
+    let n = tokio::io::AsyncReadExt::read(&mut stream, &mut head).await.unwrap();
+    let head = String::from_utf8_lossy(&head[..n]);
+    let expected = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                    Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    assert_eq!(head, expected);
+    let refused = super::exchange(rig.port(), b"GET /other HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await;
+    let expected = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(String::from_utf8_lossy(&refused), expected);
+}

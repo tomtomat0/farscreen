@@ -1,6 +1,6 @@
 # Architecture of the Rust version
 
-This document settles every decision that more than one port shares. Read `SPIKE.md` first. It was written against commit d1f63cb plus the uncommitted work in `crates/{model,rtc,shell,video}` of 2026-12-19, then corrected after a review while core was built. Where it and the code of core differ, the code counts.
+This document settles every decision that more than one port shares. Read `SPIKE.md` first. It was written against commit d1f63cb plus the uncommitted work in `crates/{model,rtc,shell,video}` of 2026-12-19, then corrected after a review while core was built and after the reports of packages 2, 16, 17, 18 and 23. Where it and the code of core differ, the code counts.
 
 Words used for evidence: **measured** (run on the development laptop, method given), **read** (seen in source, not run), **estimate**. Paths like `core/types.ts` are relative to `src/main`.
 
@@ -13,8 +13,8 @@ Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimat
 | model | State, commands, settings, web messages, validation | `src/shared/{model,commands,ipc,web}.ts`, `shell/settings.ts`, `server/validate.ts` | nothing of ours | 2600, exists |
 | core | Contract (section 3), events, state hub, command bus, notices, log, shutdown helpers, test fakes | `core/*`, types of `shared/engine.ts` | model | exists: 3800 with its tests, and 2900 for the fakes and theirs |
 | net | Addresses, HTTP client, TLS settings, precise pacing timer | `server/network.ts`, all `fetch` and `http.request` use | core | 1000 |
-| crypto | AES-CBC/CTR/GCM, SRP, RSA-OAEP, HKDF, digest auth | `receivers/airplay/crypto.ts`, `receivers/raop/crypto.ts` | core | 700 |
-| fairplay | FairPlay handshake. **LGPL-3.0-or-later**. Uses aws-lc-rs itself (AES-128-ECB, HMAC-SHA1, SHA-512), not our crypto crate | `receivers/airplay/mirror/fairplay/*` | nothing of ours | 1000 |
+| crypto | AES-CBC/CTR/GCM, SRP, RSA-OAEP, HKDF, digest auth | `receivers/airplay/crypto.ts`, `receivers/raop/crypto.ts` | core (declared, not used) | exists |
+| fairplay | FairPlay handshake. **LGPL-3.0-or-later**. Uses aws-lc-rs itself (AES-128-ECB, HMAC-SHA1, SHA-512), not our crypto crate | `receivers/airplay/mirror/fairplay/*` | nothing of ours | exists |
 | store | farscreen.json, secrets, lock file | `shell/store.ts` | core | 800 |
 | server | HTTP, WebSocket hub, pages, published files, phone remote | `server/*` except network and validate | core, net | 2400 |
 | discovery | mDNS, SSDP, registry, pinned receivers | `discovery/*` | core, net | 1500 |
@@ -25,7 +25,7 @@ Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimat
 | airplay | Pairing, control connection, mirroring | `receivers/airplay/*` without fairplay | core, net, crypto, fairplay, raop | 3600 |
 | streams | fMP4, MPEG-TS, HLS, live HTTP | `streams/*` without `webm.ts` | core | 1700 |
 | media | Queue, probing, subtitles, ffmpeg, conversions | `media/*` | core | 3500 |
-| codec | Media Foundation file reader, AAC encoder, JPEG | Chromium | core | 1300 |
+| codec | Media Foundation file reader, AIFF reader, AAC encoder, JPEG through WIC. No ffmpeg | Chromium | core | exists |
 | video | Capture and H.264 | `src/capture` | nothing of ours | 4100, exists |
 | rtc | WebRTC, system sound, Opus | `src/capture` | nothing of ours | 4000, exists |
 | engine | Pipelines, encoder sharing, sources, thumbnails, previews | `engine/*`, rest of `src/capture` | core, codec, video, rtc | 2200 |
@@ -39,7 +39,7 @@ Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimat
 - `#![forbid(unsafe_code)]` in core, crypto, fairplay, server, discovery, the drivers, streams, media, sessions and update. net needs `unsafe` in two small modules (adapter list, waitable timer).
 - **fairplay**: `license = "LGPL-3.0-or-later"`, its own `LICENSE` (LGPL and GPL text) and `NOTICE` with the doubletake attribution, taken from `THIRD_PARTY_NOTICES.md`, and an SPDX line in every file. Ported files that stay LGPL get the LGPL header of their origin back, also where the TypeScript copy speaks of conveying under the GPL. It takes and returns bytes and knows nothing of Farscreen. The program as a whole stays GPL-3.0-or-later; LGPL-3.0 code may be linked into it. `mirror/{session,stream,clock,audio}.ts` are our own GPL code, so their port belongs in airplay. Their notices go along.
 - `spike-e2e` is deleted when engine and app can do what it does. Then `rt-multi-thread` moves from the workspace's tokio to rtc's dev-dependencies, where the example `send.rs` still needs it.
-- `RtcSignal` exists twice, in model and in rtc, with different field names. The contract uses model's; engine converts, until WP18 makes rtc use model's or keeps the conversion in one place.
+- `RtcSignal` exists twice: in model (`sdp_m_line_index`) and in rtc (`sdp_mline_index`), with the same JSON. The contract uses model's. engine converts in one module and nowhere else.
 - `src/ui` and `src/web` stay TypeScript. `npm run build` makes `dist/`, which app embeds.
 
 ## 2. Concurrency
@@ -56,8 +56,9 @@ Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimat
 | thumbnails | in engine, one: `BitBlt` and `PrintWindow`, which can block for ever on a hung window. After 2 s without an answer the thread is given up and a new one takes over, leaving that window out; at most 3 may be lost that way | while somebody watches |
 | capture, encoder | in video | while a pipeline exists; video keeps the encoder a little longer |
 | rtc | one per WebRTC connection, in rtc | per connection |
-| sound | in rtc: one per PCM format, and one with a bounded queue per consumer | while something listens |
-| file reader, AAC | in codec and engine, one per pipeline | per pipeline |
+| sound | in rtc: one capture thread for all formats, plus one thread with a half-second queue per consumer | while something listens |
+| file reader, AAC | in codec and engine, one per pipeline. A Windows call that hangs past codec's 5 s limit leaves its thread behind, detached | per pipeline |
+| ffmpeg | in media, started for engine (5.2): one child per file pipeline, a new one per seek | per pipeline |
 | pacer | in raop: one per speaker connection | per connection |
 | mirror | in airplay: one for the picture socket and one for sound | per connection |
 | input | in platform: `SendInput` in order | first use, ends after 60 s idle |
@@ -66,7 +67,7 @@ Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimat
 
 **Why an engine control thread** (read in the sources): `video::Pipeline` joins its threads when dropped, which can take up to 5 s, and so do `RtcPeer` and `SystemAudio`. A `start` inside `spawn_blocking` cannot be cancelled either. So what core holds (`Rc<dyn Pipeline>`) is only a sender to that thread, also in its `Drop`. A start whose caller has gone away finishes on the control thread and is closed there.
 
-tokio timers are too coarse for media on Windows. Measured: 100 sleeps of 1 ms took 829 ms, of 8 ms 1.56 s. Anything paced (RAOP sends every 7.98 ms, mirror sound) runs on its own thread with `net::PreciseTimer` (a high-resolution waitable timer, as in video) and sends late packets in a burst. Never call `timeBeginPeriod`.
+tokio timers are too coarse for media on Windows. Measured: 100 sleeps of 1 ms took 829 ms, of 8 ms 1.56 s. Anything paced (RAOP sends every 7.98 ms, mirror sound) runs on its own thread with `net::PreciseTimer` (a high-resolution waitable timer, as in video) and sends late packets in a burst. Never call `timeBeginPeriod`, with one exception: video's `FineTimer` holds `timeBeginPeriod(1)` while a hardware encoder runs, because Intel's encoder otherwise delivers on a 15.6 ms grid and drops or repeats about every 15th picture at 60 fps (measured).
 
 ### 2.2 Two planes
 
@@ -84,12 +85,13 @@ In `core/src/events.rs`, all single-threaded:
 | `Events<E>` | Broadcast of a service: `emit`, `subscribe() -> EventStream<E>` |
 | `events() -> (EventSender<E>, EventStream<E>)` | A queue with one listener. `EventSender` can be cloned, so it is also the mailbox of a task: several sources, one order |
 | `EventStream::forward`, `Events::forward` | Pass events on into a mailbox until the returned `Lease` is dropped. For a stream, `wrap` gets `None` once when the source vanished without a last event |
-| `Lease` | Undoes something when dropped: `new`, `none`, `and`, `keep` |
-| `trait Event` | `replaces(&self, older)` and `is_last(&self)`, both `false` by default |
+| `Lease` | Undoes something when dropped: `new`, `none`, `and`, `keep`. `keep` never undoes and leaks what the lease holds: only for wiring done once |
+| `trait Event` | `replaces(&self, older)`, `comes_after(&self, older)` and `is_last(&self)`, all `false` by default. A mailbox message that wraps an event passes them on to it |
 
 **No queue grows without end.** Every event type says through `Event` how it may be shed:
 
-- `replaces`: the new event takes the place of a waiting one with older news (state of the app, statistics, positions, volume, "changed"). So a listener that sleeps finds at most one `AppState`. A position never replaces a different player state, and `Ended` is never replaced.
+- `replaces`: the new event takes the place of a waiting one with older news (state of the app, statistics, positions, volume, "changed"). So a listener that sleeps finds at most one `AppState`.
+- `comes_after`: a waiting event that must be read first. Nothing in front of it is replaced, so values of one step shrink to the newest while the steps keep their order: a position never replaces a different player state, and `Ended` is never replaced.
 - Everything else waits in order, at most 1024 per listener. Then the oldest goes and an error is logged: a listener that far behind is a bug.
 - `is_last`: the terminal event (`Stopped`, `Closed`, `Ended`). It is never dropped, and nothing is accepted after it.
 
@@ -114,7 +116,7 @@ Rules for every port:
 | `sessions/shared-streams.ts` leases | Counting without races | `Rc<SharedStream>`, stopped when the last lease drops, after the same grace time. It is the one listener of the stream and passes its events on (2.3, rule 7) |
 | `engine/pipeline-handle.ts` `queueMicrotask`, 500 event buffer | Consumers attach late | `Opened`: the queue exists before the object starts |
 | `receivers/cast/channel.ts` emits `message` before the request resolves | Order inside one tick | Connection task: status updates are applied before the answer is sent on |
-| `discovery/registry.ts` `onReleased` and sync events | Callback into discovery | `RegistryEvent` in discovery's mailbox |
+| `discovery/registry.ts` `onReleased` and sync events | Callback into discovery | discovery owns the registry. `set_in_use(id, false)` removes the receiver or schedules its drop itself, no callback. `RegistryEvent` stays `Changed`, `Online`, `Offline` |
 | `core/command-bus.ts` synchronous handlers | Effects visible after `execute` returns | `execute` puts the handler into a local task at once. Commands **start in arrival order and then overlap**, so a 20 s `receiver.connect` never holds back `receiver.disconnect`. Where order matters after that, the owner's mailbox keeps it (the session task, the input thread). Effects are visible once the returned task is awaited. Awaiting is optional: dropping it cancels nothing |
 | `core/state-hub.ts` `invalidate` in a loop | Coalescing timer | Same 66 ms, in a task |
 | `server/pairing.ts` lock-outs, `server/remote.ts` limits | Check and count in one go | No `.await` between check and count |
@@ -161,7 +163,7 @@ A panic in a session task ends that session with an error and nothing else.
 
 ### 2.7 Shutdown
 
-The core task runs these in order with `core::run_steps`, each with a limit in ms. An error, a panic or a limit is logged and the next step runs. `core::Watchdog`, on its own thread, ends the process 12 s after quit was asked for.
+The core task runs these in order with `core::run_steps`, each with a limit in ms. An error, a panic or a limit is logged and the next step runs. `core::Watchdog`, on its own thread, ends the process 12 s after quit was asked for. main holds it until the core thread has ended; dropping it calls it off. The step limits add up to 11.4 s and the runtime's `shutdown_timeout` to 11.9 s, so the watchdog only acts when something blocks a thread past its limit.
 
 | Step | Limit | Step | Limit |
 |---|---|---|---|
@@ -176,7 +178,7 @@ Then `update.finish_quit()` starts the installer if one is ready, `shell.quit()`
 
 **`Shell::run` can also return by itself**, when another program closes our windows (`WM_CLOSE`, `WM_DESTROY`) or the message loop fails. So main does not trust it: after `run` it sends core the same quit request, which does nothing when the shutdown already ran, and waits for the core thread under the same watchdog.
 
-Start order: arguments and profile (section 8), instance guard, lock file, log, store, core services in the order of `main.ts`, shell. The tray icon must not wait for the network: the server and discovery start after it is shown. Before all of that, app counts starts that did not last (section 7.2).
+Start order: arguments and profile (section 8), instance guard, lock file, log, store, `LocalMute::new(marker).restore()` (3.2, rule 10), core services in the order of `main.ts`, shell. The tray icon must not wait for the network: the server and discovery start after it is shown. Before all of that, app counts starts that did not last (section 7.2).
 
 ## 3. Contract
 
@@ -195,7 +197,8 @@ Start order: arguments and profile (section 8), instance guard, lock file, log, 
 
 Concrete, because they are pure and need no fake. `BaseDeps::new(app, store, clock)` makes hub, bus and notices and keeps the slices `settings` and `notices` in the state.
 
-- **`StateHub`**: `provide(name, fill)`, `invalidate()`, `snapshot()`, `published()` (the only `Send` part), `events()`. Rebuilds at most every 66 ms and **pushes only a state that differs**, so calling `invalidate` too often costs a rebuild and nothing else. A `fill` that panics keeps the last value of its slice and is logged once.
+- **`StateHub`**: `provide(name, fill)`, `invalidate()`, `snapshot()`, `published()` (the only `Send` part), `events()`. Rebuilds at most every 66 ms and **pushes only a state that differs**, so calling `invalidate` too often costs a rebuild and nothing else. A `fill` that panics keeps the last value of its slice and is logged once. `published()` holds the empty state until the first push and can be 66 ms old.
+- **`BaseDeps::device_name()`** is the name other devices see (the setting, else the computer's name). It can change, so it is asked each time; never use `AppInfo::computer_name` for that.
 - **Who invalidates.** Every owner, whenever its slice changed. The TypeScript polls three things once a second instead (`main.ts`): whether discovery is scanning, the number of connected phones, the port. Discovery, remote and server must announce those themselves. Until WP24 has checked that they do, app keeps a 1 s tick that calls `invalidate()`.
 - **`CommandBus`**: `register(types, handler)` panics on a second handler; `unhandled()` lets app check at start that nobody is missing; `refuse(origins, text)` blocks commands while its lease lives (standby, shutdown); `execute` checks the rules for phones, starts the handler at once and turns errors and panics into a `CommandResult`.
 - **`Notices`**: as today: at most 6, `Info` for 8 s, the same text only once.
@@ -207,7 +210,9 @@ Rules that go with them:
 
 - **Errors.** Contract methods return `farscreen_model::FarscreenError`: a code, a sentence for the user, and the cause. A crate uses its own `thiserror` enum inside and converts at the contract. The sentence is shown as it is, **also with the code `Internal`**: the TypeScript writes many of those for users. Only a panic gives the general "Something went wrong inside Farscreen." The cause goes to the log.
 - **Log.** `tracing` with the target `farscreen_<crate>`; `core::log::Log` writes it to the same file as today, in the same line form, with rotation at 2 MB. No service takes a logger. A dev build may add tracing-subscriber; the program does not need it.
-- **Redaction.** `src/main/core/log.ts` removes nothing; the TypeScript relies on every caller to leave secrets out. core now has `redact()`, which the log applies to every line: query values named like keys, `Authorization`, passwords, PINs and tokens. It is a net, not a permission: callers still never log secrets, and paths and receiver names do reach the log, as today.
+- **Redaction.** `src/main/core/log.ts` removes nothing; the TypeScript relies on every caller to leave secrets out. core now has `redact()`, which the log applies to every line: values behind names like `password`, `pin`, `token`, `secret` or `key` (also in camelCase and at the end of longer names), as JSON (also escaped inside another text), debug prints, headers (`Authorization`, `Cookie`) or URL parameters (`k`, `key`, `code`), AirPlay's SDP keys `rsaaeskey` and `aesiv`, six-digit pairing codes, and `user:pass@` in URLs. It is a net, not a permission: callers still never log secrets, and paths and receiver names do reach the log, as today.
+- **Numbers from devices.** `parse::<f64>` accepts `NaN` and `inf`; drivers drop numbers that are not finite.
+- **mDNS service types** are written in lower case, with `.local` and without a dot at the end (`_googlecast._tcp.local`), in `MdnsService::kind` and in `ReceiverDriver::mdns_types`, and compared as they are.
 - **Command owners** stay as they are: sessions (`source.select`, `receiver.connect`, `.disconnect`, `.setVolume`, `.setMuted`, `.submitAuth`, `.cancelAuth`, `session.*`, `sessions.stopAll`, playback `media.*`), media (queue `media.*`), discovery (`discovery.rescan`, `receiver.addByAddress`, `.forget`), engine (`sources.refresh`), platform (`virtualDisplay.*`, `app.openSystemCast`, `input.*`), server (`remote.*`), update (`app.checkForUpdates`, `.installUpdate`), app (the rest). `ShellHandle::run_window_command` is asked first. The owner of a state slice is the service that owns its commands.
 
 ### 3.2 Rules of the engine contract
@@ -215,13 +220,14 @@ Rules that go with them:
 1. **What may be shared.** The capture of a source is always shared. An encoder is shared only between `Packets` outputs whose `VideoParams`, pacing, key-frame interval, profile and rate control are all equal. **Every WebRTC connection and every Mirror has an encoder of its own**: each steers its bitrate, holds pictures back and asks for key frames. `set_paused` concerns one consumer, never the others. rtc has a design for one encoder behind several connections (merge key-frame requests, hold only when all are behind); it may replace this rule only after somebody specified and measured how the bitrate is chosen for viewers of different speed.
 2. **Capabilities.** `known_capabilities()` is the remembered answer, for code that cannot wait. Before its first plan a session awaits `capabilities()` once.
 3. **Positions** (`FileInput.start_sec`, `Seek`, `PlayerStatus`) always count from the start of the file. The engine does every seek, also the one that starts ffmpeg again. `PlayerStatus.error` carries the text for the user.
-4. **Flush.** The engine calls `PcmWriter::flush` on the media thread, in order with the samples, on pause, on seek and when the input changes, for `Pcm` and for the sound of a Mirror.
+4. **Flush.** The engine calls `PcmWriter::flush` on the media thread, in order with the samples, on pause, on seek and when the input changes, for `Pcm` and for the sound of a Mirror. For a file the engine calls `rtc::PcmFeed::flush`, and calls `PcmWriter::flush` when a block arrives with `PcmBlock.flush` set.
 5. **Mirror** gets a key frame every `key_frame_every` (10 s today, `MIRROR_KEY_FRAME_MS`) besides those asked for. Its sound is 44.1 kHz in blocks of 352 pairs (`PcmTarget`). When the sound fails the picture goes on, and `Running { sound: false }` says so. If a receiver refuses the sound, `MirrorLink::sound` is `None`.
 6. **Writers can be taken once**, by type: `PcmLink`, `MirrorLink` and `RaopLink` hand over the boxed writer itself. Another pipeline needs another link.
 7. **One clock, one sample form.** `MediaTime` is QPC in 100 ns steps. rtc stamps with `Instant` and delivers `f32`: engine converts with `MediaTime::from_instant` and `pcm_from_f32`, nowhere else.
 8. **`EncodedPicture.config`** is in every picture. video tells it only with key frames, so the engine keeps the last one.
 9. **Previews**: `previews()` announces each renewed JPEG with its version. The remote service listens to it; without it the phone's picture never changes.
-10. **Silencing this computer** (`AudioParams.mute_local`) is rtc's `LocalMute` (WP18), driven by engine. It writes a marker file before it mutes, mutes only what was not muted, restores only what is still muted, and keeps the marker for a device that is gone, so a crash or a change of device never leaves a computer silent. Only together with process loopback, which still hears the muted programs. **Tests use a fake, never the real device.**
+10. **Silencing this computer** (`AudioParams.mute_local`) is rtc's `LocalMute`, given to `SystemAudio::new(source, Some(mute))` by engine and switched by `SoundTrack::start(.., mute_local)`. It writes a marker file before it mutes, mutes only what was not muted, restores only what is still muted, and keeps the marker for a device that is gone, so a crash or a change of device never leaves a computer silent. Only together with process loopback, which still hears the muted programs. `SystemAudio` restores only once somebody listens, so **app calls `LocalMute::new(marker).restore()` at program start** (2.7), with the marker in the data folder. **Tests use a fake, never the real device.**
+11. **A file that is over** does not end its pipeline or stream: `Player` with state `Ended` tells that. `Stopped(None)` means we stopped it, `Stopped(Some(SourceGone))` that the captured window or screen is gone (TypeScript's `ended` without error).
 
 ### 3.3 Structs without a trait, used by app only
 
@@ -242,6 +248,8 @@ impl Updater { pub fn new(deps: UpdateDeps) -> Rc<Self>; pub fn info(&self) -> U
 Each `XDeps` is `BaseDeps` plus the `Rc<dyn Trait>`s that `wiring.ts` lists for that service. Besides those:
 
 - `PlatformDeps` has `hold: HoldPanel`. `PlatformService` is created before sources and engine.
+- Discovery: app makes the registry first, `discovery::Registry::new(RegistryDeps { store, state, clock, drop_after, web_drop_after })`, then the drivers, then `Discovery::new(DiscoveryDeps { base, net, drivers, registry }, options)`.
+- engine gets media's ffmpeg function from app (5.2), and media gets `FileReader::probe` from app (5.3), so neither depends on the other.
 - `UpdateDeps` has the install folder, or `None` for a copy that was not installed. app finds it (registry), because update has no `unsafe`.
 - **`SourcesService::set_watching` has one user**: app counts who looks (the panel, each phone) as `shareWatching` in `shell/helpers.ts` does. WP24, with the ported case "sources are watched while anybody wants it".
 
@@ -273,7 +281,7 @@ Each `XDeps` is `BaseDeps` plus the `Rc<dyn Trait>`s that `wiring.ts` lists for 
 
 - `farscreen_core::testing` (feature `testing`, only in `dev-dependencies`) has one fake per trait: `FakeClock`, `FakeStore`, `FakeNet`, `FakeHttp`, `FakeHub` with `FakePage`, `FakeEngine` with `FakePipeline` and `FakeWriter`, `FakeSources`, `FakeRegistry`, `FakeDriver` with `FakeConnection`, `FakeSink` and `FakeChannel`, `FakeRaop`, `FakeLive` with `FakeStream`, `FakeMedia`, `FakePlatform`, and `fake_deps()` for a `BaseDeps`. They record calls in public fields and send events when the test says so.
 - **`Answers`** decides what a fake answers: yes until told otherwise, `fail(code, text)`, or `hold()` until the test calls `release()`. `Held::is_cancelled` tells whether the code under test gave up.
-- `FileServer` is a real HTTP server on 127.0.0.1 for files in memory, with ranges, for drivers whose peer fetches what it plays (WP7, WP8). `TempFolder` removes itself. `samples` has ready receivers, sources, files and hellos.
+- `FileServer` is a real HTTP server on 127.0.0.1 for files in memory, with ranges, for drivers whose peer fetches what it plays (WP7, WP8). `TempFolder` removes itself. Sample functions (`receiver`, `capture_sources`, `media_item`, `remote_hello` and others) are exported from `testing` directly.
 - **Time.** All control-plane code uses `tokio::time`. Tests use `#[tokio::test(flavor = "local", start_paused = true)]`; `settle()` runs tasks until none is ready, and `FakeClock` follows the paused time. `start_paused` needs tokio's `test-util`. The feature `testing` switches it on, so every crate with that dev-dependency has it.
 - Paused time jumps ahead while a test waits for a real socket. So logic tests use fakes or `tokio::io::duplex`; tests with sockets use real time and short limits.
 - Pacers and clocks are pure functions (`due(now, sent) -> count`) with a thin thread around them; only the function is tested closely.
@@ -362,23 +370,23 @@ Needed when a receiver cannot play a file itself: AirPlay speakers (PCM), sendin
 | Licence | part of Windows | MPL-2.0, compatible |
 | Pictures | yes | no |
 
-Pictures with Media Foundation, to NV12 on the CPU, 600 of 600 each: mp4/H.264, mp4/HEVC, mkv/H.264, ts/H.264, avi/MPEG-4, in 1.0 to 1.7 s per 20 s of film. webm/VP9 gave none.
+Pictures with Media Foundation, to NV12 on the CPU, 600 of 600 each: mp4/H.264, mp4/HEVC, mkv/H.264, ts/H.264, avi/MPEG-4, in 1.0 to 1.7 s per 20 s of film. webm/VP9 gave none in the spike's synchronous reader; codec's asynchronous reader decodes VP9 and AV1 on the same laptop (measured, WP16).
 
 **Use Media Foundation's Source Reader for sound and picture. No symphonia.**
 
-1. **Asynchronous mode only** (`IMFSourceReaderCallback`). In synchronous mode `ReadSample` never returned at the end of ogg, opus, mkv and webm; in asynchronous mode all ended properly (measured). A reader without an answer for 5 s is an error, not a wait.
-2. Ogg, Opus, WebM, HEVC and VP9 depend on extensions from the Microsoft Store that were installed on the test laptop. Windows N and LTSC may lack them. So `FileReader::probe` decides per file, never a list by extension.
-3. AIFF: a small PCM reader of our own (about 100 lines).
-4. Otherwise ffmpeg, when installed: sound as s16le on stdout, pictures as NV12 through a named pipe (not tested). Without it the item is `Unsupported` with a text that offers ffmpeg, as today.
-5. Seeking uses `SetCurrentPosition`, for ffmpeg a new process. The player starts paused on the first picture, reports every 500 ms and repeats the last picture while paused.
+1. **Asynchronous mode only** (`IMFSourceReaderCallback`). In synchronous mode `ReadSample` never returned at the end of ogg, opus, mkv and webm; in asynchronous mode all ended properly (measured). A reader without an answer for 5 s is an error, not a wait; the hung Windows call keeps its thread, detached.
+2. Ogg, Opus, WebM, HEVC, VP9 and AV1 depend on extensions from the Microsoft Store that were installed on the test laptop. Windows N and LTSC may lack them. So `FileReader::probe` decides per file, never a list by extension.
+3. AIFF: a small PCM reader of our own, in codec.
+4. Otherwise ffmpeg, when installed. **media owns finding and running it** (WP15); codec stays Media Foundation only. media puts the path into `FileInput.ffmpeg` when Windows cannot play the file; engine then calls a function of media that app hands it at start, which starts ffmpeg in media's job object and returns sound as s16le on stdout and pictures as NV12 through a named pipe (not tested). The function runs on engine's control thread, so it is `Send + Sync`, and its types must be nameable by both crates: they go into core's contract (coordinator). Without ffmpeg the item is `Unsupported` with a text that offers ffmpeg, as today.
+5. Seeking uses `SetCurrentPosition`, for ffmpeg a new process. Raw mp3 and AAC seek up to 50 ms off; FLAC seeks decode from the start, so a late seek in a 2 h FLAC may take 10 s (measured). The player starts paused on the first picture, reports every 500 ms and repeats the last picture while paused.
 
-video needs a second kind of source for this, `PipelineSource::Frames(FrameFeed)`: NV12 or D3D11 pictures with a `Timestamp`. rtc's `SoundTrack` and `SystemAudio::subscribe` need a common `PcmSource` trait, so a file can take the place of the system sound.
+video takes such pictures as `PipelineSource::Frames(FrameFeed)` (`PipelineSpec.source` is an `Option`): NV12 in memory or as textures, paced by the producer, square pixels only. The producer stamps on a clock that never goes back, also across seeks. Sound goes through rtc's `PcmSource` trait (`subscribe(spec, sink)`), which `SystemAudio` and `PcmFeed` implement: engine pushes a file's samples with `PcmFeed::push(samples, due)` and gives the feed to `SoundTrack::start(&dyn PcmSource, media, kbps, mute_local)` in place of the system sound.
 
 **Sources.** video's ids are `screen:<hash of the device path>`, stable across restarts, and `window:<HWND>`. Ids that Electron saved do not match any of them, so the first start after the update has no preselected screen. Thumbnail versions and the last thumbnail of a window that cannot be read now are kept by engine.
 
 ### 5.3 Probing and ffmpeg
 
-`parse-*.ts` are ported as they are: they give codec names in ffprobe's vocabulary, which the drivers compare. ffprobe, conversion to files and HLS, and embedded subtitles still use ffmpeg when it is there, found in the same places. `chromiumCanPlay` becomes `FileReader::probe`. media gets it as a function from app, so it does not depend on codec. Child processes belong to a job object that ends with us.
+`parse-*.ts` are ported as they are: they give codec names in ffprobe's vocabulary, which the drivers compare. ffprobe, conversion to files and HLS, embedded subtitles and decoding for engine (5.2) use ffmpeg when it is there, found in the same places; all of that is media's (WP15). `chromiumCanPlay` becomes `FileReader::probe` and `FileInfo::is_playable`. media gets it as a function from app, so it does not depend on codec. `is_playable` cannot see tracks that Media Foundation does not list (FFV1 in MKV), so media compares the result with its own container parse. Child processes belong to a job object that ends with us.
 
 ## 6. Settings and secrets
 
@@ -458,7 +466,7 @@ Tag `v*` on `windows-latest`:
 - Opt-in builds (`rust.N`) always get `--prerelease --latest=false`, or the README would hand them to everybody.
 - The first public alphas (`0.2.0-alpha.N`): today's workflow publishes every tag as a full release on purpose, "shown as Latest" (read in `release.yml`). Marking alphas as pre-releases would leave that link on the old Electron version. So they keep today's way, unless the user wants it otherwise (section 14). The updater does not care: the feed contains both.
 
-app's `build.rs` uses `winresource` (windres of MinGW) for icon, version and the manifest with per-monitor DPI v2, UTF-8 and long paths.
+app's `build.rs` uses `winresource` (windres of MinGW) for icon, version (with `FileDescription` `Farscreen`, which Windows shows as the header of our toasts) and the manifest with per-monitor DPI v2, UTF-8 and long paths.
 
 ## 8. Development isolation
 
@@ -494,7 +502,7 @@ Who ports which file is in 11.2.
 - The simulators were written against the TypeScript drivers. They show that the port behaves the same, not that a real TV accepts it. `src/` stays until the peers no longer import from it.
 - Tests that need a screen, an encoder or WASAPI are `#[ignore = "needs ..."]` and run with `--ignored` on a real PC. Tones stay at amplitude 0.001 or less.
 - Tests listen on port 0. Where a fixed port is needed, WP n uses the three from 4810 + 3n.
-- **No test may bind an address other than 127.0.0.1**: Windows asks the user about the firewall. `RtcOptions.network = false` keeps rtc there. Its whole suite is run with `--skip lists_addresses_that_can_be_bound`.
+- **No test may bind an address other than 127.0.0.1**: Windows asks the user about the firewall. `RtcOptions.network = false` keeps rtc there; its one test that lists the real networks is `#[ignore]`.
 
 ## 10. Memory
 
@@ -514,8 +522,9 @@ Private working set over all processes, in MB. Bold rows are the limits a releas
 | | **limit** | | **75** | Electron: 227 |
 | Panel open while sending 1080p60 | both | 54 + 142 | 196 | sum of two rows; to be measured in WP25 |
 | Sound to an AirPlay speaker | tray, WASAPI, ALAC, 1024 packets | 5 | 9 | estimate |
-| | from a file: reader | 3 to 7 | 16 | measured |
+| | from a file: reader | 3 to 7 | 16 | measured for sound only. A test process that opened hundreds of readers levelled off at 14 to 26 MB (WP16); whether 25 holds for a long run is to be measured in WP25 |
 | | **limit** | | **25** | |
+| File as a live picture, 1080p H.264 | decoder in codec | 78 | | measured, WP16; plus video and the output of the rows below. Limit to be set in WP25 |
 | 1080p60 to a browser | video and WebRTC | 127 to 142 | 142 | measured, SPIKE; plus 100 to 150 shared graphics memory |
 | | services | 2.5 | 145 | from above |
 | | **limit** | | **155** | |
@@ -524,7 +533,7 @@ Private working set over all processes, in MB. Bold rows are the limits a releas
 | | **limit** | | **195** | |
 | Live HTTP at 8 Mbit/s | kept group of pictures, per stream | 1, at most 32 | 164 | computed for 1 s; the cap of 5.1 is for receivers without key frames every second. To be measured in WP25 |
 
-Thumbnails are freed when nobody watches. Closing a pipeline returns its memory when video lets go of the warm encoder, after 10 s (about 50 to 120 MB until then); Intel's driver leaks about 4 handles per opening. app has a test that samples the private working set for each state.
+Thumbnails are freed when nobody watches. Closing a pipeline returns its memory when video lets go of the warm encoder: measured 128 MB right after a stop, 47 MB after 13 s, 9.5 MB after 45 s (WP17). Intel's driver leaks 3 to 4 handles per encoder opened, and after a bitrate change every step of the ladder or of the size opens a new one (a stall of 0.15 to 0.3 s each). app has a test that samples the private working set for each state.
 
 ## 11. Port plan
 
