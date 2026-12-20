@@ -11,14 +11,15 @@ use windows::{
         UI::{
             HiDpi::GetSystemMetricsForDpi,
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_LARGE_ICON,
+                NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
                 NIM_SETFOCUS, NIM_SETVERSION, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
                 NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_GRAYED, MF_POPUP,
-                MF_SEPARATOR, MF_STRING, SM_CXSMICON, SetForegroundWindow, TPM_RETURNCMD,
-                TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
+                MF_SEPARATOR, MF_STRING, SM_CXICON, SM_CXSMICON, SYSTEM_METRICS_INDEX,
+                SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_NULL,
             },
         },
     },
@@ -31,10 +32,12 @@ use crate::{
     icon::Icon,
     menu::{Action, MenuItem},
     placement::Rect,
+    state::cut,
     win::{display_of, from_win, post, wide},
 };
 
 const ICON_ID: u32 = 1;
+const BALLOON_ICON: &str = "assets/icon.ico";
 
 pub struct Tray {
     owner: HWND,
@@ -44,6 +47,8 @@ pub struct Tray {
     added: Cell<bool>,
     shown: RefCell<Shown>,
     icon: RefCell<Option<Icon>>,
+    /// Of the last balloon. Windows does not say when it has copied the picture.
+    balloon_icon: RefCell<Option<Icon>>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -61,6 +66,7 @@ impl Tray {
             added: Cell::new(false),
             shown: RefCell::default(),
             icon: RefCell::default(),
+            balloon_icon: RefCell::default(),
         }
     }
 
@@ -77,9 +83,7 @@ impl Tray {
             (false, true) => "assets/tray-light.ico",
             (false, false) => "assets/tray-dark.ico",
         };
-        let dpi = display_of(None).map_or(96.0, |(_, scale)| scale * 96.0) as u32;
-        // SAFETY: a plain query.
-        let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
+        let size = icon_size(SM_CXSMICON).max(16);
         let next = Shown { image, size, tip };
         let added = self.added.get();
         if added && *self.shown.borrow() == next {
@@ -108,16 +112,42 @@ impl Tray {
             .as_ref()
             .map(Icon::handle)
             .unwrap_or_default();
-        let room = data.szTip.len() - 1;
-        for (to, from) in data.szTip[..room].iter_mut().zip(next.tip.encode_utf16()) {
-            *to = from;
-        }
+        fill(&mut data.szTip, &next.tip);
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4; // only read by NIM_SETVERSION
         let done = place(added, |message| notify(message, &data));
         drop(previous);
         self.added.set(done);
         *self.shown.borrow_mut() = next;
         if done {
+            Ok(())
+        } else {
+            Err(ShellError::TrayIcon)
+        }
+    }
+
+    /// Shows a balloon, which Windows 10 and 11 turn into a notification. NIN_BALLOONUSERCLICK tells
+    /// when it was clicked.
+    pub fn balloon(&self, assets: &dyn Assets, title: &str, text: &str) -> Result<()> {
+        if !self.added.get() {
+            return Err(ShellError::TrayIcon);
+        }
+        let mut data = self.data();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+        let (title, text) = balloon_texts(title, text);
+        fill(&mut data.szInfoTitle, title);
+        fill(&mut data.szInfo, text);
+        let icon = assets
+            .read(BALLOON_ICON)
+            .and_then(|b| Icon::from_ico(BALLOON_ICON, &b, icon_size(SM_CXICON).max(32)).ok());
+        if let Some(icon) = &icon {
+            data.dwInfoFlags |= NIIF_USER | NIIF_LARGE_ICON;
+            data.hBalloonIcon = icon.handle();
+        }
+        let shown = notify(NIM_MODIFY, &data);
+        let previous = self.balloon_icon.replace(icon);
+        drop(previous);
+        if shown {
             Ok(())
         } else {
             Err(ShellError::TrayIcon)
@@ -187,6 +217,30 @@ impl Tray {
             ..Default::default()
         }
     }
+}
+
+/// A balloon without a text is the request to take the last one away, so a lone title becomes the text.
+fn balloon_texts<'a>(title: &'a str, text: &'a str) -> (&'a str, &'a str) {
+    if text.trim().is_empty() {
+        ("", title)
+    } else {
+        (title, text)
+    }
+}
+
+/// Copies what fits, with an ellipsis when that is not all. The rest of `to` must be zero.
+fn fill(to: &mut [u16], text: &str) {
+    let room = to.len() - 1;
+    for (to, from) in to.iter_mut().zip(cut(text, room).encode_utf16()) {
+        *to = from;
+    }
+}
+
+/// Of the primary display, where the notification area is.
+fn icon_size(metric: SYSTEM_METRICS_INDEX) -> i32 {
+    let dpi = display_of(None).map_or(96.0, |(_, scale)| scale * 96.0) as u32;
+    // SAFETY: a plain query.
+    unsafe { GetSystemMetricsForDpi(metric, dpi) }
 }
 
 /// Changes the icon, or adds it. A failure does not say whether Explorer has the icon: it may have
@@ -324,6 +378,27 @@ mod tests {
             }
             assert!(added && explorer.has_icon, "{refuse:?}");
         }
+    }
+
+    #[test]
+    fn balloon_texts_fit_and_are_never_empty() {
+        let read = |a: &[u16]| {
+            let end = a.iter().position(|c| *c == 0).unwrap_or(a.len());
+            (end, String::from_utf16_lossy(&a[..end]))
+        };
+        let mut title = [0; 64];
+        fill(&mut title, "Sending to Living room");
+        assert_eq!(read(&title).1, "Sending to Living room");
+        let mut title = [0; 64];
+        fill(&mut title, &"\u{1f3b5}".repeat(40));
+        // 63 units, but a character of two units is never cut in half.
+        assert_eq!(read(&title), (63, "\u{1f3b5}".repeat(31) + "…"));
+        let mut text = [0; 256];
+        fill(&mut text, &"a".repeat(255));
+        assert_eq!(read(&text), (255, "a".repeat(255)));
+
+        assert_eq!(balloon_texts("Title", "Text"), ("Title", "Text"));
+        assert_eq!(balloon_texts("Title", " "), ("", "Title"));
     }
 
     #[test]

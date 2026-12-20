@@ -37,6 +37,9 @@ use crate::pipeline::VideoEngine;
 /// Thumbnails fit into this.
 const THUMBNAIL: Size = Size::new(320, 200);
 const THUMBNAIL_QUALITY: f32 = 0.75;
+/// Previews are never smaller than this, and their quality is that of the Electron version.
+const MIN_PREVIEW_WIDTH: u32 = 64;
+const PREVIEW_QUALITY: f32 = 0.7;
 /// How long to wait for the one picture of a thumbnail.
 const THUMBNAIL_WAIT: Duration = Duration::from_millis(1000);
 
@@ -89,7 +92,53 @@ pub fn resolve(id: &str) -> Option<CaptureTarget> {
     found.map(|source| source.target)
 }
 
+/// A JPEG of what a running capture shows.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub jpeg: Bytes,
+    pub width: u32,
+    pub height: u32,
+    /// Identifies the picture, see [`VideoEngine::snapshot`].
+    pub picture: u64,
+}
+
 impl VideoEngine {
+    /// The newest picture of a pipeline that captures `target`, as a JPEG at most `max_width`
+    /// wide, for previews. Never starts a capture: None when none runs, and when the newest
+    /// picture is `known`, so that a still screen costs nothing. Takes a few milliseconds.
+    pub fn snapshot(
+        &self,
+        target: CaptureTarget,
+        max_width: u32,
+        known: Option<u64>,
+    ) -> Result<Option<Snapshot>> {
+        let Some(capture) = self.running_captures(target).into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(picture) = capture.latest() else {
+            return Ok(None);
+        };
+        if Some(picture.id) == known {
+            return Ok(None);
+        }
+        mf::start_com()?;
+        let max = Size::new(max_width.max(MIN_PREVIEW_WIDTH), u32::MAX);
+        let size = output_size(picture.size, max);
+        let device = capture.device();
+        let read = device.read_reduced(&picture.texture, picture.size, size);
+        let id = picture.id;
+        // The capture has only a few buffers.
+        drop(picture);
+        let (pixels, from) = read?;
+        let jpeg = jpeg::encode(&pixels, from, size, PREVIEW_QUALITY)?;
+        Ok(Some(Snapshot {
+            jpeg,
+            width: size.width,
+            height: size.height,
+            picture: id,
+        }))
+    }
+
     /// A JPEG of at most 320x200 pixels of what a source shows now. None for a source without a
     /// picture, like a minimised window. The same picture gives the same bytes.
     ///

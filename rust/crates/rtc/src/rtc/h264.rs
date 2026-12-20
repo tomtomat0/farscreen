@@ -77,9 +77,9 @@ fn push_trimmed<'a>(units: &mut Vec<&'a [u8]>, data: &'a [u8], start: Option<usi
 }
 
 /// One access unit, ready to send.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Prepared {
-    /// Annex B with four-byte start codes. Shared by all connections it is sent on.
+    /// Annex B with four-byte start codes.
     pub data: Arc<[u8]>,
     /// Decoding can start here: the unit has an IDR picture.
     pub key: bool,

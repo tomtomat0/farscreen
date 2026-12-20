@@ -23,7 +23,7 @@ use str0m::media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTi
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as Str0mEvent, IceConnectionState, Input, Output, Rtc};
 
-use super::h264::{H264Framing, Prepared, Preparer};
+use super::h264::{H264Framing, Preparer};
 use super::net::{Socket, local_addresses};
 use super::recovery::{Path, Recovery, RtcState, Step};
 use super::signal::RtcSignal;
@@ -169,31 +169,9 @@ pub struct RtcStats {
     pub key_frame_requests: u64,
 }
 
-/// A picture in its final form, cheap to clone for several connections.
-#[derive(Debug, Clone)]
-pub(crate) struct Picture {
-    pub prepared: Prepared,
-    /// The encoder says that decoding can start here.
-    pub key: bool,
-    pub captured: Instant,
-}
-
-impl Picture {
-    /// None when the frame has no picture in it, only parameter sets for later.
-    pub fn new(frame: &VideoFrame, preparer: &mut Preparer) -> Option<Self> {
-        let prepared = preparer.prepare(&frame.data, frame.framing)?;
-        Some(Self {
-            key: frame.key || prepared.key,
-            prepared,
-            captured: frame.captured,
-        })
-    }
-}
-
 enum Command {
     Signal(RtcSignal),
     Video(VideoFrame),
-    Picture(Picture),
     Audio(AudioPacket),
     Media(MediaKinds),
     Rates { video_kbps: u32, audio_kbps: u32 },
@@ -244,17 +222,6 @@ impl MediaSender {
 
     pub fn audio(&self, packet: AudioPacket) -> bool {
         self.0.media(Command::Audio(packet))
-    }
-
-    pub(crate) fn picture(&self, picture: Picture) -> bool {
-        self.0.media(Command::Picture(picture))
-    }
-
-    pub(crate) fn set_rates(&self, video_kbps: u32, audio_kbps: u32) {
-        self.0.control(Command::Rates {
-            video_kbps,
-            audio_kbps,
-        });
     }
 }
 
@@ -337,7 +304,10 @@ impl RtcPeer {
 
     /// Tells the bandwidth estimation about new encoder settings.
     pub fn set_rates(&self, video_kbps: u32, audio_kbps: u32) {
-        self.media().set_rates(video_kbps, audio_kbps);
+        self.link.control(Command::Rates {
+            video_kbps,
+            audio_kbps,
+        });
     }
 
     /// Looks for a new network path, for example after the computer changed networks. Waits for
@@ -838,22 +808,14 @@ impl Worker {
     }
 
     fn command(&mut self, command: Command) {
-        if matches!(
-            command,
-            Command::Video(_) | Command::Picture(_) | Command::Audio(_)
-        ) {
+        if matches!(command, Command::Video(_) | Command::Audio(_)) {
             self.link.waiting.fetch_sub(1, Ordering::Relaxed);
         }
         if self.recovery.over() {
             return; // only waits to be closed
         }
         match command {
-            Command::Video(frame) => {
-                if let Some(picture) = Picture::new(&frame, &mut self.h264) {
-                    self.send_video(picture);
-                }
-            }
-            Command::Picture(picture) => self.send_video(picture),
+            Command::Video(frame) => self.send_video(&frame),
             Command::Audio(packet) => self.send_audio(packet),
             Command::Signal(RtcSignal::Answer { sdp }) => self.answer(&sdp),
             Command::Signal(RtcSignal::Candidate { candidate, .. }) => {
@@ -1203,7 +1165,11 @@ impl Worker {
 
     // ---- media --------------------------------------------------------------------------------
 
-    fn send_video(&mut self, picture: Picture) {
+    fn send_video(&mut self, frame: &VideoFrame) {
+        // Before anything else, because it keeps the parameter sets.
+        let Some(picture) = self.h264.prepare(&frame.data, frame.framing) else {
+            return;
+        };
         let Some(Track { mid, pt }) = self.video else {
             return;
         };
@@ -1212,13 +1178,13 @@ impl Worker {
             return;
         }
         self.watch_queue(mid);
-        if self.congested || (self.need_key && !picture.key) {
+        if self.congested || (self.need_key && !frame.key && !picture.key) {
             self.stats.frames_dropped += 1;
             return;
         }
-        let time = picture.captured.saturating_duration_since(self.epoch);
+        let time = frame.captured.saturating_duration_since(self.epoch);
         let time = MediaTime::from_90khz((time.as_nanos() * 9 / 100_000) as u64);
-        if self.write(mid, pt, picture.captured, time, picture.prepared.data) {
+        if self.write(mid, pt, frame.captured, time, picture.data) {
             self.need_key = false;
             self.stats.frames_sent += 1;
             self.frames_last_second += 1;
@@ -1441,6 +1407,32 @@ mod tests {
     }
 
     #[test]
+    fn pictures_wait_for_a_key_frame_and_the_page_can_ask_for_one() {
+        let (mut sender, mut page) = (Sender::new(options()), Page::new());
+        assert!(sender.connects(&mut page), "{:?}", sender.states);
+        let picture = |kind: u8| VideoFrame {
+            data: vec![0, 0, 0, 1, kind, 5, 6, 7],
+            framing: H264Framing::AnnexB,
+            key: false,
+            captured: Instant::now(),
+        };
+        let media = sender.peer.media();
+        let (delta, key) = (0x41, 0x65);
+        assert!(media.video(picture(delta)) && media.video(picture(key)));
+        assert!(sender.until(&mut page, |_, page| !page.video.is_empty()));
+        // Annex B again, so the kind of picture is in the fifth byte.
+        assert_eq!(page.video[0].1[4], key);
+        while sender.events.try_recv().is_ok() {}
+        page.ask_for_key_frame();
+        let end = Instant::now() + Duration::from_secs(5);
+        let asked = RtcEvent::KeyFrame(KeyFrameReason::Pli);
+        while sender.events.try_iter().all(|event| event != asked) {
+            assert!(Instant::now() < end, "the request got lost");
+            page.turn();
+        }
+    }
+
+    #[test]
     fn an_answer_to_something_else_brings_the_offer_again() {
         let (mut sender, mut page) = (Sender::new(options()), Page::new());
         let first = sender.offer().unwrap();
@@ -1490,7 +1482,7 @@ mod tests {
         worker.offer(true);
         let restart = offers(&events).remove(0);
         worker.answer(&old);
-        assert_eq!(offers(&events), [restart.clone()]);
+        assert_eq!(offers(&events).as_slice(), std::slice::from_ref(&restart));
         let new = answer_sdp(page.answer(&restart).unwrap());
         worker.answer(&new);
         assert!(worker.pending.is_none());

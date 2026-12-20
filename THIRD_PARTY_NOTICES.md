@@ -30,6 +30,9 @@ an attribution header.
     `mirror.go`)
   - The mock receiver `test/airplay/mirror-mock.ts` follows the same layout from the receiver side
   - Test vectors in `test/airplay/fairplay.test.ts` (from the `*_test.go` files)
+  - The Rust version in `rust/crates/fairplay` (`tables.rs`, `md5.rs`, `sap_hash.rs`, `message.rs`,
+    `exchange.rs`, `session.rs`, `tests.rs`), ported from the TypeScript files above. It is a
+    separate library under LGPL-3.0-or-later; its `NOTICE` file maps each file to its Go original
 
 doubletake credits the open-source playfair project (https://github.com/FDH2/UxPlay, `lib/playfair`,
 GPL-3.0) as the reference implementation that several of its FairPlay test vectors were checked

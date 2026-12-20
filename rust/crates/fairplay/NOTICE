@@ -1,0 +1,32 @@
+farscreen-fairplay
+Copyright (c) the doubletake authors and the Farscreen contributors
+
+This library is free software: you can redistribute it and/or modify it under the terms of the GNU
+Lesser General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version (LGPL-3.0-or-later). The file LICENSE holds that
+license, followed by the GNU General Public License that it refers to.
+
+This library is a port of a part of doubletake to Rust.
+
+- Source: https://github.com/omarroth/doubletake
+- License: GNU Lesser General Public License v3.0 or later (LGPL-3.0-or-later); earlier releases
+  (v0.3.2 and before) were GPL-3.0-or-later.
+- What was ported: the FairPlay SAP implementation used for AirPlay screen mirroring (modified MD5
+  compression, SAP hash, FairPlay message cipher and its round keys, the white-box exchange tables,
+  the m1..m4 exchange, the `ekey` key wrap and the receiver side used by tests).
+- Ported files:
+  - src/tables.rs, from internal/airplay/fpsap_tables.go
+  - src/md5.rs, from internal/airplay/fairplay_md5.go
+  - src/sap_hash.rs, from internal/airplay/fairplay_sap.go
+  - src/message.rs, from internal/airplay/fairplay_message.go
+  - src/exchange.rs, from internal/airplay/fpsap.go and fairplay_crypto.go
+  - src/session.rs, from internal/airplay/fpsap.go, fairplay_crypto.go, fairplay.go and
+    receiver_fairplay.go
+  - src/tests.rs, test vectors from the *_test.go files
+- Changes: translated from Go to TypeScript for Farscreen (https://github.com/tomtomat0/farscreen)
+  in 2026, and from there to Rust in the same year. The data of the tables is unchanged.
+  tests/data/cross.txt was made with the TypeScript version.
+
+doubletake credits the open-source playfair project (https://github.com/FDH2/UxPlay, `lib/playfair`,
+GPL-3.0) as the reference implementation that several of its FairPlay test vectors were checked
+against. No playfair code is included here.

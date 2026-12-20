@@ -18,7 +18,8 @@ use std::rc::Rc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdnsService {
-    /// Such as `_googlecast._tcp`.
+    /// In lower case, with `.local` and without a dot at the end: `_googlecast._tcp.local`. The
+    /// same form as [`ReceiverDriver::mdns_types`].
     pub kind: String,
     pub name: String,
     pub host: String,
@@ -95,7 +96,9 @@ pub trait ReceiverRegistry {
     fn remove(&self, id: &str);
     /// Reads again whether credentials are stored.
     fn refresh_paired(&self, id: &str);
-    /// A receiver in use stays in the list while it is offline.
+    /// A receiver in use stays in the list while it is offline, or after its family was switched
+    /// off in the settings. Once it is released, the first goes after the usual time and the second
+    /// at once.
     fn set_in_use(&self, id: &str, in_use: bool);
     fn events(&self) -> &Events<RegistryEvent>;
 }
@@ -172,7 +175,8 @@ pub struct ConvertTarget {
     pub audio: ConvertAudio,
     pub max_audio_channels: u32,
     pub max_height: u32,
-    /// The receiver asks for parts of the file, so it must be finished first.
+    /// The receiver asks for byte ranges, which a file that is still being written cannot answer.
+    /// So it gets HLS from finished segments, and plays while the rest is converted.
     pub needs_ranges: bool,
 }
 
@@ -197,6 +201,8 @@ pub enum ConvertAudio {
 pub trait ReceiverDriver {
     fn family(&self) -> ReceiverFamily;
 
+    /// Service types to look for, written like [`MdnsService::kind`] and compared with it as they
+    /// are: `_googlecast._tcp.local`.
     fn mdns_types(&self) -> &'static [&'static str] {
         &[]
     }
@@ -208,7 +214,7 @@ pub trait ReceiverDriver {
     ) -> Option<ReceiverDraft> {
         None
     }
-    /// For a service that said goodbye.
+    /// For a service that said goodbye. `kind` as in [`MdnsService::kind`].
     fn id_from_mdns(&self, _kind: &str, _name: &str) -> Option<String> {
         None
     }
@@ -301,6 +307,7 @@ pub struct LoadRequest {
     pub height: Option<u32>,
 }
 
+/// Numbers must be finite: `parse::<f64>()` also reads "NaN" and "inf" from what a device sends.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConnectionEvent {
     Playback(PlaybackStatus),
@@ -323,6 +330,10 @@ impl Event for ConnectionEvent {
             (Self::Volume { .. }, Self::Volume { .. }) => true,
             _ => false,
         }
+    }
+
+    fn comes_after(&self, older: &Self) -> bool {
+        matches!((self, older), (Self::Playback(_), Self::Playback(_)))
     }
 
     fn is_last(&self) -> bool {

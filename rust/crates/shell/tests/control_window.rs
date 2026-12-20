@@ -202,6 +202,91 @@ fn a_thread_can_run_one_shell_after_another() {
     }
 }
 
+/// Runs a message loop of its own inside an event and swallows the WM_QUIT that ends it, as Windows
+/// does while the user moves or resizes a window.
+struct Swallows(Sender<()>);
+
+impl ShellHandler for Swallows {
+    fn snapshot(&self) -> Arc<str> {
+        "{}".into()
+    }
+
+    fn command(&self, _: Origin, _: Value, _: Reply) {}
+
+    fn event(&self, event: ShellEvent) {
+        if matches!(event, ShellEvent::Pinned { .. }) {
+            let _ = self.0.send(());
+            let mut msg = MSG::default();
+            // SAFETY: the usual message loop.
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
+    }
+
+    fn end_session(&self) {}
+}
+
+#[test]
+fn a_loop_that_swallows_the_quit_does_not_keep_the_shell() {
+    let ways: [fn(&ShellHandle, HWND); 3] = [
+        |shell, _| shell.quit(),
+        // SAFETY: no pointers.
+        |_, hwnd| unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap(),
+        |_, hwnd| {
+            // SAFETY: no pointers.
+            unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), None) };
+        },
+    ];
+    for (i, leave) in ways.into_iter().enumerate() {
+        let name = format!("Farscreen-test-{}-swallow-{i}", std::process::id());
+        let class = HSTRING::from(format!("{name}.control"));
+        let (tell, told) = channel();
+        let (looping, in_loop) = channel();
+        let (done, ended) = channel();
+        let thread = thread::spawn(move || {
+            let options = ShellOptions::new(name, EmbeddedAssets(&[]), std::env::temp_dir());
+            let shell = Shell::new(options, Swallows(looping)).unwrap();
+            tell.send(shell.handle()).unwrap();
+            shell.run().unwrap();
+            let mut msg = MSG::default();
+            // SAFETY: `msg` outlives the call.
+            let left = unsafe { PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE) };
+            done.send(left.as_bool()).unwrap();
+        });
+        let shell = told.recv().unwrap();
+        shell.set_pinned(true, false);
+        in_loop.recv_timeout(Duration::from_secs(10)).unwrap();
+        // SAFETY: the class name outlives the call.
+        leave(
+            &shell,
+            unsafe { FindWindowW(PCWSTR(class.as_ptr()), None) }.unwrap(),
+        );
+        let left = ended.recv_timeout(Duration::from_secs(10));
+        assert_eq!(left, Ok(false), "way {i}");
+        thread.join().unwrap();
+    }
+}
+
+/// The run that ends normally must take its WM_QUIT along too.
+#[test]
+fn no_quit_is_left_for_the_next_loop_of_the_thread() {
+    let app = App {
+        events: channel().0,
+        gate: Arc::default(),
+        version: Arc::default(),
+        seen: Arc::default(),
+    };
+    let name = format!("Farscreen-test-{}-left", std::process::id());
+    let options = ShellOptions::new(name, EmbeddedAssets(&[]), std::env::temp_dir());
+    let shell = Shell::new(options, app).unwrap();
+    shell.handle().quit();
+    shell.run().unwrap();
+    let mut msg = MSG::default();
+    // SAFETY: `msg` outlives the call.
+    assert!(!unsafe { PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool());
+}
+
 #[test]
 fn suspend_and_resume_come_in_pairs() {
     let running = Running::start("power");

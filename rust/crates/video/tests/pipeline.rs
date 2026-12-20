@@ -14,7 +14,7 @@ type Log = Arc<Mutex<Vec<VideoEvent>>>;
 
 fn spec(source: Option<CaptureTarget>, encoder: EncoderChoice) -> PipelineSpec {
     PipelineSpec {
-        source,
+        source: source.map(Into::into),
         video: VideoParams {
             max_width: 1280,
             max_height: 720,
@@ -107,11 +107,11 @@ fn two_pipelines_share_a_screen() {
 #[ignore = "captures the screen"]
 fn the_source_can_change_while_running() {
     let (pipeline, log) = start(&VideoEngine::new(), spec(None, EncoderChoice::Auto));
-    pipeline.set_source(Some(main_screen()));
+    pipeline.set_source(Some(main_screen().into()));
     pause(2500);
     pipeline.set_source(None);
     pause(500);
-    pipeline.set_source(Some(CaptureTarget::Window(0)));
+    pipeline.set_source(Some(CaptureTarget::Window(0).into()));
     pause(500);
     pipeline.stop();
 

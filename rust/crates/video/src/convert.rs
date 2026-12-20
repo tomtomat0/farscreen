@@ -1,4 +1,4 @@
-//! Scales captured pictures and turns them into NV12 on the graphics card.
+//! Scales pictures and turns them into NV12 on the graphics card.
 
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -16,7 +16,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Media::MediaFoundation::{
@@ -30,6 +32,7 @@ use crate::capture::Picture;
 use crate::clock::ticks;
 use crate::d3d::{Device, texture_size};
 use crate::error::{Context, Result};
+use crate::feed::{Colors, Matrix, PixelFormat};
 use crate::geometry::{Size, layout_inside};
 use crate::mf::{create_attributes, nv12_type};
 
@@ -210,6 +213,11 @@ impl Converter {
             ..Default::default()
         };
         let drawn = unsafe {
+            context.VideoProcessorSetStreamColorSpace1(
+                &scaler.processor,
+                0,
+                color_space(picture.format),
+            );
             context.VideoProcessorSetStreamSourceRect(&scaler.processor, 0, true, Some(&from));
             context.VideoProcessorSetStreamDestRect(&scaler.processor, 0, true, Some(&to));
             let streams = std::slice::from_ref(&stream);
@@ -256,11 +264,6 @@ impl Converter {
                 &processor,
                 0,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            );
-            context.VideoProcessorSetStreamColorSpace1(
-                &processor,
-                0,
-                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             );
             context.VideoProcessorSetOutputColorSpace1(
                 &processor,
@@ -347,6 +350,18 @@ fn sample_texture(sample: &IMFSample) -> windows::core::Result<(ID3D11Texture2D,
         let mut raw = std::ptr::null_mut();
         dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
         Ok((ID3D11Texture2D::from_raw(raw), dxgi.GetSubresourceIndex()?))
+    }
+}
+
+fn color_space(format: PixelFormat) -> DXGI_COLOR_SPACE_TYPE {
+    let PixelFormat::Nv12(Colors { matrix, full_range }) = format else {
+        return DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    };
+    match (matrix, full_range) {
+        (Matrix::Bt601, false) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601,
+        (Matrix::Bt601, true) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601,
+        (Matrix::Bt709, false) => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        (Matrix::Bt709, true) => DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
     }
 }
 

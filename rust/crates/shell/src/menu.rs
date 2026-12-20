@@ -154,6 +154,17 @@ mod tests {
             .collect();
         assert_eq!(labels, ["Living room", "R&&B speaker"]);
 
+        assert_eq!(
+            commands(&tray_menu(&sample(&["a", "b"]))),
+            [
+                "receiver.disconnect",
+                "receiver.disconnect",
+                "sessions.stopAll",
+                "media.browse",
+                "app.openSettings",
+                "app.quit"
+            ]
+        );
         let mut busy = sample(&["a", "b"]);
         busy.update = Some(TrayUpdate {
             status: "ready".into(),

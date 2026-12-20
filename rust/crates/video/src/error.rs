@@ -18,6 +18,9 @@ pub enum VideoError {
     EncoderStalled(String),
     #[error("no H.264 encoder works on this computer (last error: {0})")]
     NoEncoder(String),
+    /// A producer made a mistake, see [`FrameFeed`](crate::FrameFeed).
+    #[error("a picture cannot be used: {0}")]
+    BadPicture(&'static str),
     #[error("a worker thread could not be started: {0}")]
     Thread(String),
     /// A bug in this crate or in the callback of a pipeline.

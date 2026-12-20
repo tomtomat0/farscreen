@@ -23,6 +23,7 @@ pub struct HttpRequest {
     pub remote: SocketAddr,
 }
 
+/// `HeaderMap` keeps names in lower case. How they are written on the wire is up to the server.
 #[derive(Debug)]
 pub struct HttpReply {
     pub status: StatusCode,
@@ -73,6 +74,7 @@ pub struct PublishOptions {
     pub mime: String,
     /// File name in the URL. Some receivers look at its extension.
     pub name: Option<String>,
+    /// Sent with every answer for this file, for example `contentFeatures.dlna.org`.
     pub headers: HeaderMap,
 }
 

@@ -10,12 +10,7 @@ use str0m::media::{KeyframeRequestKind, MediaKind, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
-use super::{MediaKinds, RtcEvent, RtcOptions, RtcPeer, RtcSignal, RtcState};
-
-pub(crate) const BOTH: MediaKinds = MediaKinds {
-    video: true,
-    audio: true,
-};
+use super::{RtcEvent, RtcOptions, RtcPeer, RtcSignal, RtcState};
 
 pub(crate) fn options() -> RtcOptions {
     RtcOptions {
@@ -29,17 +24,16 @@ pub(crate) struct Page {
     socket: UdpSocket,
     address: SocketAddr,
     medias: Vec<(Mid, MediaKind)>,
-    /// RTP time and size of everything that arrived.
-    pub audio: Vec<(u64, usize)>,
-    pub video: Vec<(u64, usize)>,
+    /// RTP time and content of everything that arrived.
+    pub audio: Vec<(u64, Vec<u8>)>,
+    pub video: Vec<(u64, Vec<u8>)>,
 }
 
 impl Page {
     pub fn new() -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(1)))
-            .unwrap();
+        // Not a read timeout: Windows may lose a datagram that comes in the moment it runs out.
+        socket.set_nonblocking(true).unwrap();
         let address = socket.local_addr().unwrap();
         let mut rtc = Rtc::builder().build(Instant::now());
         rtc.add_local_candidate(Candidate::host(address, Protocol::Udp).unwrap());
@@ -92,7 +86,7 @@ impl Page {
                     self.medias.push((media.mid, media.kind));
                 }
                 Output::Event(Event::MediaData(data)) => {
-                    let entry = (data.time.numer(), data.data.len());
+                    let entry = (data.time.numer(), data.data.to_vec());
                     match self.medias.iter().find(|(mid, _)| *mid == data.mid) {
                         Some((_, MediaKind::Audio)) => self.audio.push(entry),
                         _ => self.video.push(entry),
@@ -118,7 +112,7 @@ impl Page {
                 )
             }
             Err(_) if Instant::now() >= due => Input::Timeout(Instant::now()),
-            Err(_) => return,
+            Err(_) => return std::thread::sleep(Duration::from_millis(1)),
         };
         self.rtc.handle_input(input).unwrap();
     }

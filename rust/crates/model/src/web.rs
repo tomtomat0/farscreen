@@ -8,6 +8,7 @@ use crate::{
     QualityPreset, Receiver, Session, Settings, SourceSpec, json,
 };
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 pub const WEB_PROTOCOL_VERSION: u32 = 1;
 
@@ -258,8 +259,9 @@ pub struct RemoteState {
     pub settings: RemoteSettings,
 }
 
-/// Pairs with the `key` from the QR code or an earlier visit, or with the six-digit `code`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Pairs with the `key` from the QR code or an earlier visit, or with the six-digit `code`. Its
+/// `Debug` shows neither.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHello {
     pub role: RemoteRole,
     pub v: u32,
@@ -268,6 +270,17 @@ pub struct RemoteHello {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     pub name: String,
+}
+
+impl fmt::Debug for RemoteHello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteHello")
+            .field("v", &self.v)
+            .field("key", &self.key.as_ref().map(|_| "***"))
+            .field("code", &self.code.as_ref().map(|_| "***"))
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -308,4 +321,26 @@ pub enum ServerToRemote {
     Ping,
     #[serde(rename = "bye")]
     Bye { reason: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_greeting_of_a_phone_shows_no_secrets() {
+        let hello = RemoteHello {
+            role: RemoteRole::Remote,
+            v: 1,
+            key: Some("hunter2".into()),
+            code: Some("123456".into()),
+            name: "Phone".into(),
+        };
+        let text = format!("{:?}", RemoteToServer::Hello(hello));
+        assert!(text.contains("Phone"), "{text}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("123456"),
+            "{text}"
+        );
+    }
 }

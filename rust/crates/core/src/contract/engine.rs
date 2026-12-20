@@ -254,9 +254,14 @@ pub enum PipelineEvent {
     },
     Signal(RtcSignal),
     Link(RtcLink),
+    /// Complete every time: what is `None` is not known, also when it was before.
     Stats(SessionStats),
     Player(PlayerStatus),
-    /// The last event. Without an error after `stop`; `SourceGone` when the window closed.
+    /// The last event. `None` after `stop`, `SourceGone` when the captured window or screen is
+    /// gone, and any other error is a failure. A file that is over does not stop its pipeline;
+    /// `Player` tells that.
+    ///
+    /// In TypeScript the state `ended` meant that the source is gone, and `stop` was silent.
     Stopped(Option<Rc<FarscreenError>>),
 }
 
@@ -267,6 +272,10 @@ impl Event for PipelineEvent {
             (Self::Player(new), Self::Player(old)) => newer_player(new, old),
             _ => false,
         }
+    }
+
+    fn comes_after(&self, older: &Self) -> bool {
+        matches!((self, older), (Self::Player(_), Self::Player(_)))
     }
 
     fn is_last(&self) -> bool {
@@ -312,6 +321,13 @@ pub trait EngineClient {
     fn capabilities(&self) -> Task<EngineCapabilities>;
     /// What [`capabilities`](Self::capabilities) found, once it did.
     fn known_capabilities(&self) -> Option<EngineCapabilities>;
+    /// Returns once the pipeline runs: capture or file are open and deliver. An `Rtc` output does
+    /// not wait for its connection. Fails with `SourceGone` when the window or screen disappears
+    /// before that.
+    ///
+    /// A file opens paused on its first picture at `start_sec` and waits for
+    /// [`PlayerAction::Play`], which the session sends once the receiver is there.
+    ///
     /// Refused from [`stop_all`](Self::stop_all) until [`allow_start`](Self::allow_start).
     /// Dropping the task also stops a pipeline that comes up too late.
     fn start(&self, spec: PipelineSpec) -> Task<Result<Opened<dyn Pipeline, PipelineEvent>>>;
@@ -395,6 +411,6 @@ mod tests {
                 _ => "other",
             })
             .collect();
-        assert_eq!(left, ["ended", "playing", "ended", "stats"]);
+        assert_eq!(left, ["playing", "ended", "playing", "ended", "stats"]);
     }
 }

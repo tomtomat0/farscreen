@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record};
@@ -21,6 +21,7 @@ use tracing::{Event, Level, Metadata, Subscriber};
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// Lines that may wait for a slow disk. More are dropped and counted.
 const MAX_WAITING: usize = 1024;
+const FLUSH_LIMIT: Duration = Duration::from_secs(1);
 
 pub struct LogOptions {
     /// `<data>\logs\farscreen.log`, or `None` for the console only.
@@ -36,7 +37,7 @@ enum Job {
     Flush(SyncSender<()>),
 }
 
-/// Keeps the log going. The last lines reach the disk when it is dropped.
+/// Keeps the log going. Dropping it does a [`flush`](Log::flush).
 pub struct Log {
     writer: Option<SyncSender<Job>>,
 }
@@ -77,14 +78,25 @@ impl Log {
         Ok((Self { writer }, sink))
     }
 
-    /// Waits until everything logged so far is in the file, at most one second.
+    /// Waits until everything logged so far is in the file, at most one second, also when the disk
+    /// hangs. Blocks the thread, so it is for the end of the process.
     pub fn flush(&self) {
         let Some(writer) = &self.writer else { return };
+        let deadline = Instant::now() + FLUSH_LIMIT;
         let (done, written) = sync_channel(1);
-        // `send` waits while the queue is full, and then the writer is alive and draining it.
-        if writer.send(Job::Flush(done)).is_ok() {
-            let _ = written.recv_timeout(Duration::from_secs(1));
+        let mut job = Job::Flush(done);
+        // `send` would wait without a limit while the queue is full.
+        while let Err(error) = writer.try_send(job) {
+            let TrySendError::Full(back) = error else {
+                return;
+            };
+            if Instant::now() >= deadline {
+                return;
+            }
+            job = back;
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let _ = written.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -176,8 +188,10 @@ impl Visit for Fields {
         } else if is_secret(field.name()) {
             write!(self.others, " {}=***", field.name())
         } else {
-            let value = format!("{value:?}");
-            write!(self.others, " {}={}", field.name(), redact(&value))
+            // With its name, because some names make only certain values a secret.
+            let mut text = String::new();
+            let written = write!(text, "{}={value:?}", field.name());
+            written.and(write!(self.others, " {}", redact(&text)))
         };
     }
 
@@ -311,6 +325,7 @@ impl LogFile {
 mod tests {
     use super::*;
     use crate::testing::TempFolder;
+    use std::collections::BTreeMap;
     use tracing::subscriber::with_default;
 
     fn logged(level: LevelFilter, work: impl FnOnce()) -> String {
@@ -355,6 +370,8 @@ mod tests {
             tracing::info!(
                 target: "farscreen_server",
                 pin = 1234,
+                code = "123456",
+                keys = ?BTreeMap::from([("ltsk", "a b")]),
                 url = "http://x/remote#k=SECRET",
                 error = &error as &dyn std::error::Error,
                 "password: hunter2"
@@ -362,7 +379,7 @@ mod tests {
         });
         assert!(
             text.ends_with(
-                "password: *** pin=*** url=http://x/remote#k=*** error=token=*** refused\n"
+                "password: *** pin=*** code=*** keys=*** url=http://x/remote#k=*** error=token=*** refused\n"
             ),
             "{text}"
         );
@@ -407,6 +424,45 @@ mod tests {
             }
         });
         log.flush();
+    }
+
+    #[test]
+    fn flush_and_drop_do_not_wait_for_a_hanging_disk() {
+        for full in [true, false] {
+            let (send, jobs) = sync_channel(4);
+            let log = Log {
+                writer: Some(send.clone()),
+            };
+            while full && send.try_send(Job::Line("x".into())).is_ok() {}
+            let started = Instant::now();
+            log.flush();
+            let took = started.elapsed();
+            assert!(took >= FLUSH_LIMIT && took < FLUSH_LIMIT * 3, "{took:?}");
+            // The drop flushes once more. Without a writer thread it ends at once.
+            drop(jobs);
+        }
+    }
+
+    #[test]
+    fn lost_lines_are_counted() {
+        let (send, jobs) = sync_channel(1);
+        let sink = LogSubscriber {
+            level: LevelFilter::INFO,
+            console: false,
+            writer: Some(send),
+            lost: AtomicU64::new(0),
+            spans: AtomicU64::new(1),
+        };
+        let next = || match jobs.try_recv() {
+            Ok(Job::Line(line)) => line,
+            _ => String::new(),
+        };
+        for line in ["one\n", "two\n", "three\n"] {
+            sink.write(line.into());
+        }
+        assert_eq!(next(), "one\n");
+        sink.write("four\n".into());
+        assert_eq!(next(), "four\n... 2 lines before this one are missing\n");
     }
 
     #[test]

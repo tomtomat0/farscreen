@@ -163,7 +163,7 @@ fn act(pipeline: &Pipeline, video: &mut VideoParams, action: Action) {
             pipeline.configure(*video);
         }
         Action::Pause(paused) => pipeline.set_paused(paused),
-        Action::Window(window) => pipeline.set_source(Some(CaptureTarget::Window(window))),
+        Action::Window(window) => pipeline.set_source(Some(CaptureTarget::Window(window).into())),
         Action::Suspend => {
             let start = Instant::now();
             let done = pipeline.suspend(Duration::from_secs(2));
@@ -381,7 +381,7 @@ fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
     };
     let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let mut spec = PipelineSpec {
-        source: Some(CaptureTarget::Monitor(monitor.0 as isize)),
+        source: Some(CaptureTarget::Monitor(monitor.0 as isize).into()),
         video: VideoParams {
             max_width: 1920,
             max_height: 1080,
@@ -405,7 +405,7 @@ fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
             Ok(())
         };
         match name.as_str() {
-            "--window" => spec.source = Some(CaptureTarget::Window(value.trim().parse()?)),
+            "--window" => spec.source = Some(CaptureTarget::Window(value.trim().parse()?).into()),
             "--to-window" => {
                 let (window, at) = value.split_once('@').context("looks like HWND@SECONDS")?;
                 options.to_window = Some((at.parse()?, window.parse()?));

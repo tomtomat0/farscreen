@@ -144,7 +144,7 @@ impl StateHub {
         self.last.borrow().clone()
     }
 
-    /// The last state pushed, for other threads.
+    /// The last state pushed, for other threads. See [`PublishedState`] for how old it can be.
     pub fn published(&self) -> PublishedState {
         self.published.clone()
     }
@@ -157,7 +157,7 @@ impl StateHub {
         self.scheduled.set(false);
         self.last_push.set(Some(Instant::now()));
         let state = self.snapshot();
-        if *self.pushed.borrow() == state {
+        if same(&self.pushed.borrow(), &state) {
             return;
         }
         *self.pushed.borrow_mut() = state.clone();
@@ -194,7 +194,20 @@ impl StateHub {
     }
 }
 
-/// The last state pushed, readable from any thread.
+/// Equal as JSON, which is what listeners get. A number that is NaN differs from itself, and one
+/// of those in the state must not cause a push on every call.
+fn same(old: &AppState, new: &AppState) -> bool {
+    let has_nan = |state: &AppState| !state.eq(state);
+    let json = |state| serde_json::to_value(state).ok();
+    old == new || (has_nan(old) && has_nan(new) && json(old) == json(new))
+}
+
+/// The last state pushed, readable from any thread. The shell takes it for its windows and the
+/// tray.
+///
+/// It holds [`empty_state`] until the first push and then may be up to 66 ms behind
+/// [`StateHub::snapshot`], which only the core thread can call. A window that opens early must
+/// expect that and take the pushes that follow.
 #[derive(Clone)]
 pub struct PublishedState(Arc<Mutex<Arc<AppState>>>);
 
@@ -262,6 +275,35 @@ mod tests {
         hub.invalidate();
         sleep(Duration::from_secs(1)).await;
         assert_eq!(drain(&mut pushes).len(), 0);
+    }
+
+    #[tokio::test(flavor = "local", start_paused = true)]
+    async fn a_state_with_nan_is_pushed_only_when_it_changes() {
+        let (hub, remotes) = hub();
+        hub.provide("nan", |state| state.queue.playback.position_sec = f64::NAN);
+        let mut pushes = hub.events().subscribe();
+        let mut pushed = Vec::new();
+        for n in [0, 0, 0, 1, 1] {
+            remotes.set(n);
+            hub.invalidate();
+            sleep(Duration::from_millis(100)).await;
+            pushed.extend(drain(&mut pushes).iter().map(|state| state.remotes));
+        }
+        assert_eq!(pushed, [0, 1]);
+    }
+
+    #[tokio::test(flavor = "local", start_paused = true)]
+    async fn a_provider_may_call_the_hub() {
+        let (hub, _) = hub();
+        let me = Rc::downgrade(&hub);
+        hub.provide("rude", move |state| {
+            if let Some(hub) = me.upgrade() {
+                state.scanning = hub.snapshot().scanning || hub.published().get().remotes == 0;
+                hub.invalidate();
+            }
+        });
+        sleep(Duration::from_secs(1)).await;
+        assert!(hub.snapshot().scanning);
     }
 
     #[tokio::test(flavor = "local", start_paused = true)]

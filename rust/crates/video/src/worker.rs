@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -20,13 +21,15 @@ use crate::d3d::{Device, adapter_of, adapters};
 use crate::encoder::{Encoder, EncoderSettings, OnUnit, Tag};
 use crate::error::{Context, Result, VideoError, catch};
 use crate::faults::Spot;
+use crate::feed::{Fed, FeedSubscription, Uploader};
 use crate::geometry::{Size, output_size, size_drifted};
 use crate::h264::ParsedUnit;
 use crate::ladder::{Ladder, Load};
 use crate::mf::{Runtime, device_manager};
 use crate::pacing::{Moment, Pacer, Pacing};
 use crate::pipeline::{
-    AccessUnit, Counters, EncoderChoice, PipelineSpec, Sink, VideoEngine, VideoEvent, VideoParams,
+    AccessUnit, Counters, EncoderChoice, PipelineSource, PipelineSpec, Sink, VideoEngine,
+    VideoEvent, VideoParams,
 };
 use crate::recovery::{Plan, Recovery, Situation};
 use crate::signal::{FineTimer, PreciseTimer, Signal};
@@ -53,7 +56,7 @@ const CHECK_RATE: Duration = Duration::from_secs(3);
 const MAX_TURNS: u32 = 2000;
 
 pub(crate) enum Command {
-    Source(Option<CaptureTarget>),
+    Source(Option<PipelineSource>),
     Video(VideoParams),
     Paused(bool),
     Held(bool),
@@ -74,7 +77,9 @@ struct Route {
     converter: Option<Converter>,
     blank: Option<Arc<Picture>>,
     frozen: Option<Arc<Picture>>,
+    uploader: Uploader,
     capture: Option<Subscription>,
+    feed: Option<FeedSubscription>,
     manager: IMFDXGIDeviceManager,
     device: Arc<Device>,
     _timer: Option<FineTimer>,
@@ -89,6 +94,8 @@ struct Drift {
 struct Keepsake {
     size: Size,
     pixels: Vec<u8>,
+    /// Of the picture, which stays the same while it is repeated.
+    time: Timestamp,
 }
 
 pub(crate) struct Worker {
@@ -120,7 +127,13 @@ pub(crate) struct Worker {
     paused: bool,
     held: bool,
     suspended: bool,
+    /// Kept until a picture has been sent from it, which covers a failure while reopening.
     keepsake: Option<Keepsake>,
+    /// A paused picture of a feed. Not tied to any graphics device, so it is not in the route.
+    frozen_fed: Option<Arc<Fed>>,
+    /// The last picture of a feed that was sent, and one that could not be read.
+    fed_sent: Option<u64>,
+    unusable: Option<u64>,
     /// The picture that `Route::still` shows.
     shown: Option<u64>,
     shown_time: Timestamp,
@@ -133,7 +146,8 @@ pub(crate) struct Worker {
     drift: Option<Drift>,
     want_key: bool,
     last_key: Timestamp,
-    last_time: Timestamp,
+    /// Time of the last picture that was sent, and when that was.
+    last: Option<(Timestamp, Timestamp)>,
     source_since: Timestamp,
     source_closed: bool,
     blocked_since: Option<Timestamp>,
@@ -176,6 +190,9 @@ impl Worker {
             held: false,
             suspended: false,
             keepsake: None,
+            frozen_fed: None,
+            fed_sent: None,
+            unusable: None,
             shown: None,
             shown_time: now,
             redraw: false,
@@ -184,7 +201,7 @@ impl Worker {
             drift: None,
             want_key: true,
             last_key: now,
-            last_time: now,
+            last: None,
             source_since: now,
             source_closed: false,
             blocked_since: None,
@@ -249,11 +266,15 @@ impl Worker {
         let _ = self.sink.call(event);
     }
 
+    fn target(&self) -> Option<CaptureTarget> {
+        self.spec.source.as_ref().and_then(PipelineSource::target)
+    }
+
     /// The best encoder that has not been given up.
     fn choose_encoder(&mut self) -> Result<EncoderInfo> {
         if self.lineup.is_empty() {
             let adapters = adapters()?;
-            let home = adapter_of(self.spec.source, &adapters).map(|adapter| adapter.id);
+            let home = adapter_of(self.target(), &adapters).map(|adapter| adapter.id);
             self.lineup = catalog::encoders(&adapters, home);
             match &self.spec.encoder {
                 EncoderChoice::Auto => {}
@@ -286,9 +307,7 @@ impl Worker {
             Command::Paused(paused) if paused != self.paused => {
                 self.paused = paused;
                 self.keepsake = None;
-                if let Some(route) = route {
-                    self.freeze(route);
-                }
+                self.freeze(route.as_mut());
             }
             Command::Held(held) => {
                 self.held = held;
@@ -299,8 +318,14 @@ impl Worker {
                 self.suspended = true;
                 self.leave(route);
                 self.kit = None;
+                // Its thread may go on for a moment; the caller waits for that.
                 self.comeback = None;
-                self.engine.warm().clear();
+                if let Some(PipelineSource::Frames(feed)) = &self.spec.source {
+                    feed.settle();
+                }
+                if let Some(frozen) = self.frozen_fed.take() {
+                    self.frozen_fed = frozen.settled().ok();
+                }
                 drop(working);
             }
             Command::Resume if self.suspended => {
@@ -357,30 +382,50 @@ impl Worker {
     }
 
     /// Keeps a copy of the current picture while paused; holding the original would leave the
-    /// capture, which others may share, with one buffer less.
-    fn freeze(&self, route: &mut Route) {
-        route.frozen = None;
-        if !self.paused {
-            return;
-        }
-        let latest = route.capture.as_ref().and_then(|s| s.capture.latest());
-        if let Some(picture) = latest {
-            match picture.detach(&route.device) {
-                Ok(copy) => route.frozen = Some(Arc::new(copy)),
-                Err(err) => tracing::warn!(%err, "cannot keep the paused picture"),
+    /// capture, which others may share, with one buffer less. A fed picture is kept as it is.
+    fn freeze(&mut self, route: Option<&mut Route>) {
+        self.frozen_fed = None;
+        let mut captured = false;
+        if let Some(route) = route {
+            route.frozen = None;
+            let latest = route.capture.as_ref().and_then(|s| s.capture.latest());
+            if let Some(picture) = latest.filter(|_| self.paused) {
+                match picture.detach(&route.device) {
+                    Ok(copy) => route.frozen = Some(Arc::new(copy)),
+                    Err(err) => tracing::warn!(%err, "cannot keep the paused picture"),
+                }
             }
+            captured = route.frozen.is_some();
+        }
+        if let Some(PipelineSource::Frames(feed)) = &self.spec.source
+            && self.paused
+            && !captured
+        {
+            self.frozen_fed = feed.latest();
         }
     }
 
-    /// Lets go of the graphics card, but not of a paused picture.
+    /// Remembers that an encoder has worked, before it is closed or reworked.
+    fn note_worked(&mut self, route: &Route) {
+        if let Some(encoder) = &route.encoder
+            && encoder.has_delivered()
+            && !self.worked.contains(&encoder.info().name)
+        {
+            self.worked.push(encoder.info().name.clone());
+        }
+    }
+
+    /// Lets go of the graphics card, but not of a paused picture. If that cannot be read, an older
+    /// copy is still better than black.
     fn leave(&mut self, route: &mut Option<Route>) {
         let Some(route) = route.take() else {
             return;
         };
+        self.note_worked(&route);
         if let Some(frozen) = &route.frozen {
-            let size = frozen.size;
+            let (size, time) = (frozen.size, frozen.time);
             match route.device.read_bgra(&frozen.texture, size) {
-                Ok(pixels) => self.keepsake = Some(Keepsake { size, pixels }),
+                Ok(pixels) => self.keepsake = Some(Keepsake { size, pixels, time }),
                 // The stream will show black instead.
                 Err(err) => tracing::warn!(%err, "the paused picture is lost"),
             }
@@ -388,20 +433,23 @@ impl Worker {
         self.shown = None;
     }
 
-    /// Leaves a working encoder to the next pipeline.
+    /// Leaves a working encoder to the next pipeline, also one that this pipeline got from an
+    /// earlier one and never used.
     fn hand_back(&self, mut route: Route) {
-        let Some(mut encoder) = route.encoder.take() else {
+        let Some(mut encoder) = route.encoder.take().or_else(|| route.spare.take()) else {
             return;
         };
         encoder.mute();
-        let usable = encoder.info().is_hardware()
+        let usable = encoder.can_rework()
             && encoder.has_delivered()
             && !route.device.is_lost()
             && encoder.quiet().is_ok();
-        let kit = usable.then(|| Kit {
+        let runtime = usable.then(Runtime::enter).and_then(Result::ok);
+        let kit = runtime.map(|runtime| Kit {
             encoder,
             manager: route.manager.clone(),
             device: Arc::clone(&route.device),
+            _runtime: runtime,
         });
         drop(route);
         if let Some(kit) = kit {
@@ -466,12 +514,20 @@ impl Worker {
 
     /// When the newest picture was drawn, if it has not been sent yet.
     fn fresh(&self, route: &Route) -> Option<Timestamp> {
-        let (id, drawn) = match (&route.frozen, &route.capture) {
+        let (id, drawn) = match (&route.frozen, &self.frozen_fed) {
             (Some(frozen), _) => (frozen.id, frozen.time),
-            (None, Some(subscription)) if !self.paused => subscription.capture.newest()?,
-            _ => return None,
+            (None, Some(fed)) => (fed.id, fed.time()),
+            _ if self.paused => return None,
+            _ => match (&route.capture, &route.feed) {
+                (Some(subscription), _) => subscription.capture.newest()?,
+                (None, Some(subscription)) => {
+                    let fed = subscription.feed.latest()?;
+                    (fed.id, fed.time())
+                }
+                (None, None) => return None,
+            },
         };
-        (Some(id) != self.shown).then_some(drawn)
+        (Some(id) != self.shown && Some(id) != self.unusable).then_some(drawn)
     }
 
     fn send(&mut self, route: &mut Route, now: Timestamp) -> Result<()> {
@@ -493,6 +549,14 @@ impl Worker {
         };
         let fresh = new.filter(|picture| !picture.blank).map(moment);
         let changed = new.is_some() || self.redraw && picture.is_some();
+        // A feed brings its own times, and what is no new picture of it continues them.
+        let feeds = self.feeds();
+        let new_fed = (picture.as_ref())
+            .filter(|picture| feeds && !picture.blank && Some(picture.id) != self.fed_sent);
+        let wanted = match feeds {
+            true => new_fed.map(|picture| picture.time),
+            false => Some(now),
+        };
         let (Some(converter), Some(encoder)) = (&mut route.converter, &mut route.encoder) else {
             self.pacer.sent(now, None, step);
             return Ok(());
@@ -527,7 +591,7 @@ impl Worker {
         };
         let interval = self.spec.key_frame_interval;
         let key = self.want_key || interval.is_some_and(|every| now.since(self.last_key) >= every);
-        let time = now.max(Timestamp(self.last_time.0 + 1));
+        let time = next_time(self.last, wanted, now);
         let tag = Tag {
             time,
             picture_time: self.shown_time,
@@ -537,7 +601,14 @@ impl Worker {
         let hardware = encoder.info().is_hardware();
         self.engine.faults().check(Spot::Encode { hardware })?;
         encoder.encode(still, duration, tag, key)?;
-        self.last_time = time;
+        self.last = Some((time, now));
+        // The paused picture is on the card again and can be read back from there.
+        if route.frozen.is_some() {
+            self.keepsake = None;
+        }
+        if let Some(picture) = new_fed {
+            self.fed_sent = Some(picture.id);
+        }
         if key {
             self.want_key = false;
             self.last_key = now;
@@ -546,20 +617,52 @@ impl Worker {
         Ok(())
     }
 
-    /// The picture to show now; None while a new source has not delivered its first one.
-    fn picture(&self, route: &mut Route, now: Timestamp) -> Result<Option<Arc<Picture>>> {
+    /// Pictures come from a feed, or a paused one is shown.
+    fn feeds(&self) -> bool {
+        self.frozen_fed.is_some()
+            || matches!(self.spec.source, Some(PipelineSource::Frames(_))) && !self.paused
+    }
+
+    /// The picture to show now; None while a new source has not delivered its first one, and
+    /// when the newest fed picture cannot be read.
+    fn picture(&mut self, route: &mut Route, now: Timestamp) -> Result<Option<Arc<Picture>>> {
         if let Some(frozen) = &route.frozen {
             return Ok(Some(Arc::clone(frozen)));
         }
+        let fed = match (&self.frozen_fed, &route.feed) {
+            (Some(frozen), _) => Some(Arc::clone(frozen)),
+            (None, Some(subscription)) if !self.paused => subscription.feed.latest(),
+            _ => None,
+        };
+        if let Some(fed) = fed.filter(|fed| Some(fed.id) != self.unusable) {
+            match route.uploader.show(&route.device, &fed) {
+                Ok(picture) => return Ok(Some(picture)),
+                Err(err) if route.device.is_lost() => return Err(err),
+                Err(err) => {
+                    // The producer's own device may be gone.
+                    if self.unusable.is_none() {
+                        tracing::warn!(%err, "cannot show a picture of the producer");
+                    }
+                    self.unusable = Some(fed.id);
+                }
+            }
+        }
+        // The last good picture stays.
+        if self.unusable.is_some() && route.still.is_some() {
+            return Ok(None);
+        }
         // Paused without a picture to show: black, never what is on the screen now.
-        if let Some(subscription) = &route.capture
-            && !self.paused
-        {
-            if let Some(picture) = subscription.capture.latest() {
-                return Ok(Some(picture));
+        if !self.paused {
+            let latest = match &route.capture {
+                Some(subscription) => subscription.capture.latest(),
+                None => None,
+            };
+            if latest.is_some() {
+                return Ok(latest);
             }
             // A black flash, or a stream that starts in the wrong size, would look broken.
-            if now.since(self.source_since) < FIRST_PICTURE {
+            let waiting = route.capture.is_some() || route.feed.is_some();
+            if waiting && now.since(self.source_since) < FIRST_PICTURE {
                 return Ok(None);
             }
         }
@@ -631,7 +734,7 @@ impl Worker {
         let adapters = adapters()?;
         let adapter = match info.adapter {
             Some(id) => adapters.iter().find(|adapter| adapter.id == id),
-            None => adapter_of(self.spec.source, &adapters),
+            None => adapter_of(self.target(), &adapters),
         };
         let adapter = adapter.context("find the graphics card")?;
         let kit = self.kit.take().filter(|kit| kit.encoder.info() == info);
@@ -651,16 +754,19 @@ impl Worker {
             converter: None,
             blank: None,
             frozen: None,
+            uploader: Uploader::default(),
             capture: None,
+            feed: None,
             manager,
             device,
             _timer: info.is_hardware().then(FineTimer::start),
         };
         self.shown = None;
         if self.paused
-            && let Some(Keepsake { size, pixels }) = self.keepsake.take()
+            && let Some(Keepsake { size, pixels, time }) = &self.keepsake
         {
-            let frozen = Picture::from_pixels(&route.device, size, &pixels)?;
+            let mut frozen = Picture::from_pixels(&route.device, *size, pixels)?;
+            frozen.time = *time;
             route.frozen = Some(Arc::new(frozen));
         }
         self.attach_source(&mut route);
@@ -670,12 +776,27 @@ impl Worker {
     }
 
     fn attach_source(&mut self, route: &mut Route) {
-        self.source_since = Timestamp::now();
+        let now = Timestamp::now();
+        self.source_since = now;
         self.source_closed = false;
-        let Some(target) = self.spec.source else {
-            route.capture = None;
-            return;
+        self.unusable = None;
+        let fed = matches!(self.spec.source, Some(PipelineSource::Frames(_)));
+        self.pacer.follow_producer(fed, now);
+        let target = match &self.spec.source {
+            None => {
+                route.capture = None;
+                route.feed = None;
+                return;
+            }
+            Some(PipelineSource::Frames(feed)) => {
+                // The new one first, so that a feed shown again gets no gap.
+                route.feed = Some(feed.subscribe(Arc::clone(&self.signal)));
+                route.capture = None;
+                return;
+            }
+            Some(PipelineSource::Capture(target)) => *target,
         };
+        route.feed = None;
         match self.engine.capture(&route.device, target) {
             Ok(capture) => {
                 // With constant pacing the timer decides, and waking for pictures is a waste.
@@ -725,6 +846,7 @@ impl Worker {
             .encoder
             .as_ref()
             .is_some_and(|encoder| encoder.settings().same_format(&settings));
+        self.note_worked(route);
         // One session at a time: graphics cards allow only a few.
         let old = route.encoder.take().or_else(|| route.spare.take());
         let hardware = info.is_hardware();
@@ -820,13 +942,6 @@ impl Worker {
         let name = name.unwrap_or_default();
         tracing::warn!(%err, encoder = name, "video encoding failed");
         self.counters.restarts.fetch_add(1, Ordering::Relaxed);
-        let delivered = route
-            .as_ref()
-            .and_then(|route| route.encoder.as_ref())
-            .is_some_and(Encoder::has_delivered);
-        if delivered && !self.worked.contains(&name) {
-            self.worked.push(name.clone());
-        }
         self.leave(route);
         self.begin_again();
 
@@ -845,7 +960,14 @@ impl Worker {
             }
             Plan::Next => {
                 self.stick_to = None;
-                if situation.worked && info.is_some_and(|info| info.is_hardware()) {
+                let hardware = info.is_some_and(|info| info.is_hardware());
+                // One that never worked, like a card that was not awake for the first start, gets
+                // another chance too, unless it said that it never will. That is what NVIDIA's
+                // encoder answers on laptops where the card shows nothing.
+                let hopeless = err.hresult() == Some(E_UNEXPECTED);
+                // A card that worked takes the place of one that only might.
+                let chance = situation.worked || !hopeless && self.comeback.is_none();
+                if hardware && chance {
                     self.wait_for_comeback(name.clone());
                 }
                 self.given_up.push(name);
@@ -893,11 +1015,11 @@ impl Worker {
                     Ok(()) => self.comeback = Some(comeback),
                     Err(err) => {
                         tracing::warn!(%err, "cannot try the graphics card");
-                        self.wait_for_comeback(comeback.name);
+                        self.wait_for_comeback(comeback.name.clone());
                     }
                 }
             }
-            News::Failed => self.wait_for_comeback(comeback.name),
+            News::Failed => self.wait_for_comeback(comeback.name.clone()),
             News::Works(kit) => {
                 tracing::info!(encoder = comeback.name, "the graphics card works again");
                 self.given_up.retain(|name| *name != comeback.name);
@@ -908,6 +1030,25 @@ impl Worker {
                 self.begin_again();
             }
         }
+    }
+}
+
+/// The time of the next picture. `wanted` is the time it should have, None to go on from the last
+/// one. Times always increase: what is too early goes on from the last one at half speed, so that
+/// times that ran ahead are caught up with soon.
+fn next_time(
+    last: Option<(Timestamp, Timestamp)>,
+    wanted: Option<Timestamp>,
+    now: Timestamp,
+) -> Timestamp {
+    let Some((time, at)) = last else {
+        return wanted.unwrap_or(now);
+    };
+    let elapsed = now.0 - at.0;
+    match wanted {
+        Some(wanted) if wanted > time => wanted,
+        Some(_) => Timestamp(time.0 + (elapsed / 2).max(1)),
+        None => Timestamp(time.0 + elapsed.max(1)),
     }
 }
 
@@ -943,5 +1084,29 @@ impl SpinGuard {
         }
         // Until the second is over.
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_increase_and_follow_what_is_wanted() {
+        let t = |ms: i64| Timestamp(ms * 10_000);
+        assert_eq!(next_time(None, None, t(5)), t(5));
+        assert_eq!(next_time(None, Some(t(-7)), t(5)), t(-7));
+        let last = Some((t(100), t(1000)));
+        assert_eq!(next_time(last, Some(t(140)), t(1010)), t(140));
+        // Repeats go on from there.
+        assert_eq!(next_time(last, None, t(1040)), t(140));
+        // Too early, also by a tiny bit, goes on at half speed.
+        assert_eq!(next_time(last, Some(t(100)), t(1040)), t(120));
+        assert_eq!(next_time(last, Some(t(10)), t(1040)), t(120));
+        assert_eq!(
+            next_time(last, Some(t(10)), t(1000)),
+            Timestamp(t(100).0 + 1)
+        );
+        assert_eq!(next_time(last, None, t(1000)), Timestamp(t(100).0 + 1));
     }
 }

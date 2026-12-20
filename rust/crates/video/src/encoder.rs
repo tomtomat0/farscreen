@@ -127,6 +127,9 @@ pub(crate) struct Encoder {
     settings: EncoderSettings,
     /// Upper limit of the bitrate, in bits per second.
     peak: u32,
+    /// The bitrate was changed while it ran. Intel's encoder then accepts a new format, but fails
+    /// at the first picture after it.
+    retuned: bool,
     activate: IMFActivate,
     transform: IMFTransform,
     codec: ICodecAPI,
@@ -176,8 +179,8 @@ impl Shared {
 }
 
 impl Encoder {
-    /// Takes about 0.3 seconds on Intel graphics, and leaks three handles inside that driver. Use
-    /// [`Encoder::rework`] where there already is one.
+    /// Takes 0.15 to 0.3 seconds on Intel graphics, and leaks three handles inside that driver.
+    /// Use [`Encoder::rework`] where [`Encoder::can_rework`] allows it.
     pub fn open(
         info: &EncoderInfo,
         settings: EncoderSettings,
@@ -218,6 +221,7 @@ impl Encoder {
             info: info.clone(),
             settings,
             peak: 0,
+            retuned: false,
             activate,
             transform,
             codec,
@@ -294,7 +298,8 @@ impl Encoder {
 
     /// Continues with another picture size, frame rate or receiver. Takes milliseconds where
     /// opening a new encoder takes a third of a second. The next picture must be a key frame.
-    /// After an error the encoder is of no use any more. Intel's cannot grow beyond the size it was
+    /// After an error the encoder is of no use any more, and for some it is refused from the
+    /// start, see [`Encoder::can_rework`]. Intel's cannot grow beyond the size it was
     /// opened with, nor back to it once its bitrate was raised far at a smaller size.
     pub fn rework(
         &mut self,
@@ -303,9 +308,9 @@ impl Encoder {
         on_unit: OnUnit,
     ) -> Result<()> {
         const WHAT: &str = "change the encoder's format";
-        if !matches!(self.driver, Driver::Events(_)) {
+        if !self.can_rework() {
             return Err(VideoError::NoEncoder(format!(
-                "{} is made for one format",
+                "{} cannot change its format any more",
                 self.info.name
             )));
         }
@@ -326,6 +331,13 @@ impl Encoder {
         self.settings = settings;
         self.peak = 0;
         self.start_stream()
+    }
+
+    /// The software encoder is made for one format, and a hardware encoder is spoiled by the first
+    /// change of its bitrate. With WebRTC, where the bitrate follows the network, that is nearly
+    /// every one.
+    pub fn can_rework(&self) -> bool {
+        matches!(self.driver, Driver::Events(_)) && !self.retuned
     }
 
     /// Lets the encoder finish what it has. Afterwards it does nothing until [`Encoder::rework`].
@@ -506,7 +518,8 @@ impl Encoder {
     /// with.
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
         let bits = bits_per_second(kbps);
-        let done = if bits <= self.peak {
+        let tried = bits <= self.peak;
+        let done = if tried {
             self.apply_mean(bits)
         } else if matches!(self.driver, Driver::Calls(_)) {
             self.apply_bitrate(kbps)
@@ -515,6 +528,8 @@ impl Encoder {
             // changed while it runs, it fails or falls silent when it is reworked.
             false
         };
+        // Also after a refusal: nobody knows what the driver made of it.
+        self.retuned |= tried;
         if done {
             self.settings.bitrate_kbps = kbps;
         }

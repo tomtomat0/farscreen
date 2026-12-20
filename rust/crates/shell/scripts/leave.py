@@ -1,8 +1,8 @@
 """Ends the tray example in every way another program can, and checks that nothing stays behind.
 
-  python leave.py <tray.exe> [--dist <folder>]
+  python hidden.py leave.py <tray.exe> [--dist <folder>]
 
-Shows the windows of the example for a moment. Only processes started here are touched. Windows only.
+Without hidden.py it shows the windows of the example and takes the keyboard for a moment. Only processes started here are touched. Windows only.
 """
 import argparse
 import ctypes
@@ -25,12 +25,17 @@ user32.SendMessageTimeoutW.argtypes = [
     ctypes.POINTER(ctypes.c_size_t)]
 
 WM_CLOSE, WM_QUERYENDSESSION, WM_ENDSESSION, WM_SYSCOMMAND, SC_CLOSE = 0x10, 0x11, 0x16, 0x112, 0xF060
+SC_SIZE, SC_MOVE, GUI_INMOVESIZE = 0xF000, 0xF010, 2
 # The first one is ours, see inner.rs.
 WM_TRAY, WM_CONTEXTMENU = 0x8002, 0x7B
 
 
 class UniqueProcess(ctypes.Structure):
     _fields_ = [("pid", wintypes.DWORD), ("started", wintypes.FILETIME)]
+
+
+class ThreadInfo(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("flags", wintypes.DWORD), ("windows", wintypes.HWND * 6), ("caret", wintypes.RECT)]
 
 
 def windows(pid, kind):
@@ -119,6 +124,23 @@ def menu(app):
     time.sleep(0.5)
 
 
+def dragged(command):
+    """The settings window is being moved or resized, here with the keyboard."""
+    def state(app):
+        settings(app)
+        hwnd, = (w for w in windows(app.process.pid, "window") if user32.IsWindowVisible(w))
+        user32.PostMessageW(hwnd, WM_SYSCOMMAND, command, 0)
+        info = ThreadInfo(ctypes.sizeof(ThreadInfo))
+        for _ in range(50):
+            time.sleep(0.02)
+            user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(hwnd, None), ctypes.byref(info))
+            if info.flags & GUI_INMOVESIZE:
+                return
+        raise RuntimeError("Windows did not start to move the window")
+    state.__name__ = "moving" if command == SC_MOVE else "resizing"
+    return state
+
+
 def closed_by_user(app):
     """Alt+F4 closes the window and not the program."""
     panel(app)
@@ -185,7 +207,7 @@ def main():
     data = tempfile.mkdtemp(prefix="farscreen-leave-")
     args = ["--data", data, *(["--dist", a.dist] if a.dist else [])]
     early = [starting(ms / 1000) for ms in (0, 0, 0, 20, 50, 100, 200, 300)]
-    states = [tray_only, panel, lingering, settings, *early]
+    states = [tray_only, panel, lingering, settings, dragged(SC_MOVE), dragged(SC_SIZE), *early]
     runs = [(state, leave) for leave in (taskkill, restart_manager, close_windows, sign_out, ask) for state in states]
     runs += [(menu, restart_manager), (menu, ask), (closed_by_user, ask)]
     try:

@@ -38,6 +38,7 @@ impl Resampler {
         let taps = taps + taps % 2;
         let cutoff = 0.5 * (1.0 / step).min(1.0) * 0.955;
         let beta = 8.0;
+        let peak = bessel0(beta);
         let half = taps as f64 / 2.0;
         let mut bank = Vec::with_capacity((PHASES + 1) * taps);
         for phase in 0..=PHASES {
@@ -49,7 +50,7 @@ impl Resampler {
                 let window = if r.abs() >= 1.0 {
                     0.0
                 } else {
-                    bessel0(beta * (1.0 - r * r).sqrt()) / bessel0(beta)
+                    bessel0(beta * (1.0 - r * r).sqrt()) / peak
                 };
                 let angle = std::f64::consts::PI * x;
                 let sinc = if x == 0.0 {

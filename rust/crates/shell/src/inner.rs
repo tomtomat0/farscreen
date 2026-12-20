@@ -19,8 +19,8 @@ use windows::{
         Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HDC, InvalidateRect},
         UI::{
             HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU},
-            Shell::{NIN_SELECT, NINF_KEY},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_MENU},
+            Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY},
             WindowsAndMessaging::*,
         },
     },
@@ -53,12 +53,16 @@ const REOPEN_GUARD: Duration = Duration::from_millis(300);
 /// Explorer sends NIN_KEYSELECT twice for the Enter key.
 const KEY_REPEAT: Duration = Duration::from_millis(200);
 const TRAY_RETRY: Duration = Duration::from_secs(5);
-/// Longest wait for a browser that is still starting when the program ends.
-const BROWSER_WAIT: Duration = Duration::from_secs(3);
+/// Longest wait for a browser that is still starting when the program ends; a slow PC right after
+/// sign-in may need seconds. The tray icon is gone by then. The app ends the process 12 s after quit
+/// was asked for, so a longer wait would not help.
+const BROWSER_WAIT: Duration = Duration::from_secs(8);
 
 /// shellapi.h: the icon was chosen with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const WM_TRAY: u32 = WM_APP + 2;
+/// WM_TRAY again, from our own queue. `instance` has WM_APP + 3.
+const WM_TRAY_QUEUED: u32 = WM_APP + 4;
 const TIMER_LINGER: usize = 1;
 const TIMER_TRAY: usize = 2;
 pub(crate) const TIMER_PAGES: usize = 3;
@@ -95,6 +99,11 @@ pub(crate) struct Inner {
     /// Where the user dragged the pinned panel; it opens there again.
     moved_to: Cell<Option<(i32, i32)>>,
     placing: Cell<bool>,
+    /// What the last `PanelVisible` said.
+    told_visible: Cell<bool>,
+    /// The message loop must end.
+    pub ending: Cell<bool>,
+    /// `shut_down` has begun.
     pub quitting: Cell<bool>,
     /// `end_session` was called.
     session_over: Cell<bool>,
@@ -144,6 +153,8 @@ impl Inner {
             key_select: Cell::new(None),
             moved_to: Cell::new(None),
             placing: Cell::new(false),
+            told_visible: Cell::new(false),
+            ending: Cell::new(false),
             quitting: Cell::new(false),
             session_over: Cell::new(false),
             _com: com,
@@ -181,7 +192,7 @@ impl Inner {
                 return;
             }
             let mut msg = MSG::default();
-            // SAFETY: the usual message loop, with a time limit. WM_QUIT has been handled already.
+            // SAFETY: the usual message loop, with a time limit. `Shell::run` took WM_QUIT out.
             unsafe {
                 MsgWaitForMultipleObjectsEx(
                     None,
@@ -201,10 +212,16 @@ impl Inner {
     fn quit(&self) {
         // Later it would end a loop that this thread runs afterwards.
         if !self.quitting.get() {
-            // SAFETY: both only concern this thread.
+            // The loop in which Windows moves or resizes a window swallows WM_QUIT, so `Shell::run`
+            // looks at this too.
+            self.ending.set(true);
+            // SAFETY: all of them only concern this thread.
             unsafe {
                 // The loop of an open tray menu would not end for a WM_QUIT.
                 let _ = EndMenu();
+                // Ends moving and resizing.
+                let _ = ReleaseCapture();
+                // Wakes the loop up when this message was sent and not posted.
                 PostQuitMessage(0);
             }
         }
@@ -224,6 +241,11 @@ impl Inner {
 
     pub fn page(&self, kind: WindowKind) -> Option<Rc<Page>> {
         self.pages[kind as usize].borrow().clone()
+    }
+
+    /// False once the window was closed, even if another one of its kind is open.
+    pub fn is_open(&self, page: &Page) -> bool {
+        self.page(page.kind).is_some_and(|p| p.id == page.id)
     }
 
     pub fn open_pages(&self) -> Vec<Rc<Page>> {
@@ -282,8 +304,9 @@ impl Inner {
                 } => {
                     if self.page(window).is_some_and(|p| p.id == page) {
                         self.problem(error);
-                        if browser_gone {
-                            self.browser.replace(Browser::None);
+                        if let Some(run) = browser_gone {
+                            let failed = self.browser.borrow_mut().forget(Some(run));
+                            drop(failed);
                         }
                         // A fresh one is created the next time the window is opened.
                         self.close_page(window);
@@ -304,6 +327,12 @@ impl Inner {
                 Request::SetHotkeys(hotkeys) => {
                     for (id, error) in self.hotkeys.replace(self.control, hotkeys) {
                         self.handler.event(ShellEvent::HotkeyRefused { id, error });
+                    }
+                }
+                Request::Notify { title, text } => {
+                    if let Err(error) = self.tray.balloon(&*self.assets, &title, &text) {
+                        // Not worth a `Problem`, which the app may want to show as a notification.
+                        tracing::warn!(%error, "a notification was not shown");
                     }
                 }
                 Request::Quit => self.quit(),
@@ -399,7 +428,14 @@ impl Inner {
             _ if self.quitting.get() => return None,
             WM_WAKE => self.run_requests(),
             WM_SHOW_REQUEST => self.show_panel(),
-            WM_TRAY => match loword(lparam.0 as usize) {
+            // Explorer may send this instead of posting it, and then it arrives inside any call to
+            // Windows or WebView2, for example while the panel is being closed. So it waits its turn.
+            WM_TRAY => {
+                if !post(self.control, WM_TRAY_QUEUED, wparam.0, lparam.0) {
+                    tracing::warn!("the message queue is full, a click on the tray icon is lost");
+                }
+            }
+            WM_TRAY_QUEUED => match loword(lparam.0 as usize) {
                 // The browser needs a moment to start, and the button is down for about 100 ms.
                 WM_LBUTTONDOWN => self.prepare_panel(),
                 NIN_SELECT => self.toggle_panel(),
@@ -413,6 +449,7 @@ impl Inner {
                         self.toggle_panel();
                     }
                 }
+                NIN_BALLOONUSERCLICK => self.show_panel(),
                 WM_CONTEXTMENU => self.show_menu(point_from_wparam(wparam.0)),
                 _ => {}
             },
@@ -697,14 +734,17 @@ impl Inner {
             if page.ready.get() {
                 page.send(&self.state_message());
             }
-            // SAFETY: shows our own window. It has its background colour already, so the panel
-            // answers the click at once even while the page still loads.
-            let _ = unsafe { ShowWindow(page.hwnd, SW_SHOWNOACTIVATE) };
+            // It has its background colour already, so the panel answers the click at once even while
+            // the page still loads.
+            Self::show_or_hide(&page);
+            if !page.visible.get() {
+                return; // hidden again by a message that came meanwhile
+            }
             page.signal(json!({ "type": "shown" }));
             if page.painted.get() {
                 page.send(r#"{"t":"shown"}"#);
             }
-            self.handler.event(ShellEvent::PanelVisible(true));
+            self.tell_panel_visible();
         }
         self.focus(&page);
     }
@@ -714,10 +754,33 @@ impl Inner {
             return;
         };
         self.set_visible(&page, false);
-        // SAFETY: hides our own window.
-        let _ = unsafe { ShowWindow(page.hwnd, SW_HIDE) };
-        self.set_timer(TIMER_LINGER, self.linger);
-        self.handler.event(ShellEvent::PanelVisible(false));
+        Self::show_or_hide(&page);
+        if !page.visible.get() {
+            self.set_timer(TIMER_LINGER, self.linger);
+        }
+        self.tell_panel_visible();
+    }
+
+    /// Brings the panel window in line with `visible`, also when a nested call changes that.
+    fn show_or_hide(page: &Page) {
+        loop {
+            let visible = page.visible.get();
+            let how = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+            // SAFETY: our own window.
+            let _ = unsafe { ShowWindow(page.hwnd, how) };
+            if page.visible.get() == visible {
+                return;
+            }
+        }
+    }
+
+    /// Reports changes only, so the events alternate and the last one is right, also after nested
+    /// calls.
+    pub fn tell_panel_visible(&self) {
+        let visible = self.handle.panel_visible();
+        if self.told_visible.replace(visible) != visible {
+            self.handler.event(ShellEvent::PanelVisible(visible));
+        }
     }
 
     pub fn panel_target(&self) -> Rect {
@@ -762,7 +825,8 @@ impl Inner {
             (Some(_), Some(section)) if page.ready.get() => {
                 page.signal(json!({ "type": "section", "section": section }))
             }
-            // Sent when the page starts to listen.
+            // Sent when the page asks for its first state. bridge.js keeps it until the settings are
+            // on screen, which is later.
             (Some(_), Some(section)) => drop(page.section.replace(Some(section))),
             (Some(_), None) => {}
         }
@@ -782,12 +846,20 @@ impl Inner {
     // -- helpers --------------------------------------------------------------------------------
 
     fn set_visible(&self, page: &Page, visible: bool) {
+        if !self.is_open(page) {
+            return;
+        }
         page.visible.set(visible);
         if page.kind == WindowKind::Panel {
             self.handle.0.panel_visible.store(visible, SeqCst);
         }
-        if let Some(view) = page.view() {
+        // A nested call may change it again while WebView2 is at work.
+        while let Some(view) = page.view() {
+            let visible = page.visible.get();
             view.set_visible(visible);
+            if page.visible.get() == visible {
+                return;
+            }
         }
     }
 

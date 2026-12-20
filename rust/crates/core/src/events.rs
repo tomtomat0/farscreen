@@ -12,10 +12,20 @@ use std::task::{Context, Poll, Waker};
 const QUEUE_LIMIT: usize = 1024;
 
 /// Says how a queue may shed an event, so that a slow listener never costs much memory.
+///
+/// The queue asks the type it holds. So a mailbox message that wraps an event should pass
+/// `replaces` and `comes_after` on to it, or every position and every statistic waits by itself.
 pub trait Event: 'static {
     /// `older` still waits and is pointless once this one is known. For events that tell the
     /// newest value of something (statistics, positions). Every other event is delivered.
     fn replaces(&self, _older: &Self) -> bool {
+        false
+    }
+
+    /// `older` still waits and must be read before this one, so nothing in front of it is
+    /// replaced. For events that tell steps and values at once, like "playing at 5 s": values of
+    /// the same step shrink to the newest, but the steps keep their order and none is left out.
+    fn comes_after(&self, _older: &Self) -> bool {
         false
     }
 
@@ -34,7 +44,12 @@ impl Event for () {
 
 impl<A: 'static, B: 'static> Event for (A, B) {}
 
-type Target<E> = Rc<dyn Fn(Option<E>)>;
+/// Where a forwarded stream goes.
+struct Target<E> {
+    /// False when the mailbox takes nothing any more.
+    put: Box<dyn Fn(Option<E>) -> bool>,
+    is_closed: Box<dyn Fn() -> bool>,
+}
 
 struct Queue<E> {
     state: RefCell<State<E>>,
@@ -45,7 +60,7 @@ struct State<E> {
     waiting: VecDeque<E>,
     waker: Option<Waker>,
     /// Set by `forward`: events go there and not into `waiting`.
-    target: Option<Target<E>>,
+    target: Option<Rc<Target<E>>>,
     /// Nothing will be added any more.
     ended: bool,
     /// The end needs no mark of its own, because the last event was one.
@@ -83,13 +98,21 @@ impl<E: Event> Queue<E> {
                 state.target = None;
             }
             drop(state);
-            target(Some(event));
-            return true;
+            let read = (target.put)(Some(event));
+            if !read {
+                self.listener_gone();
+            }
+            return read;
         }
         // Events are dropped after the borrow ends: they may own objects that send events.
         let mut shed = None;
-        if let Some(older) = state.waiting.iter().rposition(|old| event.replaces(old)) {
-            shed = state.waiting.remove(older);
+        let newest_first = state.waiting.iter().enumerate().rev();
+        let replaced = newest_first
+            .take_while(|(_, old)| event.replaces(old) || !event.comes_after(old))
+            .find(|(_, old)| event.replaces(old))
+            .map(|(at, _)| at);
+        if let Some(at) = replaced {
+            shed = state.waiting.remove(at);
         } else if state.waiting.len() >= QUEUE_LIMIT {
             shed = state.waiting.pop_front();
             state.lost += 1;
@@ -120,11 +143,21 @@ impl<E: Event> Queue<E> {
         let (target, waker) = (state.target.take(), state.waker.take());
         drop(state);
         if let Some(target) = target {
-            target(None);
+            (target.put)(None);
         }
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        let state = self.state.borrow();
+        if state.ended || state.listener_gone {
+            return true;
+        }
+        let target = state.target.clone();
+        drop(state);
+        target.is_some_and(|target| (target.is_closed)())
     }
 
     fn pop(&self) -> Option<E> {
@@ -151,14 +184,15 @@ pub fn events<E: Event>() -> (EventSender<E>, EventStream<E>) {
 pub struct EventSender<E: Event>(Rc<Queue<E>>);
 
 impl<E: Event> EventSender<E> {
-    /// False when nobody will read it: the listener is gone, or the last event was sent.
+    /// False when nobody will read it: the listener is gone, or the last event was sent. With
+    /// [`EventStream::forward`] the mailbox behind it counts.
     pub fn send(&self, event: E) -> bool {
         self.0.push(event)
     }
 
+    /// Whether [`send`](Self::send) would return false.
     pub fn is_closed(&self) -> bool {
-        let state = self.0.state.borrow();
-        state.ended || state.listener_gone
+        self.0.is_closed()
     }
 }
 
@@ -220,14 +254,14 @@ impl<E: Event> EventStream<E> {
         to: &EventSender<M>,
         wrap: impl Fn(Option<E>) -> Option<M> + 'static,
     ) -> Lease {
+        let mailbox = to.0.clone();
         let to = to.clone();
-        let target: Target<E> = Rc::new(move |event| {
-            if let Some(message) = wrap(event) {
-                to.send(message);
-            }
+        let target = Rc::new(Target {
+            put: Box::new(move |event| wrap(event).is_none_or(|message| to.send(message))),
+            is_closed: Box::new(move || mailbox.is_closed()),
         });
         while let Some(event) = self.0.pop() {
-            target(Some(event));
+            (target.put)(Some(event));
         }
         let mut state = self.0.state.borrow_mut();
         let (ended, marked) = (state.ended, state.ended_by_event);
@@ -236,7 +270,7 @@ impl<E: Event> EventStream<E> {
         }
         drop(state);
         if ended && !marked {
-            target(None);
+            (target.put)(None);
         }
         Lease::new(move || drop(self))
     }
@@ -280,7 +314,10 @@ impl<E: Event + Clone> Events<E> {
 
     pub fn subscribe(&self) -> EventStream<E> {
         let queue = Queue::new();
-        self.0.borrow_mut().push(Rc::downgrade(&queue));
+        let mut all = self.0.borrow_mut();
+        // A service that rarely emits would otherwise collect those that are gone.
+        all.retain(|listener| listener.strong_count() > 0);
+        all.push(Rc::downgrade(&queue));
         EventStream(queue)
     }
 
@@ -335,9 +372,11 @@ impl Lease {
         })
     }
 
-    /// Never undone.
+    /// Never undone: whatever the lease holds stays alive until the process ends, so a forwarding
+    /// goes on and both parts of [`and`](Self::and) stay in force. For wiring that is done once,
+    /// because the memory is never given back.
     pub fn keep(mut self) {
-        self.0 = None;
+        std::mem::forget(self.0.take());
     }
 }
 
@@ -501,6 +540,93 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_forwarding_goes_on() {
+        let (mailbox, mut inbox) = events();
+        let (a, stream) = events();
+        stream.forward(&mailbox, |event| (event, ())).keep();
+        let b = Events::new();
+        b.forward(&mailbox, |event| (Some(event), ())).keep();
+        a.send(Move::Step(1));
+        b.emit(Move::Step(2));
+        assert_eq!(
+            drain(&mut inbox),
+            [(Some(Move::Step(1)), ()), (Some(Move::Step(2)), ())]
+        );
+    }
+
+    #[test]
+    fn a_source_learns_that_the_mailbox_behind_it_is_gone() {
+        let (mailbox, inbox) = events();
+        let (between, stream) = events();
+        let _second = stream.forward(&mailbox, |event| (event, ()));
+        let (a, stream) = events();
+        let _first = stream.forward(&between, |event| (event, ()));
+        assert!(!a.is_closed());
+        assert!(a.send(Move::Step(1)));
+        drop(inbox);
+        assert!(a.is_closed() && between.is_closed());
+        assert!(!a.send(Move::Step(2)));
+        assert!(a.is_closed());
+    }
+
+    #[test]
+    fn values_are_not_replaced_across_a_step() {
+        #[derive(Debug, Clone, PartialEq)]
+        enum Report {
+            At(char, u32),
+            Other,
+        }
+        use Report::{At, Other};
+        impl Event for Report {
+            fn replaces(&self, older: &Self) -> bool {
+                matches!((self, older), (At(a, _), At(b, _)) if a == b)
+            }
+            fn comes_after(&self, older: &Self) -> bool {
+                matches!((self, older), (At(..), At(..)))
+            }
+        }
+        let (send, mut stream) = events();
+        for event in [At('a', 1), Other, At('a', 2), At('b', 3), Other, At('a', 4)] {
+            send.send(event);
+        }
+        assert_eq!(
+            drain(&mut stream),
+            [Other, At('a', 2), At('b', 3), Other, At('a', 4)]
+        );
+    }
+
+    #[test]
+    fn listeners_that_are_gone_are_forgotten() {
+        let events = Events::<Move>::new();
+        for _ in 0..1000 {
+            drop(events.subscribe());
+        }
+        assert!(events.0.borrow().len() <= 1);
+    }
+
+    #[test]
+    fn a_shed_event_may_send_on_the_same_queue() {
+        struct Loud(Option<EventSender<Loud>>, u32);
+        impl Event for Loud {
+            fn replaces(&self, _older: &Self) -> bool {
+                self.1 == 2
+            }
+        }
+        impl Drop for Loud {
+            fn drop(&mut self) {
+                if let Some(send) = self.0.take() {
+                    send.send(Loud(None, 3));
+                }
+            }
+        }
+        let (send, mut stream) = events();
+        send.send(Loud(Some(send.clone()), 1));
+        send.send(Loud(None, 2));
+        let left: Vec<_> = drain(&mut stream).iter().map(|event| event.1).collect();
+        assert_eq!(left, [2, 3]);
+    }
+
+    #[test]
     fn a_lease_is_undone_once() {
         let log = Rc::new(RefCell::new(Vec::new()));
         let note = |n: u8| {
@@ -509,6 +635,7 @@ mod tests {
         };
         drop(note(1).and(note(2)));
         note(3).keep();
+        note(4).and(note(5)).keep();
         drop(Lease::none());
         assert_eq!(*log.borrow(), [1, 2]);
     }

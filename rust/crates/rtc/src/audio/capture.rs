@@ -1,7 +1,7 @@
-//! One capture thread that serves any number of consumers.
+//! The sound of the computer: one capture thread for any number of consumers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -9,121 +9,28 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, eConsole, eRender,
 };
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
-use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
-use windows::core::{PCWSTR, Result as WinResult, implement, w};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::core::{PCWSTR, Result as WinResult, implement};
 
-use super::endpoint::{Endpoint, MixFormat, SoundSource, default_device};
-use super::timeline::{Counters, Timeline};
+use super::apartment::Apartment;
+use super::endpoint::{Endpoint, MixFormat, PROGRAMS_RATE, SoundSource, default_device};
+use super::mute::LocalMute;
+use super::source::{
+    Consumer, Consumers, POLL, PcmSink, PcmSource, PcmSpec, Subscription, prioritize,
+};
 use crate::AudioError;
 use crate::wait::{Event, Timer, wait};
 
-/// Half the usual device period, so a burst waits 5 ms at most.
-const POLL: Duration = Duration::from_millis(5);
 /// A change of the default device comes as several notifications in a row.
 const SETTLE: Duration = Duration::from_millis(300);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_LAST: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PcmSpec {
-    /// Usually 48000 or 44100.
-    pub sample_rate: u32,
-    /// Frames in every block (AirPlay audio uses 352, Opus 960).
-    pub block_frames: usize,
-    /// Silence the loudspeakers meanwhile. Needs a [`LocalMute`].
-    pub mute_local: bool,
-}
-
-/// One block of sound. Blocks follow each other without gaps in real time.
-#[derive(Debug, Clone, Copy)]
-pub struct PcmBlock<'a> {
-    /// Index of the first frame since the subscription started.
-    pub frame_index: u64,
-    pub frames: usize,
-    /// Every sample is zero once converted to 16 bits.
-    pub silent: bool,
-    /// When the first frame was played, roughly.
-    pub captured: Instant,
-    /// Interleaved stereo, -1 to 1.
-    pub samples: &'a [f32],
-}
-
-fn to_i16(sample: f32) -> i16 {
-    (sample * 32767.0).round() as i16 // the cast saturates
-}
-
-impl PcmBlock<'_> {
-    /// Appends the block as signed 16-bit little-endian samples.
-    pub fn write_s16le(&self, out: &mut Vec<u8>) {
-        out.extend(self.samples.iter().flat_map(|s| to_i16(*s).to_le_bytes()));
-    }
-}
-
-/// How well the capture runs, as totals since the subscription started.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct CaptureHealth {
-    /// Frames that really came from the device.
-    pub captured_frames: u64,
-    /// Frames filled in, because nothing was playing or the device was late.
-    pub silence_frames: u64,
-    /// How often sound stopped coming. Normal whenever a program stops playing.
-    pub gaps: u64,
-    /// How often sound was skipped to get back to real time.
-    pub skips: u64,
-    /// Current speed difference between the sound device and the system clock.
-    pub correction_ppm: f64,
-}
-
-impl From<Counters> for CaptureHealth {
-    fn from(c: Counters) -> Self {
-        Self {
-            captured_frames: c.captured_frames,
-            silence_frames: c.silence_frames,
-            gaps: c.gaps,
-            skips: c.skips,
-            correction_ppm: c.correction_ppm,
-        }
-    }
-}
-
-/// Silences the loudspeakers while their sound is being sent.
-///
-/// Muting the device (`IAudioEndpointVolume::SetMute`) does it, and leaves the captured sound
-/// alone with [`SoundSource::Programs`]. An implementation has to remember what the person had
-/// set, undo only its own change, and cope with a device that has disappeared. All calls come from the capture thread, which is in the multithreaded apartment.
-pub trait LocalMute: Send {
-    /// This device is being captured and should be silent. Called again for every new device,
-    /// always after `release` for the one before.
-    fn engage(&mut self, device: &IMMDevice);
-    /// Puts the device back as it was. Also called when the capture ends.
-    fn release(&mut self);
-}
-
-type Sink = Box<dyn FnMut(PcmBlock<'_>) + Send>;
-
-struct Consumer {
-    id: u64,
-    mute_local: bool,
-    timeline: Timeline,
-    sink: Sink,
-    control: Arc<Control>,
-}
-
-#[derive(Default)]
-struct Control {
-    paused: AtomicBool,
-    health: Mutex<CaptureHealth>,
-}
-
 enum Command {
     Add(Box<Consumer>),
-    Remove(u64),
     Reopen,
     End,
 }
@@ -138,7 +45,7 @@ enum Status {
 struct Shared {
     commands: Sender<Command>,
     wake: Event,
-    /// The default device may be another one now.
+    /// A device came or went, or another one is the default now.
     device_changed: AtomicBool,
     status: Mutex<Status>,
     status_changed: Condvar,
@@ -160,12 +67,11 @@ impl Shared {
 pub struct SystemAudio {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    next_id: AtomicU64,
 }
 
 impl SystemAudio {
     /// `mute` carries out [`PcmSpec::mute_local`]. Without it, that wish is ignored.
-    pub fn new(source: SoundSource, mute: Option<Box<dyn LocalMute>>) -> Result<Self, AudioError> {
+    pub fn new(source: SoundSource, mute: Option<LocalMute>) -> Result<Self, AudioError> {
         let (commands, inbox) = unbounded();
         let shared = Arc::new(Shared {
             commands,
@@ -183,38 +89,6 @@ impl SystemAudio {
         Ok(Self {
             shared,
             thread: Some(thread),
-            next_id: AtomicU64::new(0),
-        })
-    }
-
-    /// Delivers blocks to `sink` until the subscription is dropped, as silence when there is
-    /// nothing else. `sink` runs on the capture thread and has to return within a few milliseconds.
-    pub fn subscribe(
-        &self,
-        spec: PcmSpec,
-        sink: impl FnMut(PcmBlock<'_>) + Send + 'static,
-    ) -> Result<Subscription, AudioError> {
-        if !(8_000..=192_000).contains(&spec.sample_rate) {
-            return Err(AudioError::Parameters("the sample rate is out of range"));
-        }
-        if spec.block_frames == 0 || spec.block_frames > spec.sample_rate as usize {
-            return Err(AudioError::Parameters(
-                "a block needs between one frame and one second",
-            ));
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let control = Arc::new(Control::default());
-        self.shared.send(Command::Add(Box::new(Consumer {
-            id,
-            mute_local: spec.mute_local,
-            timeline: Timeline::new(spec.sample_rate, spec.block_frames, Instant::now()),
-            sink: Box::new(sink),
-            control: control.clone(),
-        })));
-        Ok(Subscription {
-            shared: self.shared.clone(),
-            id,
-            control,
         })
     }
 
@@ -256,27 +130,11 @@ impl Drop for SystemAudio {
     }
 }
 
-/// Keeps the blocks coming. The sink may run one last time while this is being dropped.
-pub struct Subscription {
-    shared: Arc<Shared>,
-    id: u64,
-    control: Arc<Control>,
-}
-
-impl Subscription {
-    /// While paused, blocks go on as silence.
-    pub fn set_paused(&self, paused: bool) {
-        self.control.paused.store(paused, Ordering::Relaxed);
-    }
-
-    pub fn health(&self) -> CaptureHealth {
-        *self.control.health.lock()
-    }
-}
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        self.shared.send(Command::Remove(self.id));
+impl PcmSource for SystemAudio {
+    fn subscribe(&self, spec: PcmSpec, sink: PcmSink) -> Result<Subscription, AudioError> {
+        let (consumer, subscription) = Consumer::new(spec, PROGRAMS_RATE, sink)?;
+        self.shared.send(Command::Add(Box::new(consumer)));
+        Ok(subscription)
     }
 }
 
@@ -293,8 +151,10 @@ impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
         Ok(())
     }
 
-    // A device that disappears also fails the next read, and the default changes with it.
+    // A device that disappears also fails the next read. One that returns may still be muted.
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> WinResult<()> {
+        self.0.device_changed.store(true, Ordering::Release);
+        self.0.wake.set();
         Ok(())
     }
 
@@ -311,25 +171,6 @@ impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
     }
 }
 
-/// Membership of this thread in the multithreaded apartment.
-struct Apartment(bool);
-
-impl Apartment {
-    fn enter() -> Self {
-        // SAFETY: plain call, paired with the one in `drop`.
-        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: see above. The owner makes sure that its COM objects are gone.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 type Opened = Result<Endpoint, AudioError>;
 
 struct Worker {
@@ -337,11 +178,16 @@ struct Worker {
     inbox: Receiver<Command>,
     timer: Timer,
     source: SoundSource,
-    mute: Option<Box<dyn LocalMute>>,
-    muting: bool,
-    consumers: Vec<Consumer>,
+    mute: Option<LocalMute>,
+    consumers: Consumers,
     endpoint: Option<Endpoint>,
     opening: Option<Receiver<Opened>>,
+    /// The last try to open the device failed.
+    failed: bool,
+    /// When to look at the devices again after a change.
+    check_at: Option<Instant>,
+    /// Another device may be the default now. Waits while one is being opened.
+    follow: bool,
     /// Earliest time to open the device when it is not open.
     open_at: Instant,
     retry: Duration,
@@ -353,7 +199,7 @@ impl Worker {
         inbox: Receiver<Command>,
         timer: Timer,
         source: SoundSource,
-        mute: Option<Box<dyn LocalMute>>,
+        mute: Option<LocalMute>,
     ) -> Self {
         Self {
             shared,
@@ -361,10 +207,12 @@ impl Worker {
             timer,
             source,
             mute,
-            muting: false,
-            consumers: Vec::new(),
+            consumers: Consumers::default(),
             endpoint: None,
             opening: None,
+            failed: false,
+            check_at: None,
+            follow: false,
             open_at: Instant::now(),
             retry: RETRY_FIRST,
         }
@@ -372,19 +220,17 @@ impl Worker {
 
     fn run(mut self) {
         let _apartment = Apartment::enter();
-        let mut task = 0;
-        // Better scheduling under load. The thread works without it, too.
-        // SAFETY: plain call. Windows takes the setting back when the thread ends.
-        let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) };
+        prioritize();
         if let Err(err) = self.serve() {
             tracing::error!(%err, "computer sound is not available");
             self.shared.set_status(Status::Failed(err.into()));
             // The consumers get their silence nevertheless.
             while self.wait_and_obey() {
-                self.deliver(&[], 0);
+                self.consumers.deliver(&[], 0, Instant::now());
             }
         }
         self.close();
+        self.mute = None; // which unmutes
     }
 
     fn serve(&mut self) -> WinResult<()> {
@@ -393,24 +239,32 @@ impl Worker {
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
         let watcher: IMMNotificationClient = DeviceWatcher(self.shared.clone()).into();
         unsafe { devices.RegisterEndpointNotificationCallback(&watcher)? };
-        let mut check_at = None;
         let mut samples = Vec::new();
+        self.update_mute(); // a crash may have left something muted
         while self.wait_and_obey() {
+            let now = Instant::now();
+            if self.shared.device_changed.swap(false, Ordering::AcqRel) {
+                self.check_at = Some(now + SETTLE);
+            }
+            if self.check_at.is_some_and(|at| now >= at) {
+                self.check_at = None;
+                self.follow = true;
+                if let Some(mute) = &mut self.mute {
+                    mute.look_again();
+                }
+            }
             if self.consumers.is_empty() {
+                self.follow = false; // the next one opens the default anyway
                 if self.endpoint.is_some() || self.opening.is_some() {
                     self.close();
                     self.shared.set_status(Status::Idle);
                 }
+                self.update_mute();
                 continue;
-            }
-            let now = Instant::now();
-            if self.shared.device_changed.swap(false, Ordering::AcqRel) {
-                check_at = Some(now + SETTLE);
             }
             self.finish_opening();
             if self.opening.is_none() {
-                if check_at.is_some_and(|at| now >= at) {
-                    check_at = None;
+                if std::mem::take(&mut self.follow) {
                     self.follow_default(&devices);
                 }
                 if self.endpoint.is_none() && now >= self.open_at {
@@ -427,7 +281,7 @@ impl Worker {
                     self.open_at = now + SETTLE;
                 }
             }
-            self.deliver(&samples, rate);
+            self.consumers.deliver(&samples, rate, now);
             self.update_mute();
         }
         // SAFETY: see above.
@@ -437,7 +291,8 @@ impl Worker {
 
     /// False when the thread should end.
     fn wait_and_obey(&mut self) -> bool {
-        let deadline = (!self.consumers.is_empty()).then(|| Instant::now() + POLL);
+        let tick = (!self.consumers.is_empty()).then(|| Instant::now() + POLL);
+        let deadline = tick.into_iter().chain(self.check_at).min();
         wait(&self.shared.wake, &self.timer, deadline);
         while let Ok(command) = self.inbox.try_recv() {
             match command {
@@ -445,9 +300,8 @@ impl Worker {
                     if self.consumers.is_empty() {
                         self.open_soon();
                     }
-                    self.consumers.push(*consumer);
+                    self.consumers.add(*consumer);
                 }
-                Command::Remove(id) => self.consumers.retain(|c| c.id != id),
                 Command::Reopen => {
                     self.close();
                     self.open_soon();
@@ -455,12 +309,14 @@ impl Worker {
                 Command::End => return false,
             }
         }
+        self.consumers.tidy();
         true
     }
 
     fn open_soon(&mut self) {
         self.open_at = Instant::now();
         self.retry = RETRY_FIRST;
+        self.failed = false;
     }
 
     /// Opening takes 0.3 s the first time and seconds for some Bluetooth devices. The consumers
@@ -505,6 +361,7 @@ impl Worker {
                     .set_status(Status::Running(endpoint.format.clone()));
                 self.endpoint = Some(endpoint);
                 self.retry = RETRY_FIRST;
+                self.failed = false;
             }
             Err(err) => self.open_failed(err),
         }
@@ -513,18 +370,16 @@ impl Worker {
     fn open_failed(&mut self, err: AudioError) {
         tracing::warn!(%err, "computer sound cannot be captured now");
         self.shared.set_status(Status::Failed(err));
+        self.failed = true;
         self.open_at = Instant::now() + self.retry;
         self.retry = (self.retry * 2).min(RETRY_LAST);
     }
 
     fn close(&mut self) {
         if self.endpoint.take().is_some() {
-            self.consumers
-                .iter_mut()
-                .for_each(|c| c.timeline.interrupt());
+            self.consumers.interrupt();
         }
         self.opening = None;
-        self.update_mute();
     }
 
     /// A loopback stays on the device it was opened on, so it has to move with the default.
@@ -537,45 +392,26 @@ impl Worker {
         }
     }
 
-    fn deliver(&mut self, samples: &[f32], rate: u32) {
-        let now = Instant::now();
-        for consumer in &mut self.consumers {
-            let Consumer {
-                timeline,
-                sink,
-                control,
-                ..
-            } = consumer;
-            timeline.paused = control.paused.load(Ordering::Relaxed);
-            timeline.push(samples, rate, now);
-            timeline.deliver(now, |block| {
-                sink(PcmBlock {
-                    frame_index: block.frame_index,
-                    frames: block.samples.len() / 2,
-                    silent: block.samples.iter().all(|s| to_i16(*s) == 0),
-                    captured: block.captured,
-                    samples: block.samples,
-                });
-            });
-            *control.health.lock() = timeline.counters.into();
-        }
-    }
-
     fn update_mute(&mut self) {
         let Some(mute) = &mut self.mute else { return };
-        let wanted = self.consumers.iter().any(|c| c.mute_local);
-        match &self.endpoint {
-            Some(endpoint) if wanted => {
-                if !std::mem::replace(&mut self.muting, true) {
-                    mute.engage(&endpoint.device);
-                }
-            }
-            _ => {
-                if std::mem::take(&mut self.muting) {
-                    mute.release();
-                }
-            }
+        let captured = self.endpoint.as_ref();
+        let captured = captured.map(|e| (e.id.as_str(), e.before_mute));
+        if let Some(device) = to_silence(self.consumers.want_mute(), captured, self.failed) {
+            mute.silence(device);
         }
+    }
+}
+
+/// The device that should be silent, given the one that is being captured and whether its sound
+/// is taken before its mute switch. The outer None leaves everything as it is.
+fn to_silence(wanted: bool, captured: Option<(&str, bool)>, failed: bool) -> Option<Option<&str>> {
+    match captured {
+        _ if !wanted => Some(None),
+        // Muted, it would send silence as well.
+        Some((device, before_mute)) => Some(before_mute.then_some(device)),
+        None if failed => Some(None),
+        // Being opened, perhaps again: no moment of noise in between.
+        None => None,
     }
 }
 
@@ -584,42 +420,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_to_sixteen_bits() {
-        let samples = [0.0, 1.0, -1.0, 2.0, 0.00001, -0.5];
-        let block = PcmBlock {
-            frame_index: 0,
-            frames: 3,
-            silent: false,
-            captured: Instant::now(),
-            samples: &samples,
-        };
-        let mut out = Vec::new();
-        block.write_s16le(&mut out);
-        let values: Vec<i16> = out
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        assert_eq!(values, [0, 32767, -32767, 32767, 0, -16384]);
-    }
-
-    #[test]
-    fn refuses_senseless_parameters() {
-        let audio = SystemAudio::new(SoundSource::Device, None).unwrap();
-        for (sample_rate, block_frames) in [(0, 960), (48000, 0), (48000, 48001)] {
-            assert!(
-                audio
-                    .subscribe(
-                        PcmSpec {
-                            sample_rate,
-                            block_frames,
-                            mute_local: false
-                        },
-                        |_| {}
-                    )
-                    .is_err()
-            );
-        }
+    fn silences_only_what_is_still_heard() {
+        let programs = Some(("a", true));
+        assert_eq!(to_silence(true, programs, false), Some(Some("a")));
+        assert_eq!(to_silence(false, programs, false), Some(None));
+        assert_eq!(to_silence(true, Some(("a", false)), false), Some(None));
+        assert_eq!(to_silence(true, None, false), None);
+        assert_eq!(to_silence(true, None, true), Some(None));
     }
 }

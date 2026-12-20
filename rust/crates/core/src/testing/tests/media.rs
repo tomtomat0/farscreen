@@ -158,7 +158,7 @@ async fn drivers_find_pair_and_connect() {
         txt: [("id".into(), "tv".into())].into(),
     };
     assert_eq!(driver.draft_from_mdns(&service, None).unwrap().id, "tv");
-    assert_eq!(driver.id_from_mdns("_x._tcp", "TV"), None);
+    assert_eq!(driver.id_from_mdns("_x._tcp.local", "TV"), None);
     assert!(driver.ssdp_targets().is_empty());
     let draft = receiver_draft("tv", ReceiverFamily::Cast);
     cast.probed.borrow_mut().push(draft);

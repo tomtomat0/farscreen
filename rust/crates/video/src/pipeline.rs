@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use crate::capture::{Capture, CaptureTarget};
 use crate::catalog::{self, EncoderInfo};
@@ -17,6 +18,7 @@ use crate::d3d::{Adapter, AdapterId, Device, adapter_of, adapters};
 use crate::encoder::{Profile, RateControl};
 use crate::error::{Result, VideoError};
 use crate::faults::Faults;
+use crate::feed::FrameFeed;
 use crate::h264::{StreamConfig, annex_b_to_avcc};
 use crate::mf::Runtime;
 use crate::outlet::Outlet;
@@ -44,8 +46,8 @@ pub struct VideoParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum EncoderChoice {
     /// The graphics card that shows the source, then other ones, then software. After a failure
-    /// the next one takes over, and a graphics card that has worked before gets its place back
-    /// when it works again.
+    /// the next one takes over, and a graphics card gets its place back when it works again,
+    /// also one that failed at the start.
     #[default]
     Auto,
     Software,
@@ -53,10 +55,39 @@ pub enum EncoderChoice {
     Named(String),
 }
 
+/// Where the pictures of a pipeline come from.
+#[derive(Debug, Clone)]
+pub enum PipelineSource {
+    Capture(CaptureTarget),
+    /// Pictures that a producer makes, at its own pace.
+    Frames(FrameFeed),
+}
+
+impl From<CaptureTarget> for PipelineSource {
+    fn from(target: CaptureTarget) -> Self {
+        Self::Capture(target)
+    }
+}
+
+impl From<FrameFeed> for PipelineSource {
+    fn from(feed: FrameFeed) -> Self {
+        Self::Frames(feed)
+    }
+}
+
+impl PipelineSource {
+    pub(crate) fn target(&self) -> Option<CaptureTarget> {
+        match self {
+            Self::Capture(target) => Some(*target),
+            Self::Frames(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PipelineSpec {
     /// None shows black until [`Pipeline::set_source`].
-    pub source: Option<CaptureTarget>,
+    pub source: Option<PipelineSource>,
     pub video: VideoParams,
     pub pacing: Pacing,
     pub profile: Profile,
@@ -69,10 +100,13 @@ pub struct PipelineSpec {
 /// One encoded picture.
 #[derive(Debug, Clone)]
 pub struct AccessUnit {
-    /// When the picture was sent to the encoder; strictly increasing and steady, also for
-    /// repeats. This is the presentation time, and `captureMs` of the Electron version.
+    /// The presentation time, and `captureMs` of the Electron version; strictly increasing and
+    /// steady, also for repeats. For a capture it is when the picture was sent to the encoder. A
+    /// fed picture keeps the time it was given, unless that is not later than the one before:
+    /// then time goes on from there, at half speed until it has caught up.
     pub time: Timestamp,
-    /// When Windows drew the picture. Stays the same while a still picture is repeated.
+    /// When Windows drew the picture, or the time a fed picture was given. Stays the same while a
+    /// still picture is repeated.
     pub picture_time: Timestamp,
     pub encoded: Timestamp,
     pub key: bool,
@@ -148,7 +182,10 @@ pub(crate) type Sink = Arc<Outlet<VideoEvent>>;
 /// Hands out pipelines and lets them share graphics devices and captures. Cheap to clone.
 ///
 /// The encoder of a stopped pipeline stays open for ten seconds, so that the next start takes a
-/// fraction of the time. After that nothing is left but a list of the encoders.
+/// fraction of the time. After that the engine holds nothing but a list of the encoders. The
+/// process keeps more: graphics drivers stay loaded, and Intel's leaks about three handles per
+/// encoder. Measured on a laptop with Intel and NVIDIA graphics: 128 MB private working set right
+/// after a stop, 47 MB after 13 s, 9.5 MB after 45 s, against 1 MB before the first pipeline.
 #[derive(Clone, Default)]
 pub struct VideoEngine {
     shared: Arc<Shared>,
@@ -161,10 +198,34 @@ struct Shared {
     faults: Faults,
 }
 
+/// One open thing per key. Opening it can take long or never end inside a driver, so each has a
+/// lock of its own, and the lock of the whole pool is held only to find that.
 #[derive(Default)]
 struct Pool {
-    devices: HashMap<AdapterId, Weak<Device>>,
-    captures: HashMap<(AdapterId, CaptureTarget), Weak<Capture>>,
+    devices: HashMap<AdapterId, Cell<Device>>,
+    captures: HashMap<(AdapterId, CaptureTarget), Cell<Capture>>,
+}
+
+type Cell<T> = Arc<Mutex<Weak<T>>>;
+
+/// Finds the cell of `key`, and forgets those that are neither used nor open.
+fn cell<K: Eq + std::hash::Hash + Copy, T>(cells: &mut HashMap<K, Cell<T>>, key: K) -> Cell<T> {
+    let idle = |cell: &Cell<T>| {
+        Arc::strong_count(cell) == 1 && cell.try_lock().is_some_and(|open| open.strong_count() == 0)
+    };
+    cells.retain(|other, cell| *other == key || !idle(cell));
+    Arc::clone(cells.entry(key).or_default())
+}
+
+/// The graphics device that a pipeline without a capture uses first. A producer that decodes on
+/// it saves a trip through ordinary memory for every picture, see
+/// [`CardPicture`](crate::CardPicture). It stays open while this exists, also in standby.
+pub struct GraphicsDevice(pub(crate) Arc<Device>);
+
+impl GraphicsDevice {
+    pub fn d3d11(&self) -> &ID3D11Device {
+        &self.0.d3d
+    }
 }
 
 impl VideoEngine {
@@ -183,10 +244,22 @@ impl VideoEngine {
         Ok(catalog::encoders(&adapters, home))
     }
 
-    /// Closes the encoder that a stopped pipeline may have left for the next one. For standby;
-    /// [`Pipeline::suspend`] does it too.
-    pub fn release_idle(&self) {
-        self.shared.warm.clear();
+    /// Closes the encoder that a stopped pipeline may have left for the next one, and waits up to
+    /// `wait` until that and whatever stopped pipelines still close is done. Returns whether it
+    /// is. For standby; [`Pipeline::suspend`] does it too.
+    pub fn release_idle(&self, wait: Duration) -> bool {
+        self.shared.warm.clear(wait)
+    }
+
+    /// See [`GraphicsDevice`]. Blocks while Windows opens the device, which can take half a
+    /// second when the graphics card sleeps.
+    pub fn graphics_device(&self) -> Result<GraphicsDevice> {
+        crate::mf::start_com()?;
+        let adapters = adapters()?;
+        let adapter = adapter_of(None, &adapters).ok_or_else(|| {
+            VideoError::NoEncoder("this computer has no graphics card that Windows can use".into())
+        })?;
+        self.device(adapter).map(GraphicsDevice)
     }
 
     /// Returns at once; progress and problems arrive in `sink`. The callback runs on the
@@ -203,7 +276,7 @@ impl VideoEngine {
         let signal = Arc::new(Signal::new()?);
         let counters = Arc::new(Counters::default());
         let sink = Arc::new(Outlet::new(Box::new(sink)));
-        let (running, ended) = crossbeam_channel::bounded(0);
+        let (running, ended) = crossbeam_channel::bounded::<()>(0);
         let worker = Worker::new(
             self.clone(),
             spec,
@@ -222,6 +295,7 @@ impl VideoEngine {
             })
             .map_err(|err| VideoError::Thread(err.to_string()))?;
         Ok(Pipeline {
+            engine: self.clone(),
             commands,
             signal,
             counters,
@@ -239,25 +313,26 @@ impl VideoEngine {
         &self.shared.faults
     }
 
-    /// A graphics device, a capture or an encoder is still open.
+    /// A graphics device, a capture or an encoder is still open, or being opened or closed.
     #[cfg(test)]
     pub(crate) fn holds_anything(&self) -> bool {
+        fn open<T>(cell: &Cell<T>) -> bool {
+            cell.try_lock().is_none_or(|open| open.strong_count() > 0)
+        }
         let pool = self.shared.pool.lock();
-        pool.devices
-            .values()
-            .any(|device| device.strong_count() > 0)
-            || pool.captures.values().any(|share| share.strong_count() > 0)
+        pool.devices.values().any(open)
+            || pool.captures.values().any(open)
+            || !self.shared.warm.is_empty()
     }
 
     pub(crate) fn device(&self, adapter: &Adapter) -> Result<Arc<Device>> {
-        let mut pool = self.shared.pool.lock();
-        let open = pool.devices.get(&adapter.id).and_then(Weak::upgrade);
-        if let Some(device) = open.filter(|device| !device.is_lost()) {
+        let cell = cell(&mut self.shared.pool.lock().devices, adapter.id);
+        let mut open = cell.lock();
+        if let Some(device) = open.upgrade().filter(|device| !device.is_lost()) {
             return Ok(device);
         }
         let device = Arc::new(Device::open(adapter)?);
-        pool.devices.retain(|_, device| device.strong_count() > 0);
-        pool.devices.insert(adapter.id, Arc::downgrade(&device));
+        *open = Arc::downgrade(&device);
         Ok(device)
     }
 
@@ -266,25 +341,37 @@ impl VideoEngine {
         device: &Arc<Device>,
         target: CaptureTarget,
     ) -> Result<Arc<Capture>> {
-        let mut pool = self.shared.pool.lock();
         let key = (device.adapter, target);
-        let running = pool.captures.get(&key).and_then(Weak::upgrade);
-        if let Some(capture) = running
+        let cell = cell(&mut self.shared.pool.lock().captures, key);
+        let mut open = cell.lock();
+        if let Some(capture) = open.upgrade()
             && !capture.is_closed()
             && capture.is_on(device)
         {
             return Ok(capture);
         }
         let capture = Capture::start(Arc::clone(device), target)?;
-        pool.captures
-            .retain(|_, capture| capture.strong_count() > 0);
-        pool.captures.insert(key, Arc::downgrade(&capture));
+        *open = Arc::downgrade(&capture);
         Ok(capture)
+    }
+
+    /// Captures of `target` that run now. Skips one that is just being started.
+    pub(crate) fn running_captures(&self, target: CaptureTarget) -> Vec<Arc<Capture>> {
+        let pool = self.shared.pool.lock();
+        let cells = pool
+            .captures
+            .iter()
+            .filter(|((_, other), _)| *other == target);
+        let cells: Vec<Cell<Capture>> = cells.map(|(_, cell)| Arc::clone(cell)).collect();
+        drop(pool);
+        let open = cells.iter().filter_map(|cell| cell.try_lock()?.upgrade());
+        open.filter(|capture| !capture.is_closed()).collect()
     }
 }
 
 /// A running pipeline. Dropping it stops it.
 pub struct Pipeline {
+    engine: VideoEngine,
     commands: Sender<Command>,
     signal: Arc<Signal>,
     counters: Arc<Counters>,
@@ -295,8 +382,8 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    /// Switches to another screen or window without a break in the stream.
-    pub fn set_source(&self, source: Option<CaptureTarget>) {
+    /// Switches to another screen, window or feed without a break in the stream.
+    pub fn set_source(&self, source: Option<PipelineSource>) {
         self.send(Command::Source(source));
     }
 
@@ -316,10 +403,16 @@ impl Pipeline {
     /// until [`Pipeline::resume`]. Waits up to `wait` for that to be done and returns whether it
     /// is. Windows gives programs about two seconds. All other settings can still be changed, and
     /// take effect after resuming.
+    ///
+    /// A [`FrameFeed`] keeps its newest picture, taken off the graphics card.
     pub fn suspend(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
         let (working, released) = crossbeam_channel::bounded(0);
         self.send(Command::Suspend(working));
-        released.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected)
+        let done = released.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected);
+        // Also what the pipeline left to close, such as an attempt to return to the card.
+        let rest = until.saturating_duration_since(Instant::now());
+        self.engine.release_idle(rest) && done
     }
 
     /// Goes on after [`Pipeline::suspend`], with a key frame.

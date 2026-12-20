@@ -85,6 +85,16 @@ impl Timeline {
         }
     }
 
+    /// Starts now, ready for sound at `input_rate`. Building the filter takes a few milliseconds,
+    /// which the thread that delivers should not have to spend.
+    pub fn start(input_rate: u32, rate: u32, block: usize) -> Self {
+        let resampler = Resampler::new(input_rate, rate);
+        Self {
+            resampler: Some((input_rate, resampler)),
+            ..Self::new(rate, block, Instant::now())
+        }
+    }
+
     fn frames(&self, time: Duration) -> i64 {
         (time.as_nanos() * u128::from(self.rate) / 1_000_000_000) as i64
     }
@@ -166,6 +176,12 @@ impl Timeline {
 
     /// The device was closed, so what comes next does not continue what came before.
     pub fn interrupt(&mut self) {
+        self.dry = true;
+    }
+
+    /// Like `interrupt`, and what is waiting is not wanted any more.
+    pub fn flush(&mut self) {
+        self.queue.clear();
         self.dry = true;
     }
 

@@ -72,12 +72,17 @@ pub(crate) enum Request {
         window: WindowKind,
         page: u64,
         error: ShellError,
-        browser_gone: bool,
+        /// Number of the browser that ended as a whole.
+        browser_gone: Option<u64>,
     },
     BrowserGone {
         run: u64,
     },
     SetHotkeys(Vec<(u16, Hotkey)>),
+    Notify {
+        title: String,
+        text: String,
+    },
     Quit,
     #[cfg(feature = "testing")]
     DevTools {
@@ -245,6 +250,15 @@ impl ShellHandle {
     /// [`ShellEvent::HotkeyRefused`] when another program already uses the keys.
     pub fn set_hotkeys(&self, hotkeys: Vec<(u16, Hotkey)>) {
         self.0.push(Request::SetHotkeys(hotkeys));
+    }
+
+    /// Shows a notification without a sound. A click on it opens the panel. Whether the user wants
+    /// notifications is for the app to check. Nothing is shown while there is no tray icon.
+    pub fn notify(&self, title: impl Into<String>, text: impl Into<String>) {
+        self.0.push(Request::Notify {
+            title: title.into(),
+            text: text.into(),
+        });
     }
 
     /// Hold the guard while a system dialog is open for `window`, so that the panel does not hide

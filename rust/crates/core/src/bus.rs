@@ -226,6 +226,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "local")]
+    async fn work_that_breaks_while_it_ends_answers_with_an_error() {
+        let (bus, _) = bus();
+        bus.register(&[CommandType::MediaPause], |_, _| {
+            let guard = Lease::new(|| panic!("boom"));
+            Box::pin(async move {
+                let _guard = guard;
+                Ok(())
+            })
+        });
+        let result = bus.execute(PAUSE, CommandOrigin::Panel).await;
+        assert_eq!(result, CommandResult::failed(ErrorCode::Internal, BROKEN));
+    }
+
+    #[tokio::test(flavor = "local")]
+    async fn a_handler_may_use_the_bus() {
+        let (bus, _) = bus();
+        let me = Rc::downgrade(&bus);
+        bus.register(&[CommandType::AppQuit], move |_, _| {
+            let bus = me.upgrade().unwrap();
+            bus.register(&[CommandType::MediaPause], fine);
+            let refusal = bus.refuse(CommandOrigin::ALL, "Not now.");
+            let refused = bus.execute(PAUSE, CommandOrigin::Internal);
+            drop(refusal);
+            let inner = bus.execute(PAUSE, CommandOrigin::Internal);
+            Box::pin(async move {
+                assert!(!refused.await.ok && inner.await.ok);
+                Ok(())
+            })
+        });
+        let result = bus.execute(QUIT, CommandOrigin::Panel).await;
+        assert_eq!(result, CommandResult::OK);
+    }
+
+    #[tokio::test(flavor = "local")]
     async fn commands_are_refused_while_somebody_asks_for_it() {
         use CommandOrigin::{Internal, Panel, Remote};
         let (bus, _) = bus();

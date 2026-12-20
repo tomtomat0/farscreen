@@ -73,6 +73,17 @@ impl BaseDeps {
             clock,
         }
     }
+
+    /// The name other devices see: `Settings::device_name`, or without one that of the computer.
+    /// It can change, so ask when it is needed.
+    pub fn device_name(&self) -> String {
+        let settings = self.store.settings();
+        if settings.device_name.is_empty() {
+            self.app.computer_name.clone()
+        } else {
+            settings.device_name.clone()
+        }
+    }
 }
 
 fn invalidate_on<E: Event + Clone>(events: &Events<E>, state: &Rc<StateHub>) {
@@ -92,6 +103,7 @@ pub struct AppInfo {
     pub data_dir: PathBuf,
     /// Not a release build: own data folder, port and name.
     pub dev: bool,
+    /// What is shown to others is [`BaseDeps::device_name`].
     pub computer_name: String,
 }
 

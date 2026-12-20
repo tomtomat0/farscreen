@@ -5,7 +5,7 @@ use std::any::Any;
 use std::error::Error;
 use std::future::Future;
 use std::io;
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 use tokio::runtime::{Builder, LocalOptions, LocalRuntime};
 
@@ -77,15 +77,27 @@ pub fn blocking<T: Send + 'static>(
     })
 }
 
-/// The result of `task`, or `error()` when it takes longer than `limit`. It is cancelled then.
+/// The result of `task`, or `error()` when it takes longer than `limit`. It is cancelled then; a
+/// panic while it cleans up goes to the log. A panic of the running task reaches the caller.
 pub async fn within<T>(
     limit: Duration,
     task: impl Future<Output = Result<T>>,
     error: impl FnOnce() -> FarscreenError,
 ) -> Result<T> {
-    match tokio::time::timeout(limit, task).await {
+    let mut task = Box::pin(task);
+    match tokio::time::timeout(limit, &mut task).await {
         Ok(result) => result,
-        Err(_) => Err(error()),
+        Err(_) => {
+            drop_caught("cancelled work", task);
+            Err(error())
+        }
+    }
+}
+
+/// Drops something foreign without letting a panic out.
+pub(crate) fn drop_caught(what: &str, value: impl Sized) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(value))) {
+        tracing::error!("{what} broke while it ended: {}", panic_text(&*panic));
     }
 }
 
@@ -139,6 +151,17 @@ mod tests {
         assert!(undone.get());
         let quick = within(Duration::from_secs(1), async { Ok(5) }, late).await;
         assert_eq!(quick.unwrap(), 5);
+    }
+
+    #[tokio::test(flavor = "local", start_paused = true)]
+    async fn cancelled_work_may_break_while_it_ends() {
+        let late = || FarscreenError::new(ErrorCode::Unreachable, "late");
+        let work = async {
+            let _guard = Lease::new(|| panic!("boom"));
+            std::future::pending::<Result<()>>().await
+        };
+        let error = within(Duration::from_secs(1), work, late).await;
+        assert_eq!(error.unwrap_err().message, "late");
     }
 
     #[tokio::test(flavor = "local", start_paused = true)]

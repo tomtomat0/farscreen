@@ -26,6 +26,7 @@ use windows::core::{Interface, PCWSTR, Ref, factory};
 use crate::clock::{Timestamp, ticks};
 use crate::d3d::{Device, monitor_handle, texture_size};
 use crate::error::{Context, Result, VideoError};
+use crate::feed::PixelFormat;
 use crate::geometry::Size;
 use crate::signal::Signal;
 
@@ -54,9 +55,11 @@ impl Drop for Frame {
 /// A picture on the graphics card.
 pub(crate) struct Picture {
     pub texture: ID3D11Texture2D,
+    pub format: PixelFormat,
     /// The part of the texture, from the top left, that holds the picture.
     pub size: Size,
-    /// When it was drawn, or a little later: Windows gives the time when the screen shows it.
+    /// When it was drawn, or a little later: Windows gives the time when the screen shows it. For
+    /// fed pictures it comes from the producer.
     pub time: Timestamp,
     pub arrived: Timestamp,
     /// Unique in the process, so that "have I sent this one" is a comparison.
@@ -78,6 +81,7 @@ impl Picture {
         let content = frame.0.ContentSize()?;
         Ok(Self {
             texture,
+            format: PixelFormat::Bgra,
             // While a window is being resized the two differ; only the overlap is a picture.
             size: Size::new(
                 buffer.width.min(content.Width.max(1) as u32),
@@ -91,10 +95,30 @@ impl Picture {
         })
     }
 
-    /// A copy that does not occupy one of the capture's few buffers.
+    /// In a texture of ours; `stamps` are the id, the time and the arrival.
+    pub fn fed(
+        texture: ID3D11Texture2D,
+        size: Size,
+        format: PixelFormat,
+        (id, time, arrived): (u64, Timestamp, Timestamp),
+    ) -> Self {
+        Self {
+            texture,
+            format,
+            size,
+            time,
+            arrived,
+            id,
+            blank: false,
+            _frame: None,
+        }
+    }
+
+    /// A copy of a captured picture that does not occupy one of the capture's few buffers.
     pub fn detach(&self, device: &Device) -> Result<Self> {
         Ok(Self {
             texture: device.copy_bgra(&self.texture, self.size)?,
+            format: self.format,
             size: self.size,
             time: self.time,
             arrived: self.arrived,
@@ -116,6 +140,7 @@ impl Picture {
     pub fn from_pixels(device: &Device, size: Size, pixels: &[u8]) -> Result<Self> {
         Ok(Self {
             texture: device.bgra_texture(size, Some(pixels))?,
+            format: PixelFormat::Bgra,
             size,
             time: Timestamp::now(),
             arrived: Timestamp::now(),
@@ -126,7 +151,7 @@ impl Picture {
     }
 }
 
-fn next_id() -> u64 {
+pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -252,6 +277,10 @@ impl Capture {
                 !unsafe { GetMonitorInfoW(monitor_handle(raw), &mut info) }.as_bool()
             }
         }
+    }
+
+    pub fn device(&self) -> &Arc<Device> {
+        &self.shared.device
     }
 
     pub fn is_on(&self, device: &Arc<Device>) -> bool {

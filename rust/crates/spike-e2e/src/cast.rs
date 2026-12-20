@@ -326,7 +326,7 @@ impl Cast {
             return Ok(());
         }
         let spec = PipelineSpec {
-            source: Some(self.options.source),
+            source: Some(self.options.source.into()),
             video: self.options.video,
             pacing: Pacing::Live,
             profile: Profile::ConstrainedBaseline,

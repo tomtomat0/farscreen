@@ -11,8 +11,8 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW,
-                LoadCursorW, MSG, RegisterClassExW, TranslateMessage, WNDCLASSEXW,
-                WS_EX_TOOLWINDOW, WS_POPUP,
+                LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, TranslateMessage,
+                WM_QUIT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -54,12 +54,10 @@ impl From<WindowKind> for Origin {
 
 #[derive(Debug)]
 pub enum ShellEvent {
+    /// Only comes when it changed. [`ShellHandle::panel_visible`] has the state.
     PanelVisible(bool),
     /// `remember` is false when the pin is for this run only.
-    Pinned {
-        pinned: bool,
-        remember: bool,
-    },
+    Pinned { pinned: bool, remember: bool },
     /// A window that was asked for shows its content. `cold` when its page had to be loaded first.
     Painted {
         window: WindowKind,
@@ -67,9 +65,7 @@ pub enum ShellEvent {
         cold: bool,
     },
     /// The last browser process ended, this long after its last page was closed.
-    BrowserGone {
-        after: Duration,
-    },
+    BrowserGone { after: Duration },
     /// The computer goes to sleep when this returns, at the latest after about two seconds. Captures
     /// and encoders must have stopped by then, or they spin when it wakes up.
     Suspend,
@@ -80,10 +76,7 @@ pub enum ShellEvent {
     /// A global hotkey was pressed, see [`ShellHandle::set_hotkeys`].
     Hotkey(u16),
     /// Mostly because another program uses the same keys.
-    HotkeyRefused {
-        id: u16,
-        error: ShellError,
-    },
+    HotkeyRefused { id: u16, error: ShellError },
     /// Something did not work; the shell goes on.
     Problem(ShellError),
 }
@@ -231,6 +224,11 @@ impl Shell {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                         self.0.run_missed_requests();
+                        if self.0.ending.get() {
+                            // Left behind, it would end the next loop of this thread.
+                            let _ = PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE);
+                            return Ok(());
+                        }
                     }
                 }
             }

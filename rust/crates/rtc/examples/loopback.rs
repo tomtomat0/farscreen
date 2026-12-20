@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use farscreen_rtc::audio::{PcmSpec, SoundSource, SystemAudio};
+use farscreen_rtc::audio::{PcmBlock, PcmSource, PcmSpec, SoundSource, SystemAudio};
 use parking_lot::Mutex;
 
 struct Measured {
@@ -71,7 +71,7 @@ fn main() -> Result<()> {
     };
     let shared = measured.clone();
     let start = Instant::now();
-    let subscription = audio.subscribe(spec, move |b| {
+    let sink = move |b: PcmBlock<'_>| {
         let elapsed = start.elapsed().as_secs_f64();
         let mut m = shared.lock();
         m.wrong_index += u64::from(b.frame_index != m.frames);
@@ -90,7 +90,8 @@ fn main() -> Result<()> {
             let surplus = m.recent[side].len().saturating_sub(rate as usize);
             m.recent[side].drain(..surplus);
         }
-    })?;
+    };
+    let subscription = audio.subscribe(spec, Box::new(sink))?;
     println!("format: {:?}", audio.wait_ready(Duration::from_secs(3)));
     let end = start + Duration::from_secs_f64(seconds);
     while Instant::now() < end {

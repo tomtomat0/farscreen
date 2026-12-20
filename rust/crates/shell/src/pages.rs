@@ -41,11 +41,28 @@ const PAGE_RETRY: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_secs(1);
 const WINDOW_ICON: &str = "assets/icon.ico";
 
-pub(crate) enum Browser {
+pub(crate) enum Browser<E = ICoreWebView2Environment> {
     None,
     Starting,
     /// With the number its exit event carries.
-    Ready(u64, ICoreWebView2Environment),
+    Ready(u64, E),
+}
+
+impl<E> Browser<E> {
+    /// A browser failed: the one with this number, or the one that was starting for `None`. Another
+    /// one that came after it stays. Drop the result after the borrow has ended.
+    #[must_use]
+    pub fn forget(&mut self, failed: Option<u64>) -> Self {
+        let this = match self {
+            Self::None => return Self::None,
+            Self::Starting => None,
+            Self::Ready(run, _) => Some(*run),
+        };
+        if this != failed {
+            return Self::None;
+        }
+        std::mem::replace(self, Self::None)
+    }
 }
 
 /// A browser whose pages are closed but whose processes have not all ended.
@@ -248,33 +265,32 @@ impl Inner {
         let Some(page) = self.pages[kind as usize].take() else {
             return;
         };
+        // All notes come before the calls below: those may handle a message that opens the window
+        // again, and what it notes must stay.
         self.handle.0.windows[kind as usize].store(0, SeqCst);
-        let was_visible = page.visible.replace(false);
+        page.visible.set(false);
+        if kind == WindowKind::Panel {
+            self.stop_linger();
+            self.handle.0.panel_visible.store(false, SeqCst);
+            self.handle.0.panel_active.store(false, SeqCst);
+        }
+        if !self.quitting.get() {
+            // The page can no longer say that it stopped showing the pairing code: code entry must
+            // not stay open for it.
+            self.handler.command(
+                kind.into(),
+                json!({ "type": "remote.setCodeEntryOpen", "open": false }),
+                Reply::ignored(),
+            );
+            self.tell_panel_visible();
+        }
         // SAFETY: hides our own window.
         let _ = unsafe { ShowWindow(page.hwnd, SW_HIDE) };
         // A caller may still hold the page, so do not wait for its drop.
         if let Some(view) = page.view.take() {
             self.close_view(view, page);
         }
-        if kind == WindowKind::Panel {
-            self.stop_linger();
-            self.handle.0.panel_visible.store(false, SeqCst);
-            self.handle.0.panel_active.store(false, SeqCst);
-        }
         self.release_browser();
-        if self.quitting.get() {
-            return;
-        }
-        // The page can no longer say that it stopped showing the pairing code: code entry must not
-        // stay open for it.
-        self.handler.command(
-            kind.into(),
-            json!({ "type": "remote.setCodeEntryOpen", "open": false }),
-            Reply::ignored(),
-        );
-        if was_visible && kind == WindowKind::Panel {
-            self.handler.event(ShellEvent::PanelVisible(false));
-        }
     }
 
     // -- browser --------------------------------------------------------------------------------
@@ -289,12 +305,12 @@ impl Inner {
         if waiting.is_empty() {
             return;
         }
-        let environment = match &*self.browser.borrow() {
+        let ready = match &*self.browser.borrow() {
             Browser::Starting => return,
             Browser::None => None,
-            Browser::Ready(_, environment) => Some(environment.clone()),
+            Browser::Ready(run, environment) => Some((*run, environment.clone())),
         };
-        let Some(environment) = environment else {
+        let Some((run, environment)) = ready else {
             return self.start_browser();
         };
         for page in waiting {
@@ -302,15 +318,17 @@ impl Inner {
             let same = environment.clone();
             // Holds the window too, also when it is closed meanwhile: without a parent WebView2 gives
             // up at once and leaves the browser it has just launched behind, suspended.
-            let (awaited, hwnd) = (self.awaited.clone(), page.hwnd);
-            let asked = webview::create_controller(&environment, hwnd, move |result| {
+            let (awaited, parent) = (self.awaited.clone(), page.clone());
+            let asked = webview::create_controller(&environment, page.hwnd, move |result| {
                 if let Some(shell) = current() {
-                    shell.view_created(page, &same, result);
+                    shell.view_created(parent, run, &same, result);
                 }
                 drop(awaited);
             });
             if let Err(e) = asked {
-                return self.views_failed(ShellError::WebView(e));
+                self.view_failed(&page, run, ShellError::WebView(e));
+                // The pages after this one wait for the timer, also when this one has given up.
+                return self.set_timer(TIMER_PAGES, PAGE_RETRY);
             }
         }
     }
@@ -326,7 +344,7 @@ impl Inner {
                 drop(awaited);
             });
         if let Err(e) = started {
-            self.views_failed(e);
+            self.start_failed(e);
         }
     }
 
@@ -351,27 +369,27 @@ impl Inner {
                 self.browser.replace(Browser::Ready(run, environment));
                 self.start_views();
             }
-            Err(e) => self.views_failed(ShellError::WebView(e)),
+            Err(e) => self.start_failed(ShellError::WebView(e)),
         }
     }
 
     fn view_created(
         self: &Rc<Self>,
         page: Rc<Page>,
+        run: u64,
         environment: &ICoreWebView2Environment,
         result: WinResult<Controller>,
     ) {
         page.starting.set(false);
         page.started.set(Some(Instant::now()));
-        let open = self.page(page.kind).is_some_and(|p| p.id == page.id);
-        if !open || page.view().is_some() {
-            // The window was closed while its page was being created, or got one from a second try.
+        if !self.is_open(&page) {
+            // The window was closed while its page was being created.
             if let Ok(controller) = result {
                 self.close_view(controller, page);
             }
             return;
         }
-        match result.and_then(|controller| self.set_up_view(&page, environment, controller)) {
+        match result.and_then(|controller| self.set_up_view(&page, run, environment, controller)) {
             Ok(view) => {
                 page.view.replace(Some(view.clone()));
                 // The focus came while there was no page to take it.
@@ -380,7 +398,7 @@ impl Inner {
                     view.focus();
                 }
             }
-            Err(e) => self.views_failed(ShellError::WebView(e)),
+            Err(e) => self.view_failed(&page, run, ShellError::WebView(e)),
         }
     }
 
@@ -402,6 +420,7 @@ impl Inner {
     fn set_up_view(
         &self,
         page: &Page,
+        run: u64,
         environment: &ICoreWebView2Environment,
         controller: Controller,
     ) -> WinResult<Rc<WebView>> {
@@ -421,7 +440,7 @@ impl Inner {
                     window,
                     page: id,
                     error: ShellError::PageStopped(kind),
-                    browser_gone,
+                    browser_gone: browser_gone.then_some(run),
                 });
             }
             PageEvent::NotLoaded { status } => {
@@ -429,7 +448,7 @@ impl Inner {
                     window,
                     page: id,
                     error: ShellError::PageNotLoaded(status),
-                    browser_gone: false,
+                    browser_gone: None,
                 });
             }
         };
@@ -454,24 +473,34 @@ impl Inner {
         Ok(Rc::new(view))
     }
 
-    /// Tries once more with a new browser, for example when the last one was just shutting down.
-    fn views_failed(self: &Rc<Self>, error: ShellError) {
-        self.browser.replace(Browser::None);
+    /// The browser did not start, so no window that waits for it gets a page.
+    fn start_failed(self: &Rc<Self>, error: ShellError) {
+        let failed = self.browser.borrow_mut().forget(None);
+        drop(failed);
         let waiting: Vec<_> = self
             .open_pages()
             .into_iter()
-            .filter(|p| p.view().is_none())
+            .filter(|p| p.view().is_none() && !p.starting.get())
             .collect();
-        if waiting.iter().any(|p| p.failed_before.get()) {
+        self.try_again(&waiting, error);
+    }
+
+    fn view_failed(self: &Rc<Self>, page: &Rc<Page>, run: u64, error: ShellError) {
+        page.starting.set(false);
+        let failed = self.browser.borrow_mut().forget(Some(run));
+        drop(failed);
+        self.try_again(std::slice::from_ref(page), error);
+    }
+
+    /// Once more with a new browser, for example when the last one was just shutting down.
+    fn try_again(self: &Rc<Self>, pages: &[Rc<Page>], error: ShellError) {
+        if pages.iter().any(|p| p.failed_before.get()) {
             self.problem(error);
-            waiting.iter().for_each(|p| self.close_page(p.kind));
+            pages.iter().for_each(|p| self.close_page(p.kind));
             return;
         }
         tracing::warn!(%error, "a page could not be created, trying again");
-        for page in waiting {
-            page.failed_before.set(true);
-            page.starting.set(false);
-        }
+        pages.iter().for_each(|p| p.failed_before.set(true));
         self.set_timer(TIMER_PAGES, PAGE_RETRY);
     }
 
@@ -536,5 +565,25 @@ impl Inner {
             }
             Err(e) => tracing::warn!(%e, "ignored a message from a page"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Browser;
+
+    #[test]
+    fn a_late_failure_does_not_take_the_next_browser() {
+        let mut browser = Browser::Ready(2, ());
+        for other in [Some(1), None] {
+            assert!(matches!(browser.forget(other), Browser::None));
+        }
+        assert!(matches!(browser, Browser::Ready(2, ())));
+        assert!(matches!(browser.forget(Some(2)), Browser::Ready(2, ())));
+        assert!(matches!(browser, Browser::None));
+        browser = Browser::Starting;
+        assert!(matches!(browser.forget(Some(2)), Browser::None));
+        assert!(matches!(browser.forget(None), Browser::Starting));
+        assert!(matches!(browser, Browser::None));
     }
 }

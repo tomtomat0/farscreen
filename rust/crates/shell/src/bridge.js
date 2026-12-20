@@ -8,6 +8,9 @@
   const signals = new Set()
   const paths = new WeakMap()
   let unheard = [] // signals that arrive before the page listens
+  // The last one, for every listener that comes later: the settings start to listen after the rest of
+  // the page, when the first state is there.
+  let section
   let lastId = 0
 
   const ask = (t, body, files) =>
@@ -37,8 +40,9 @@
         for (const listener of [...states]) listener(data.v)
         break
       case 'signal':
-        if (signals.size === 0) unheard.push(data.v)
-        else for (const listener of [...signals]) listener(data.v)
+        if (data.v.type === 'section') section = data.v
+        else if (signals.size === 0) unheard.push(data.v)
+        for (const listener of [...signals]) listener(data.v)
         break
       case 'shown':
         // The second frame starts after the first one was handed to the compositor.
@@ -86,6 +90,7 @@
         const waiting = unheard
         unheard = []
         for (const signal of waiting) listener(signal)
+        if (section) listener(section)
         return off
       },
       command: command => ask('command', { command }),

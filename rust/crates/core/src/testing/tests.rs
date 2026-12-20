@@ -59,6 +59,14 @@ async fn base_services_work_together() {
     assert!(deps.state.published().get().notices.is_empty());
 }
 
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn the_device_name_follows_the_settings() {
+    let (deps, store, _) = fake_deps();
+    assert_eq!(deps.device_name(), "Study PC");
+    store.change(|s| s.device_name = "Sofa".into());
+    assert_eq!(deps.device_name(), "Sofa");
+}
+
 fn underscan(percent: f64) -> SettingsPatch {
     SettingsPatch::default().with(SettingsKey::UnderscanPercent, percent)
 }

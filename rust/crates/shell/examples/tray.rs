@@ -120,6 +120,12 @@ impl Script {
                     Err(e) => println!("{e}"),
                 }
             }
+            // `notify Title | Text`: a real notification on this desktop
+            "notify" => {
+                let (title, text) = rest.split_once('|').unwrap_or((rest, ""));
+                self.shell.notify(title.trim(), text.trim());
+            }
+            "visible" => println!("visible {}", self.shell.panel_visible()),
             "quit" => self.shell.quit(),
             "sleep" => thread::sleep(Duration::from_millis(rest.parse().unwrap_or(0))),
             // `wait painted`, `wait gone`, `wait visible` or `wait hidden`

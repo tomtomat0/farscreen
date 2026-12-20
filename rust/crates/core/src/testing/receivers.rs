@@ -170,7 +170,7 @@ impl ReceiverDriver for FakeDriver {
         self.family
     }
     fn mdns_types(&self) -> &'static [&'static str] {
-        &["_fake._tcp"]
+        &["_fake._tcp.local"]
     }
     /// Takes the id from the TXT entry `id`.
     fn draft_from_mdns(

@@ -1,4 +1,4 @@
-use crate::tasks::{panic_text, with_causes};
+use crate::tasks::{drop_caught, panic_text, with_causes};
 use crate::{Result, Task};
 use futures_util::FutureExt;
 use std::future::Future;
@@ -29,12 +29,17 @@ impl Step {
 }
 
 /// Runs the steps in order. One that fails, panics or takes too long is logged, and the next one
-/// runs. Returns the names and problems of those.
+/// runs, also when the cleanup of a cancelled step panics. Returns the names and problems of those.
+///
+/// A limit only acts while the step waits. Against one that blocks the thread there is the
+/// [`Watchdog`].
 pub async fn run_steps(steps: Vec<Step>) -> Vec<(&'static str, String)> {
     let mut problems = Vec::new();
     for Step { name, limit, run } in steps {
         let started = tokio::time::Instant::now();
-        let outcome = tokio::time::timeout(limit, AssertUnwindSafe(run).catch_unwind()).await;
+        let mut run = Box::pin(AssertUnwindSafe(run).catch_unwind());
+        let outcome = tokio::time::timeout(limit, &mut run).await;
+        drop_caught(name, run);
         let problem = match outcome {
             Ok(Ok(Ok(()))) => {
                 tracing::debug!("{name}: {} ms", started.elapsed().as_millis());
@@ -94,6 +99,10 @@ mod tests {
             }),
             Step::new("hangs", 30, std::future::pending()),
             Step::new("breaks", 100, async { panic!("boom") }),
+            Step::new("hangs and breaks", 30, async {
+                let _guard = crate::Lease::new(|| panic!("boom"));
+                std::future::pending().await
+            }),
             Step::new("last", 100, note("last")),
         ])
         .await;
@@ -104,6 +113,7 @@ mod tests {
                 ("fails", "no".to_owned()),
                 ("hangs", "timed out after 30 ms".to_owned()),
                 ("breaks", "boom".to_owned()),
+                ("hangs and breaks", "timed out after 30 ms".to_owned()),
             ]
         );
     }

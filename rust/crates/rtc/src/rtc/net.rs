@@ -168,6 +168,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    #[ignore = "needs the networks of this computer: Windows may ask about the firewall"]
     fn lists_addresses_that_can_be_bound() {
         let ready = Arc::new(Event::new().unwrap());
         for address in local_addresses().unwrap() {

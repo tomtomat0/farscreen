@@ -1,9 +1,12 @@
 use crate::{ErrorCode, FarscreenError, RepeatMode, Settings, SettingsPatch, SourceSpec, json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 
 /// Everything a window, a phone or the tray can ask the app to do.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` writes the JSON, without typed text, passwords and PINs.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum Command {
     // -- source ---------------------------------------------------------------------------------
@@ -407,6 +410,21 @@ impl CommandType {
     }
 }
 
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Ok(mut json) = serde_json::to_value(self) else {
+            return write!(f, "Command({})", self.command_type());
+        };
+        // `input.text` and `receiver.submitAuth`.
+        for secret in ["text", "secret"] {
+            if let Some(value) = json.get_mut(secret) {
+                *value = "***".into();
+            }
+        }
+        write!(f, "Command({json})")
+    }
+}
+
 impl Command {
     /// Reads a command sent by one of the app's own windows. The error is the answer to it.
     pub fn from_window(command: Value) -> Result<Self, CommandResult> {
@@ -478,5 +496,31 @@ impl Command {
             Self::InputText { .. } => CommandType::InputText,
             Self::InputKey { .. } => CommandType::InputKey,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_the_command_but_nothing_typed() {
+        let text = format!(
+            "{:?} {:?} {:?}",
+            Command::InputText {
+                text: "hunter2".into()
+            },
+            Command::ReceiverSubmitAuth {
+                receiver_id: "cast:tv".into(),
+                secret: "hunter2".into()
+            },
+            Command::MediaSeek { position_sec: 3.0 },
+        );
+        assert_eq!(
+            text,
+            r#"Command({"text":"***","type":"input.text"}) "#.to_owned()
+                + r#"Command({"receiverId":"cast:tv","secret":"***","type":"receiver.submitAuth"}) "#
+                + r#"Command({"positionSec":3,"type":"media.seek"})"#
+        );
     }
 }

@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use crossbeam_channel::{Sender, bounded};
 use windows::Win32::Foundation::E_UNEXPECTED;
-
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
@@ -30,6 +29,9 @@ use crate::AudioError;
 
 /// The device keeps this much if the thread is late, in units of 100 ns.
 const BUFFER: i64 = 2_000_000;
+
+/// The sample rate asked for with [`SoundSource::Programs`].
+pub(super) const PROGRAMS_RATE: u32 = 48_000;
 
 /// Where the sound is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -187,9 +189,10 @@ fn downmix(channels: u16, mask: u32) -> Vec<[f32; 2]> {
 }
 
 pub(super) struct Endpoint {
-    pub device: IMMDevice,
-    /// Identifies the device for as long as it exists.
+    /// Identifies the device Windows played on when this was opened.
     pub id: String,
+    /// The sound is taken before the mute switch of the device.
+    pub before_mute: bool,
     pub format: MixFormat,
     client: IAudioClient,
     capture: IAudioCaptureClient,
@@ -270,7 +273,7 @@ impl Endpoint {
         let (device, id) = default_device(devices)?;
         if source == SoundSource::Programs {
             match Self::programs() {
-                Ok((client, format)) => return Self::start(device, id, client, format),
+                Ok((client, format)) => return Self::start(id, true, client, format),
                 Err(err) => tracing::info!(%err, "using the loopback of the sound device"),
             }
         }
@@ -291,13 +294,13 @@ impl Endpoint {
                 Ok(format)
             });
             CoTaskMemFree(Some(raw.cast()));
-            Self::start(device, id, client, format?)
+            Self::start(id, false, client, format?)
         }
     }
 
     /// The mix of all programs but this one. Windows converts it to the requested format.
     fn programs() -> Result<(IAudioClient, MixFormat), AudioError> {
-        let (sample_rate, channels, bytes) = (48_000, 2, 8);
+        let (sample_rate, channels, bytes) = (PROGRAMS_RATE, 2, 8);
         let wave = WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
             nChannels: channels,
@@ -326,8 +329,8 @@ impl Endpoint {
     }
 
     fn start(
-        device: IMMDevice,
         id: String,
+        before_mute: bool,
         client: IAudioClient,
         format: MixFormat,
     ) -> Result<Self, AudioError> {
@@ -336,8 +339,8 @@ impl Endpoint {
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
             Ok(Self {
-                device,
                 id,
+                before_mute,
                 format,
                 client,
                 capture,

@@ -16,6 +16,9 @@ pub enum Pacing {
 const LIVE_REPEAT: Duration = Duration::from_millis(125);
 /// The first repeat comes sooner: encoders use it to sharpen the picture right after a change.
 const LIVE_FIRST_REPEAT: Duration = Duration::from_millis(50);
+/// A producer that is silent this long has stopped for a while. Films at 8 fps and more never
+/// are, so no repeat comes between two of their pictures.
+const PRODUCER_SILENT: Duration = Duration::from_millis(125);
 
 /// Where a picture from the capture comes from.
 #[derive(Debug, Clone, Copy)]
@@ -41,6 +44,9 @@ pub(crate) struct Pacer {
     sent_at: Option<Timestamp>,
     /// The picture that left last was a repeat.
     repeating: bool,
+    /// Pictures come from a producer that sets the pace, so both kinds of pacing send new ones
+    /// at once, and repeat only when the producer is silent.
+    producer: bool,
 }
 
 impl Pacer {
@@ -52,6 +58,15 @@ impl Pacer {
             goal: now,
             sent_at: None,
             repeating: false,
+            producer: false,
+        }
+    }
+
+    /// For a producer instead of a capture, or back.
+    pub fn follow_producer(&mut self, producer: bool, now: Timestamp) {
+        if self.producer != producer {
+            self.producer = producer;
+            self.restart(now);
         }
     }
 
@@ -63,6 +78,7 @@ impl Pacer {
     pub fn restart(&mut self, now: Timestamp) {
         *self = Self {
             interval: self.interval,
+            producer: self.producer,
             ..Self::new(self.pacing, 1, now)
         };
     }
@@ -76,6 +92,9 @@ impl Pacer {
     /// When to send next. `fresh` is the drawing time of a picture that has not been sent yet;
     /// `urgent` asks for a picture as soon as the frame rate allows.
     pub fn next(&self, fresh: Option<Timestamp>, urgent: bool) -> Timestamp {
+        if self.producer {
+            return self.next_for_producer(fresh, urgent);
+        }
         let (Pacing::Live, Some(sent_at)) = (self.pacing, self.sent_at) else {
             return self.due;
         };
@@ -92,12 +111,41 @@ impl Pacer {
         }
     }
 
+    fn next_for_producer(&self, fresh: Option<Timestamp>, urgent: bool) -> Timestamp {
+        let Some(sent_at) = self.sent_at else {
+            return self.due;
+        };
+        let earliest = sent_at + self.interval / 2;
+        match fresh {
+            // A time before the last picture's is a new clock, after a seek for example.
+            Some(drawn) if drawn >= self.goal - self.tolerance() || self.restarted(drawn) => {
+                earliest
+            }
+            // Too early for our rate, see `next`. Producer and clock differ, so the wait is
+            // counted from the last picture.
+            Some(_) => earliest.max(sent_at + self.interval + self.tolerance()),
+            None if urgent => sent_at + self.interval * 3 / 4,
+            None if self.repeating && self.pacing == Pacing::Constant => sent_at + self.interval,
+            None if self.repeating => sent_at + LIVE_REPEAT.max(self.interval),
+            None => sent_at + PRODUCER_SILENT.max(self.interval * 2),
+        }
+    }
+
+    /// The goal is never further than this from the last picture, see `sent`.
+    fn restarted(&self, drawn: Timestamp) -> bool {
+        drawn + self.interval * 5 / 4 < self.goal
+    }
+
     /// Notes that a picture has left. `fresh` tells where a new one comes from, and `step` the
     /// usual time between two pictures from the capture.
     pub fn sent(&mut self, now: Timestamp, fresh: Option<Moment>, step: Duration) {
         self.repeating = fresh.is_none();
         self.sent_at = Some(now);
-        match self.pacing {
+        let pacing = match self.producer {
+            true => Pacing::Live,
+            false => self.pacing,
+        };
+        match pacing {
             Pacing::Constant => {
                 let nudge = fresh.map_or(0, |fresh| self.nudge(fresh.arrived, step));
                 // On from the planned time, so lateness does not add up to a lower rate. After a
@@ -113,7 +161,7 @@ impl Pacer {
                 };
                 let off = drawn.0 - self.goal.0;
                 let tolerance = ticks(self.tolerance());
-                self.goal = if off > tolerance {
+                self.goal = if off > tolerance || self.producer && self.restarted(drawn) {
                     drawn + self.interval
                 } else {
                     // Follow the screen's clock, which is never exactly ours.
@@ -321,6 +369,75 @@ mod tests {
         assert!((first(1) - 200.0).abs() < 0.2);
         assert!((first(2) - 333.0).abs() < 0.2);
         assert!((350.0..355.0).contains(&first(3)), "{}", first(3));
+    }
+
+    /// Runs a producer that pushes pictures with these times, each at its time, plus `late`.
+    fn produce(
+        pacing: Pacing,
+        fps: u32,
+        times: &[f64],
+        late: impl Fn(usize) -> f64,
+        until: f64,
+    ) -> Vec<(f64, Option<usize>)> {
+        let mut pacer = Pacer::new(pacing, fps, Timestamp(0));
+        pacer.follow_producer(true, Timestamp(0));
+        let mut sent: Vec<(f64, Option<usize>)> = Vec::new();
+        let mut last = None;
+        let mut now = 0.0;
+        while now < until {
+            let newest = (0..times.len()).rfind(|n| times[*n] + late(*n) <= now);
+            let fresh = newest.filter(|n| last != Some(*n));
+            if newest.is_some() && ms(now) >= pacer.next(fresh.map(|n| ms(times[n])), false) {
+                let moment = fresh.map(|n| Moment {
+                    drawn: ms(times[n]),
+                    arrived: ms(now),
+                });
+                pacer.sent(ms(now), moment, Duration::ZERO);
+                sent.push((now, fresh));
+                last = newest;
+            }
+            now += 0.1;
+        }
+        sent
+    }
+
+    #[test]
+    fn a_producer_sets_the_pace() {
+        // A film at 24 fps in a stream of 30: each picture once, at once, nothing in between.
+        for pacing in [Pacing::Constant, Pacing::Live] {
+            let film = every(1000.0 / 24.0, 5000.0);
+            let sent = produce(pacing, 30, &film, |n| jitter(n) / 2.0, 5000.0);
+            let fresh: Vec<usize> = sent.iter().filter_map(|sent| sent.1).collect();
+            assert_eq!(fresh, (0..film.len()).collect::<Vec<_>>(), "{pacing:?}");
+            assert_eq!(sent.len(), film.len(), "{pacing:?}");
+            let late =
+                (sent.iter()).map(|(at, n)| at - film[n.unwrap()] - jitter(n.unwrap()) / 2.0);
+            assert!(late.fold(0.0, f64::max) < 0.15, "{pacing:?}");
+        }
+        // Twice as fast as the stream: every second one.
+        let film = every(1000.0 / 60.0, 5000.0);
+        let sent = produce(Pacing::Live, 30, &film, no_lag, 5000.0);
+        let fresh: Vec<usize> = sent.iter().skip(10).filter_map(|sent| sent.1).collect();
+        assert!(
+            fresh.windows(2).all(|pair| pair[1] == pair[0] + 2),
+            "{fresh:?}"
+        );
+    }
+
+    #[test]
+    fn a_silent_producer_is_repeated_and_a_new_clock_is_followed() {
+        // Three pictures, then a pause, then a jump back in time.
+        let times = [0.0, 40.0, 80.0, 1000.0, 1040.0];
+        let late = |n| if n >= 3 { -600.0 } else { 0.0 };
+        let sent = produce(Pacing::Constant, 25, &times, late, 1000.0);
+        let at = |n| sent.iter().find(|sent| sent.1 == Some(n)).unwrap().0;
+        let repeats: Vec<f64> = (sent.iter())
+            .filter(|sent| sent.1.is_none())
+            .map(|sent| sent.0.round())
+            .collect();
+        assert_eq!(repeats[..3], [205.0, 245.0, 285.0]);
+        assert!((at(3) - 400.0).abs() < 0.2);
+        assert!((at(4) - 440.0).abs() < 0.2);
     }
 
     #[test]

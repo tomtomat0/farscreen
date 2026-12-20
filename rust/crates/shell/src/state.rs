@@ -161,7 +161,7 @@ pub fn list_names(names: &[String]) -> String {
 }
 
 /// At most `max` UTF-16 units, the length Windows counts in.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.encode_utf16().count() <= max {
         return text.to_owned();
     }
@@ -222,6 +222,19 @@ pub(crate) mod tests {
             sample(&["a"]).tooltip(),
             "Farscreen: sending Display 1 to Living room"
         );
+        let ids: Vec<_> = (0..9).map(|i| format!("r{i}")).collect();
+        let mut long = sample(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        long.receivers = ids
+            .iter()
+            .map(|id| TrayReceiver {
+                id: id.clone(),
+                name: format!("Receiver with a rather long name number {}", &id[1..]),
+                ..Default::default()
+            })
+            .collect();
+        let tip = long.tooltip();
+        assert!(tip.starts_with("Farscreen: sending Display 1 to Receiver with a rather long"));
+        assert!(tip.encode_utf16().count() <= 127 && tip.ends_with('…'));
         let mut many = sample(&["a"; 9]);
         many.receivers[1].name = "Receiver 🎵 with a rather long name, number 🎵🎵🎵🎵".into();
         let tip = many.tooltip();

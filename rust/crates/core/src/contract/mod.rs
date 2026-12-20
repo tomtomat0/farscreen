@@ -19,8 +19,9 @@ pub use streams::*;
 
 use farscreen_model::{PlaybackState, PlaybackStatus};
 
-/// Whether `new` makes the waiting report `old` pointless. Every change of the state is kept, so
-/// that nobody misses the end of a file.
+/// Whether `new` makes the waiting report `old` pointless. Together with
+/// [`Event::comes_after`](crate::Event::comes_after) this keeps every change of the state in its
+/// order, so that nobody misses the end of a file or sees it before the beginning.
 fn same_phase(
     (new, new_error): (PlaybackState, &Option<String>),
     (old, old_error): (PlaybackState, &Option<String>),

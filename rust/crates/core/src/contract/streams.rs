@@ -30,9 +30,14 @@ pub enum LiveStreamEvent {
     Fetched(IpAddr),
     /// The stream changed so much that receivers must load it again. `None`: all of them.
     Reload(Option<IpAddr>),
+    /// Complete every time: what is `None` is not known, also when it was before.
     Stats(SessionStats),
     Player(PlayerStatus),
-    /// The last event.
+    /// The last event, with the same meaning as [`PipelineEvent::Stopped`](crate::PipelineEvent):
+    /// `None` after `stop`, `SourceGone` when the captured window or screen is gone, and any other
+    /// error is a failure. A file that is over does not end the stream; `Player` tells that.
+    ///
+    /// In TypeScript `ended` without an error meant that the source is gone, and `stop` was silent.
     Ended(Option<Rc<FarscreenError>>),
 }
 
@@ -45,6 +50,10 @@ impl Event for LiveStreamEvent {
             (Self::Player(new), Self::Player(old)) => newer_player(new, old),
             _ => false,
         }
+    }
+
+    fn comes_after(&self, older: &Self) -> bool {
+        matches!((self, older), (Self::Player(_), Self::Player(_)))
     }
 
     fn is_last(&self) -> bool {
@@ -69,7 +78,8 @@ pub trait LiveStream {
 }
 
 pub trait LiveStreamService {
-    /// Returns when there is something to fetch.
+    /// Returns when there is something to fetch. Fails with `SourceGone` when the captured window
+    /// or screen disappears before that.
     fn create(
         &self,
         request: LiveStreamRequest,

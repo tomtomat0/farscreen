@@ -1,9 +1,12 @@
 //! Streams a looped H.264 file and the sound of this computer to the receiver page.
 //!
-//! `send <file.h264> <dist/web> [--port 4811] [--kbps 5000] [--mid-gop] [--lip-sync] [--no-sound] [--hide-addresses]`
+//! `send <file.h264> <dist/web> [--port 4811] [--kbps 5000] [--mid-gop] [--lip-sync] [--no-sound] [--hide-addresses] [--lan]`
 //!
 //! The file needs access unit delimiters. `--mid-gop` starts between two key frames, so that the
-//! page has to ask for one. `--kbps` is what the connection is told about the rate of the file. For tests: GET /test/status, /test/restart-ice, /test/outage?ms=5000.
+//! page has to ask for one. `--kbps` is what the connection is told about the rate of the file.
+//! Only 127.0.0.1 is used: the browser needs `--allow-loopback-in-peer-connection`. `--lan` also
+//! offers the addresses of the networks, and Windows may ask about the firewall.
+//! For tests: GET /test/status, /test/restart-ice, /test/outage?ms=5000.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,6 +55,7 @@ struct Options {
     hide_addresses: bool,
     lip_sync: bool,
     sound: bool,
+    lan: bool,
 }
 
 fn options() -> Result<Options> {
@@ -66,6 +70,7 @@ fn options() -> Result<Options> {
         hide_addresses: false,
         lip_sync: false,
         sound: true,
+        lan: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -75,6 +80,7 @@ fn options() -> Result<Options> {
             "--hide-addresses" => options.hide_addresses = true,
             "--lip-sync" => options.lip_sync = true,
             "--no-sound" => options.sound = false,
+            "--lan" => options.lan = true,
             _ => plain.push(PathBuf::from(arg)),
         }
     }
@@ -207,6 +213,7 @@ impl App {
             video_kbps: self.options.kbps,
             ports: Some(4812..=4899),
             lip_sync: self.options.lip_sync,
+            network: self.options.lan,
             start_with_key_frame: !self.options.mid_gop,
             ..RtcOptions::default()
         };
@@ -339,7 +346,7 @@ impl App {
             _ => {}
         }
         let health = sound.as_ref().map(|s| format!("{:?}", s.health()));
-        json!({ "session": id, "stats": peer.stats(), "sound": health, "journal": *self.journal.entries.lock() })
+        json!({ "session": id, "atMs": self.journal.start.elapsed().as_secs_f64() * 1000.0, "stats": peer.stats(), "sound": health, "journal": *self.journal.entries.lock() })
     }
 
     async fn serve(&self, mut stream: TcpStream) -> Result<()> {
@@ -413,7 +420,6 @@ async fn main() -> Result<()> {
     let _ = APP.set(app.clone());
     let player = app.clone();
     std::thread::spawn(move || play(&player, &units));
-    // The page is only for this computer; the connection itself uses the network addresses too.
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     println!("open http://127.0.0.1:{port}/");
     loop {
