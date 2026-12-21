@@ -1,10 +1,11 @@
 /** Finds receivers: wires mDNS, SSDP, manual addresses and the family settings to the registry. */
 import { lookup } from 'node:dns/promises'
-import { isIP } from 'node:net'
+import { isIP, isIPv4 } from 'node:net'
 import type { Receiver, ReceiverFamily, Settings } from '../../shared/model.ts'
 import { FarscreenError, errorMessage } from '../../shared/model.ts'
 import { delay } from '../core/ids.ts'
-import type { DiscoveryService, Logger, MdnsService, ReceiverDraft, ReceiverDriver, SsdpDevice } from '../core/types.ts'
+import type { DiscoveryService, LanAddress, Logger, MdnsService, ReceiverDraft, ReceiverDriver, SsdpDevice } from '../core/types.ts'
+import { sameSubnet } from '../server/network.ts'
 import type { CreateDiscovery, DiscoveryBundle } from '../core/wiring.ts'
 import { MdnsBrowser } from './mdns.ts'
 import { Registry } from './registry.ts'
@@ -73,6 +74,27 @@ export function parseAddress(input: string): string {
     throw bad()
   }
   return host
+}
+
+const prefixLength = (mask: string): number =>
+  mask.split('.').reduce((bits, octet) => bits + [...(Number(octet) >>> 0).toString(2)].filter(b => b === '1').length, 0)
+
+/**
+ * When nothing answered at an IPv4 address that is on none of this computer's networks, says so:
+ * receivers are only found on the network they are on, so the likely fix is to change networks.
+ * Null when the address is on one of them, or when we know of no network at all.
+ */
+export function otherNetworkHint(host: string, lan: LanAddress[]): string | null {
+  const real = lan.filter(a => !a.virtual)
+  if (real.length === 0 || lan.some(a => sameSubnet(a.address, host, a.netmask))) return null
+  const here = real[0]
+  const bits = prefixLength(here.netmask)
+  const network = here.address.split('.').map((o, i) => Number(o) & Number(here.netmask.split('.')[i])).join('.')
+  return (
+    `No supported receiver answered at ${host}. That address is not on the network this PC is connected to ` +
+    `(${here.iface}, ${network}/${bits}), so the device is probably on another network. ` +
+    'Connect this PC to the same network as the device, then try again.'
+  )
 }
 
 export class Discovery implements DiscoveryService {
@@ -422,9 +444,11 @@ export class Discovery implements DiscoveryService {
     const host = parseAddress(address)
     const drafts = await this.probe(address)
     if (drafts.length === 0) {
+      const elsewhere = isIPv4(host) ? otherNetworkHint(host, this.deps.net.addresses()) : null
       throw new FarscreenError(
         'unreachable',
-        `No supported receiver answered at ${host}. Check the address and that the device is switched on and on the same network.`,
+        elsewhere ??
+          `No supported receiver answered at ${host}. Check the address and that the device is switched on and on the same network.`,
       )
     }
     const receivers = drafts.map(d => {
