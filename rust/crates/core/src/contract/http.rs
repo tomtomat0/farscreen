@@ -103,7 +103,8 @@ pub struct WebClient<In: Event, Out> {
     pub remote: IpAddr,
     pub user_agent: String,
     pub out: Rc<dyn WebOut<Out>>,
-    /// Ends when the page is gone. The hub answers pings itself and limits the rate.
+    /// Ends when the page is gone. The hub answers pings itself and limits the rate. Pongs are
+    /// passed on: browser tells by them which tab is alive, and the remote service ignores them.
     pub incoming: EventStream<In>,
 }
 

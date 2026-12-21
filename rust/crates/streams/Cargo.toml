@@ -14,9 +14,7 @@ farscreen-core.workspace = true
 farscreen-model.workspace = true
 futures-util.workspace = true
 http.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 farscreen-core = { workspace = true, features = ["testing"] }

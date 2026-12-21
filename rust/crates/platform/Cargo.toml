@@ -11,9 +11,7 @@ publish.workspace = true
 [dependencies]
 farscreen-core.workspace = true
 farscreen-model.workspace = true
-percent-encoding.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
@@ -36,7 +34,6 @@ windows = { workspace = true, features = [
   "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core.workspace = true
 
 [dev-dependencies]
 farscreen-core = { workspace = true, features = ["testing"] }

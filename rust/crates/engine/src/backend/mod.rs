@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use farscreen_codec::{CodecError, Wanted};
 use farscreen_core::{
-    AudioParams, EngineInput, FileInput, MediaPacket, PipelineChange, PipelineOutput, PipelineSpec,
-    VideoParams, VideoWriter,
+    AudioParams, DecoderFactory, EngineInput, FileInput, MediaPacket, PipelineChange,
+    PipelineOutput, PipelineSpec, VideoParams, VideoWriter,
 };
 use farscreen_model::{ErrorCode, FarscreenError, SessionStats};
 use farscreen_rtc::audio::{LocalMute, PcmSource, SoundSource, SystemAudio};
@@ -193,6 +193,8 @@ impl VideoWriter for Nowhere {
 pub(crate) struct RealBackend {
     post: Post<Self>,
     options: Arc<EngineOptions>,
+    /// media's ffmpeg decoder, for files that Windows cannot decode.
+    decoder: Option<DecoderFactory>,
     video: VideoEngine,
     system: Option<Arc<SystemAudio>>,
     runners: HashMap<Id, Runner>,
@@ -202,10 +204,15 @@ pub(crate) struct RealBackend {
 }
 
 impl RealBackend {
-    pub(crate) fn new(post: Post<Self>, options: Arc<EngineOptions>) -> Self {
+    pub(crate) fn new(
+        post: Post<Self>,
+        options: Arc<EngineOptions>,
+        decoder: Option<DecoderFactory>,
+    ) -> Self {
         Self {
             post,
             options,
+            decoder,
             video: VideoEngine::new(),
             system: None,
             runners: HashMap::new(),
@@ -351,8 +358,8 @@ impl RealBackend {
 
     /// Opens a file on a player thread of its own; its parts follow when it is open.
     fn play(&mut self, id: Id, input: FileInput, wanted: Wanted) -> Result<FileState, OpenError> {
-        if input.ffmpeg.is_some() {
-            // The ffmpeg decoding function of media has no type in core's contract yet (5.2).
+        if input.ffmpeg.is_some() && self.decoder.is_none() {
+            // app did not hand over media's decoder (5.2).
             let text = "This file needs ffmpeg, which this version cannot use for playing yet.";
             let error = FarscreenError::new(ErrorCode::Unsupported, text);
             return Err(OpenError::Farscreen(error));
@@ -364,7 +371,8 @@ impl RealBackend {
         let generation = self.next_generation;
         self.next_generation += 1;
         let post = self.post.clone();
-        let player = Player::start(input, wanted, move |event| {
+        let decoder = self.decoder.clone();
+        let player = Player::start(input, wanted, decoder, move |event| {
             post.job(move |backend| backend.file_event(id, generation, event));
         })
         .map_err(OpenError::Farscreen)?;
@@ -786,24 +794,31 @@ impl RealBackend {
         let Some(unit) = self.units.get(&unit_id) else {
             return;
         };
+        let refused = unit.pipeline.capture_failure();
+        if let Some(err) = &refused {
+            tracing::warn!(%err, "Windows refused the capture");
+        }
         for id in unit.members.clone() {
             let copy = match &error {
                 Some(error) => FarscreenError::new(error.code, error.message.clone()),
-                None => self.source_closed(id),
+                None => self.source_closed(id, refused.as_ref()),
             };
             self.fail(id, copy);
         }
     }
 
-    fn source_closed(&self, id: Id) -> FarscreenError {
-        // Video reports the same event when Windows refuses to attach an existing source.
-        if let Some(EngineInput::Desktop { source_id, .. }) =
-            self.runners.get(&id).map(|runner| &runner.input)
-            && farscreen_video::sources::resolve(source_id).is_some()
-        {
-            return convert::internal("Windows could not capture this window or screen.");
-        }
-        convert::source_gone()
+    fn source_closed(
+        &self,
+        id: Id,
+        refused: Option<&farscreen_video::VideoError>,
+    ) -> FarscreenError {
+        let listed = match self.runners.get(&id).map(|runner| &runner.input) {
+            Some(EngineInput::Desktop { source_id, .. }) => {
+                farscreen_video::sources::resolve(source_id).is_some()
+            }
+            _ => false,
+        };
+        convert::source_closed(refused, listed)
     }
 
     pub(crate) fn file_event(&mut self, id: Id, generation: u64, event: PlayerEvent) {

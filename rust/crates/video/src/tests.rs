@@ -452,6 +452,50 @@ fn standby_releases_everything_and_waking_begins_with_a_key_frame() {
     assert!(failure(&log).is_none());
 }
 
+fn closed(log: &Log) -> usize {
+    let log = log.lock();
+    let closed = log
+        .iter()
+        .filter(|(_, event)| matches!(event, VideoEvent::SourceClosed));
+    closed.count()
+}
+
+/// A capture that Windows refuses is told apart from a source that is gone, so the engine can say
+/// which one it was. The refusal is injected; the screen and window are real.
+#[test]
+#[ignore = "captures the screen"]
+fn a_refused_capture_is_not_a_source_that_is_gone() {
+    let engine = VideoEngine::new();
+    engine.faults().capture_denied.store(true, SeqCst);
+    let log = Log::default();
+    let sink = Arc::clone(&log);
+    let pipeline = engine
+        .start(spec(Some(main_screen())), move |event| {
+            sink.lock().push((Instant::now(), event))
+        })
+        .unwrap();
+    assert!(within(5000, || closed(&log) == 1));
+    let refused = pipeline.capture_failure().expect("a refusal");
+    assert_eq!(
+        refused.hresult(),
+        Some(windows::Win32::Foundation::E_ACCESSDENIED)
+    );
+
+    // Allowed again: the screen opens and the failure is forgotten.
+    engine.faults().capture_denied.store(false, SeqCst);
+    pipeline.set_source(Some(main_screen().into()));
+    let sent = pipeline.stats().frames;
+    assert!(within(5000, || pipeline.stats().frames > sent + 10));
+    assert!(pipeline.capture_failure().is_none());
+
+    // A window that does not exist is gone, not refused. No window is opened for this.
+    pipeline.set_source(Some(CaptureTarget::Window(0x0bad_0000).into()));
+    assert!(within(5000, || closed(&log) == 2));
+    assert!(pipeline.capture_failure().is_none());
+    pipeline.stop();
+    assert!(failure(&log).is_none());
+}
+
 /// Black compresses to almost nothing, the screen does not.
 #[test]
 #[ignore = "captures the screen"]

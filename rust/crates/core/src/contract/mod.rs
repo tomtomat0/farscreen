@@ -1,9 +1,11 @@
 //! The traits and types through which the crates of Farscreen know each other.
 //!
 //! Services are used as `Rc<dyn Trait>` on the core thread. Only the writers and packets of
-//! `engine.rs` go to other threads. Changes to a signature go through the coordinator.
+//! `engine.rs` and the file decoder of `decode.rs` go to other threads. Changes to a signature go
+//! through the coordinator.
 
 mod basics;
+mod decode;
 mod engine;
 mod http;
 mod platform;
@@ -11,6 +13,7 @@ mod receivers;
 mod streams;
 
 pub use basics::*;
+pub use decode::*;
 pub use engine::*;
 pub use http::*;
 pub use platform::*;

@@ -14,7 +14,6 @@ base64.workspace = true
 bytes.workspace = true
 farscreen-core.workspace = true
 farscreen-model.workspace = true
-farscreen-net.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body.workspace = true
@@ -25,8 +24,6 @@ hyper-util.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-socket2.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
@@ -34,4 +31,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 farscreen-core = { workspace = true, features = ["testing"] }
-tokio-tungstenite.workspace = true
+socket2.workspace = true

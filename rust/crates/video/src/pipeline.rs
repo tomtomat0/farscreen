@@ -17,7 +17,7 @@ use crate::clock::Timestamp;
 use crate::d3d::{Adapter, AdapterId, Device, adapter_of, adapters};
 use crate::encoder::{Profile, RateControl};
 use crate::error::{Result, VideoError};
-use crate::faults::Faults;
+use crate::faults::{Faults, Spot};
 use crate::feed::FrameFeed;
 use crate::h264::{StreamConfig, annex_b_to_avcc};
 use crate::mf::Runtime;
@@ -175,6 +175,8 @@ pub(crate) struct Counters {
     pub restarts: AtomicU64,
     pub width: AtomicU32,
     pub height: AtomicU32,
+    /// Why the source was reported closed last, see [`Pipeline::capture_failure`].
+    pub capture_failure: Mutex<Option<VideoError>>,
 }
 
 pub(crate) type Sink = Arc<Outlet<VideoEvent>>;
@@ -350,6 +352,7 @@ impl VideoEngine {
         {
             return Ok(capture);
         }
+        self.faults().check(Spot::Capture)?;
         let capture = Capture::start(Arc::clone(device), target)?;
         *open = Arc::downgrade(&capture);
         Ok(capture)
@@ -429,6 +432,13 @@ impl Pipeline {
     /// The next picture is a key frame, and with live pacing it leaves at once.
     pub fn request_key_frame(&self) {
         self.send(Command::KeyFrame);
+    }
+
+    /// Why the last [`VideoEvent::SourceClosed`] came: the error when Windows refused to capture
+    /// a screen or window that may still be there (no permission, not supported, a failed call),
+    /// `None` when the source is gone. Set before the event is sent; cleared when a source opens.
+    pub fn capture_failure(&self) -> Option<VideoError> {
+        self.counters.capture_failure.lock().clone()
     }
 
     pub fn stats(&self) -> Stats {

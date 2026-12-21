@@ -479,7 +479,6 @@ version = "0.2.0-alpha.1"
 dependencies = [
  "aws-lc-rs",
  "base64",
- "bytes",
  "crossbeam-channel",
  "farscreen-core",
  "farscreen-crypto",
@@ -487,10 +486,7 @@ dependencies = [
  "farscreen-model",
  "farscreen-net",
  "farscreen-raop",
- "futures-util",
- "http",
  "parking_lot",
- "percent-encoding",
  "socket2",
  "thiserror",
  "tokio",
@@ -502,7 +498,6 @@ dependencies = [
 name = "farscreen-app"
 version = "0.2.0-alpha.1"
 dependencies = [
- "anyhow",
  "bytes",
  "farscreen-airplay",
  "farscreen-browser",
@@ -542,9 +537,7 @@ dependencies = [
  "base64",
  "farscreen-core",
  "farscreen-model",
- "futures-util",
  "serde_json",
- "thiserror",
  "tokio",
  "tracing",
 ]
@@ -559,7 +552,6 @@ dependencies = [
  "farscreen-net",
  "futures-util",
  "rustls",
- "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -605,8 +597,6 @@ version = "0.2.0-alpha.1"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
- "farscreen-core",
- "farscreen-model",
  "md-5",
  "num-bigint",
  "thiserror",
@@ -616,7 +606,6 @@ dependencies = [
 name = "farscreen-discovery"
 version = "0.2.0-alpha.1"
 dependencies = [
- "bytes",
  "farscreen-core",
  "farscreen-model",
  "farscreen-net",
@@ -639,7 +628,6 @@ dependencies = [
  "farscreen-model",
  "farscreen-net",
  "http",
- "percent-encoding",
  "thiserror",
  "tokio",
  "tracing",
@@ -682,10 +670,7 @@ dependencies = [
  "farscreen-model",
  "futures-util",
  "http",
- "percent-encoding",
- "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
@@ -713,7 +698,6 @@ dependencies = [
  "hyper-util",
  "rustls",
  "rustls-platform-verifier",
- "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -728,14 +712,11 @@ version = "0.2.0-alpha.1"
 dependencies = [
  "farscreen-core",
  "farscreen-model",
- "percent-encoding",
  "serde_json",
- "thiserror",
  "tokio",
  "tracing",
  "url",
  "windows 0.101.0",
- "windows-core 0.101.0",
 ]
 
 [[package]]
@@ -744,13 +725,11 @@ version = "0.2.0-alpha.1"
 dependencies = [
  "aws-lc-rs",
  "base64",
- "bytes",
  "crossbeam-channel",
  "farscreen-core",
  "farscreen-crypto",
  "farscreen-model",
  "farscreen-net",
- "parking_lot",
  "socket2",
  "thiserror",
  "tokio",
@@ -787,7 +766,6 @@ dependencies = [
  "bytes",
  "farscreen-core",
  "farscreen-model",
- "farscreen-net",
  "futures-util",
  "http",
  "http-body",
@@ -799,7 +777,6 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
- "thiserror",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -814,9 +791,7 @@ dependencies = [
  "farscreen-model",
  "futures-util",
  "serde_json",
- "thiserror",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -876,9 +851,7 @@ dependencies = [
  "farscreen-model",
  "futures-util",
  "http",
- "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -891,12 +864,10 @@ dependencies = [
  "farscreen-core",
  "farscreen-model",
  "farscreen-net",
- "http",
  "semver",
  "thiserror",
  "tokio",
  "tracing",
- "url",
 ]
 
 [[package]]

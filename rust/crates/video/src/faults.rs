@@ -9,6 +9,8 @@ pub(crate) enum Spot {
     Open { hardware: bool },
     /// Handing a picture to the encoder.
     Encode { hardware: bool },
+    /// Starting the capture of a screen or window.
+    Capture,
 }
 
 #[cfg(not(test))]
@@ -42,6 +44,7 @@ mod injected {
     use std::time::Duration;
 
     use parking_lot::{Condvar, Mutex};
+    use windows::Win32::Foundation::E_ACCESSDENIED;
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 
     use super::{Result, Spot};
@@ -57,6 +60,9 @@ mod injected {
         pub panic: AtomicBool,
         /// Encoding does not return until this is false again, like a stuck driver.
         pub stuck: Mutex<bool>,
+        /// Windows refuses every new capture with "access denied", as in a session that may not
+        /// capture.
+        pub capture_denied: AtomicBool,
         pub unstuck: Condvar,
     }
 
@@ -88,7 +94,18 @@ mod injected {
             if spot == (Spot::Open { hardware: true }) {
                 self.opens.fetch_add(1, SeqCst);
             }
-            let (Spot::Open { hardware } | Spot::Encode { hardware }) = spot;
+            if spot == Spot::Capture {
+                if self.capture_denied.load(SeqCst) {
+                    return Err(VideoError::Windows {
+                        what: "injected failure",
+                        source: E_ACCESSDENIED.into(),
+                    });
+                }
+                return Ok(());
+            }
+            let (Spot::Open { hardware } | Spot::Encode { hardware }) = spot else {
+                return Ok(());
+            };
             if hardware && self.card_gone.load(SeqCst) {
                 return Err(VideoError::Windows {
                     what: "injected failure",

@@ -2,6 +2,7 @@
 //! and run with `--ignored`.
 
 mod client;
+mod ffmpeg;
 mod geometry;
 mod player;
 mod real;

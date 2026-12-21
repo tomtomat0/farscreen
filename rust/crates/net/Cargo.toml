@@ -18,7 +18,6 @@ hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
-socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

@@ -23,6 +23,58 @@ fn what_leaves_the_core_thread_is_send() {
     is_send::<PublishedState>();
     is_send::<FarscreenError>();
     is_send::<Watchdog>();
+    is_send::<Box<dyn FileDecoder>>();
+    fn is_shared<T: Send + Sync>() {}
+    is_shared::<DecoderFactory>();
+}
+
+/// The engine opens and reads a file decoder on a thread of its own, through the factory that app
+/// got from media.
+#[test]
+fn a_file_decoder_is_opened_and_read_on_another_thread() {
+    let file = FakeDecoders::new(1.0, 10.0);
+    let factory: DecoderFactory = file.factory();
+    let request = DecodeRequest {
+        ffmpeg: "C:/ffmpeg/ffmpeg.exe".into(),
+        path: "C:/films/a.mkv".into(),
+        start_sec: 0.5,
+        sound: true,
+        picture: true,
+    };
+    let reader = std::thread::spawn(move || {
+        let mut decoder = factory(&request).unwrap();
+        assert_eq!(decoder.picture_format(), Some((16, 8, 10.0)));
+        let picture = decoder.read_picture().unwrap().unwrap();
+        assert_eq!((picture.at_sec, picture.data.len()), (0.5, 16 * 8 * 3 / 2));
+        let sound = decoder.read_pcm(4800).unwrap().unwrap();
+        assert_eq!((sound.at_sec, sound.samples.len()), (0.5, 9600));
+        let next = decoder.read_pcm(48_000).unwrap().unwrap();
+        assert!((next.at_sec - 0.6).abs() < 1e-9);
+        assert_eq!(
+            next.samples.len(),
+            2 * 19_200,
+            "only to the end of the file"
+        );
+        assert_eq!(decoder.read_pcm(10).unwrap(), None);
+        decoder.seek(0.25).unwrap();
+        assert_eq!(decoder.read_picture().unwrap().unwrap().at_sec, 0.25);
+        assert_eq!(decoder.read_pcm(1).unwrap().unwrap().at_sec, 0.25);
+    });
+    reader.join().unwrap();
+    assert_eq!(file.log(), ["open 0.5", "seek 0.25", "drop"]);
+
+    let without = FakeDecoders::new(1.0, 0.0);
+    let request = DecodeRequest {
+        ffmpeg: "C:/ffmpeg/ffmpeg.exe".into(),
+        path: "C:/music/a.flac".into(),
+        start_sec: 0.0,
+        sound: true,
+        picture: true,
+    };
+    let Err(error) = without.factory()(&request) else {
+        panic!("a picture was asked for and the file has none")
+    };
+    assert_eq!(error.to_string(), "the file has no picture");
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]

@@ -89,6 +89,8 @@ pub fn pcm_from_f32(samples: &[f32]) -> Arc<[i16]> {
 #[derive(Debug, Clone)]
 pub struct AacFrame {
     pub data: Bytes,
+    /// Capture time of its first sample, already net of the encoder's delay: Windows' encoder
+    /// takes that off itself (measured, WP16).
     pub captured: MediaTime,
 }
 

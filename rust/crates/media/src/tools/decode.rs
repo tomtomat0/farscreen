@@ -7,62 +7,31 @@
 //! pipe for the pictures, which needs nothing beyond the standard library.
 
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use farscreen_core::FileDecoder;
+pub use farscreen_core::{DecodeRequest, DecoderFactory, Nv12Frame, PcmChunk};
+
 /// Sound rate of [`PcmChunk`].
-pub const PCM_RATE: u32 = 48_000;
+pub const PCM_RATE: u32 = PcmChunk::RATE;
 /// Channels of [`PcmChunk`], interleaved.
-pub const PCM_CHANNELS: u32 = 2;
+pub const PCM_CHANNELS: u32 = PcmChunk::CHANNELS;
 const MAX_SIDE: u32 = 8192;
 const MAX_HEADER: usize = 1024;
 /// How long opening waits for the first picture. ffmpeg writes the YUV4MPEG header only once it
-/// decoded that picture, and opening runs on the engine's control thread, which must not hang
-/// (section 5.2 gives a Windows reader 5 s; decoding and an exact seek come on top here).
+/// decoded that picture. The engine opens and seeks on a player thread of its own, not on its
+/// control thread, but that thread must still not hang (section 5.2 gives a Windows reader 5 s;
+/// decoding and an exact seek come on top here).
 const HEADER_LIMIT: Duration = Duration::from_secs(10);
 
-/// What to decode, from `FileInput`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DecodeRequest {
-    /// The ffmpeg to use.
-    pub ffmpeg: PathBuf,
-    /// The file.
-    pub path: PathBuf,
-    /// Where to begin, from the start of the file.
-    pub start_sec: f64,
-    /// Decode the sound.
-    pub sound: bool,
-    /// Decode the pictures.
-    pub picture: bool,
-}
-
-/// Sound samples, s16 interleaved stereo at 48 kHz.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PcmChunk {
-    /// Position of the first sample, from the start of the file.
-    pub at_sec: f64,
-    pub samples: Vec<i16>,
-}
-
-/// One picture in NV12 with square pixels.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Nv12Frame {
-    /// Position from the start of the file.
-    pub at_sec: f64,
-    pub width: u32,
-    pub height: u32,
-    /// The luma plane, then interleaved U and V at half size.
-    pub data: Vec<u8>,
-}
-
-/// Opens a decoder; app hands this to engine. Shared across threads.
-pub type DecoderFactory = Arc<dyn Fn(&DecodeRequest) -> io::Result<FfmpegDecoder> + Send + Sync>;
-
-/// The factory that starts the real ffmpeg.
+/// The factory that starts the real ffmpeg; app hands it to engine.
 pub fn decoder_factory() -> DecoderFactory {
-    Arc::new(FfmpegDecoder::open)
+    Arc::new(|request: &DecodeRequest| {
+        let decoder = FfmpegDecoder::open(request)?;
+        Ok(Box::new(decoder) as Box<dyn FileDecoder>)
+    })
 }
 
 /// A child that ends when it is dropped and when this process ends.
@@ -335,6 +304,24 @@ impl FfmpegDecoder {
     }
 }
 
+impl FileDecoder for FfmpegDecoder {
+    fn read_pcm(&mut self, max_frames: usize) -> io::Result<Option<PcmChunk>> {
+        FfmpegDecoder::read_pcm(self, max_frames)
+    }
+
+    fn read_picture(&mut self) -> io::Result<Option<Nv12Frame>> {
+        FfmpegDecoder::read_picture(self)
+    }
+
+    fn seek(&mut self, at_sec: f64) -> io::Result<()> {
+        FfmpegDecoder::seek(self, at_sec)
+    }
+
+    fn picture_format(&self) -> Option<(u32, u32, f64)> {
+        FfmpegDecoder::picture_format(self)
+    }
+}
+
 /// Width, height and rate from `YUV4MPEG2 W320 H180 F24:1 ...`.
 fn read_y4m_header(out: &mut impl BufRead) -> io::Result<(u32, u32, (u32, u32))> {
     let mut line = Vec::new();
@@ -539,5 +526,24 @@ mod tests {
         fn sent<T: Send>() {}
         shared(&decoder_factory());
         sent::<FfmpegDecoder>();
+    }
+
+    /// The factory is core's contract type, so engine needs no dependency on media. Without
+    /// ffmpeg it still refuses an ffmpeg that is not named by its full path, before starting it.
+    #[test]
+    fn the_factory_is_the_contract_of_core() {
+        let factory: farscreen_core::DecoderFactory = decoder_factory();
+        let request = DecodeRequest {
+            ffmpeg: "ffmpeg.exe".into(),
+            path: std::env::temp_dir().join("none.mkv"),
+            start_sec: 0.0,
+            sound: true,
+            picture: false,
+        };
+        let Err(error) = factory(&request) else {
+            panic!("a bare program name was started")
+        };
+        assert_eq!(error.to_string(), "ffmpeg is started by its full path only");
+        assert_eq!((PCM_RATE, PCM_CHANNELS), (48_000, 2));
     }
 }

@@ -77,6 +77,19 @@ pub(crate) fn video_error(error: VideoError) -> FarscreenError {
     FarscreenError::new(code, text).with_source(error)
 }
 
+/// Why a captured screen or window stopped. `refused` is video's typed failure: Windows refused a
+/// capture of a source that may still be there. `listed` tells whether the source still resolves,
+/// for a refusal that video can only report as a source that is gone (opening the capture item).
+pub(crate) fn source_closed(refused: Option<&VideoError>, listed: bool) -> FarscreenError {
+    let text = "Windows could not capture this window or screen.";
+    match refused {
+        Some(error @ VideoError::CaptureUnsupported) => video_error(error.clone()),
+        Some(error) => FarscreenError::new(ErrorCode::Internal, text).with_source(error.clone()),
+        None if listed => internal(text),
+        None => source_gone(),
+    }
+}
+
 pub(crate) fn rtc_error(error: RtcError) -> FarscreenError {
     FarscreenError::new(
         ErrorCode::Internal,
@@ -227,6 +240,31 @@ mod tests {
         ] {
             assert_eq!(from_peer(to_peer(signal.clone())), signal);
         }
+    }
+
+    /// A refused capture names Windows, a source that is gone says so, and video's typed failure
+    /// wins over the guess from the list of sources.
+    #[test]
+    fn a_refused_capture_is_told_apart_from_a_disconnected_display() {
+        // E_ACCESSDENIED, what Windows Graphics Capture answered in a session that may not capture.
+        let access_denied = windows::core::HRESULT(0x8007_0005_u32 as i32);
+        let denied = VideoError::Windows {
+            what: "start the capture",
+            source: windows::core::Error::from_hresult(access_denied),
+        };
+        let refused = source_closed(Some(&denied), false);
+        assert_eq!(refused.code, ErrorCode::Internal);
+        assert_eq!(
+            refused.message,
+            "Windows could not capture this window or screen."
+        );
+        assert!(refused.source.is_some(), "the cause goes to the log");
+        let unsupported = source_closed(Some(&VideoError::CaptureUnsupported), true);
+        assert_eq!(unsupported.code, ErrorCode::Unsupported);
+        assert_eq!(source_closed(None, false).code, ErrorCode::SourceGone);
+        let still_listed = source_closed(None, true);
+        assert_eq!(still_listed.code, ErrorCode::Internal);
+        assert_eq!(still_listed.message, refused.message);
     }
 
     #[test]

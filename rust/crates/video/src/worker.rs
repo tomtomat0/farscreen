@@ -469,7 +469,7 @@ impl Worker {
         let now = Timestamp::now();
         if let Some(Subscription { capture, .. }) = &route.capture {
             if capture.is_closed() {
-                self.report_source_closed();
+                self.report_source_closed(None);
             } else if now.since(self.rate_checked) > CHECK_RATE {
                 self.rate_checked = now;
                 capture.limit_rate();
@@ -799,6 +799,7 @@ impl Worker {
         route.feed = None;
         match self.engine.capture(&route.device, target) {
             Ok(capture) => {
+                *self.counters.capture_failure.lock() = None;
                 // With constant pacing the timer decides, and waking for pictures is a waste.
                 let live = self.spec.pacing == Pacing::Live;
                 let signal = live.then(|| Arc::clone(&self.signal));
@@ -809,12 +810,16 @@ impl Worker {
             Err(err) => {
                 tracing::warn!(%err, ?target, "cannot capture the source");
                 route.capture = None;
-                self.report_source_closed();
+                // Windows names a source that is gone only by failing to open it.
+                let refused = !matches!(err, VideoError::SourceGone);
+                self.report_source_closed(refused.then_some(err));
             }
         }
     }
 
-    fn report_source_closed(&mut self) {
+    /// `failure` is the error of a capture that Windows refused, `None` when the source is gone.
+    fn report_source_closed(&mut self, failure: Option<VideoError>) {
+        *self.counters.capture_failure.lock() = failure;
         if !std::mem::replace(&mut self.source_closed, true) {
             tracing::info!("the capture source is closed");
             self.emit(VideoEvent::SourceClosed);

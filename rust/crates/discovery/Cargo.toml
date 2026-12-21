@@ -9,7 +9,6 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-bytes.workspace = true
 farscreen-core.workspace = true
 farscreen-model.workspace = true
 farscreen-net.workspace = true

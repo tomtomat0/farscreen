@@ -10,6 +10,7 @@
 //! they are awaited.
 
 mod basics;
+mod decode;
 mod engine;
 mod files;
 mod http;
@@ -19,6 +20,7 @@ mod services;
 mod streams;
 
 pub use basics::*;
+pub use decode::*;
 pub use engine::*;
 pub use files::*;
 pub use http::*;

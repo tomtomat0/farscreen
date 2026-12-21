@@ -26,6 +26,7 @@ pub mod subtitles;
 mod tools;
 
 pub use library::{Decodable, DecodeProbe, Decoded, Library, MediaDeps, MediaOptions};
+// The decoder types are core's contract (5.2); they are named here too for callers of media.
 pub use tools::decode::{
     DecodeRequest, DecoderFactory, FfmpegDecoder, Nv12Frame, PCM_CHANNELS, PCM_RATE, PcmChunk,
     decoder_factory,

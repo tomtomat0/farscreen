@@ -300,7 +300,7 @@ fn a_real_file_plays_to_its_end_when_told() {
         sound: true,
         picture: false,
     };
-    let player = Player::start(input, wanted, move |event| {
+    let player = Player::start(input, wanted, None, move |event| {
         let _ = send.send(event);
     })
     .unwrap();
@@ -346,7 +346,7 @@ fn dropping_a_player_discards_its_queued_actions() {
     };
     let (send, events) = crossbeam_channel::unbounded();
     let (release, gate) = crossbeam_channel::bounded(1);
-    let player = Player::start(input, Wanted { sound: true, picture: false }, move |event| {
+    let player = Player::start(input, Wanted { sound: true, picture: false }, None, move |event| {
         let paused = matches!(&event, PlayerEvent::Status(status) if status.state == PlaybackState::Paused);
         let _ = send.send(event);
         if paused {

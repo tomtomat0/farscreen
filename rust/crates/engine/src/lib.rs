@@ -13,6 +13,7 @@ mod client;
 mod clock;
 mod control;
 mod convert;
+mod ffmpeg;
 mod player;
 mod sources;
 mod thumbs;
@@ -28,8 +29,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use farscreen_core::{
-    EngineCapabilities, EngineClient, Events, Opened, Pipeline, PipelineEvent, PipelineSpec,
-    PreviewReady, Result, Task,
+    DecoderFactory, EngineCapabilities, EngineClient, Events, Opened, Pipeline, PipelineEvent,
+    PipelineSpec, PreviewReady, Result, Task,
 };
 
 pub use sources::{List, Sources};
@@ -68,11 +69,22 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Must be called on the core thread, inside its runtime.
+    /// Must be called on the core thread, inside its runtime. Files that need ffmpeg are
+    /// refused as `Unsupported`; see [`Engine::with_decoder`].
     pub fn new(options: EngineOptions) -> Rc<Self> {
+        Self::build(options, None)
+    }
+
+    /// Like [`Engine::new`], and plays files that need ffmpeg with `decoder`, which app gets from
+    /// media (`farscreen_media::decoder_factory`, section 5.2).
+    pub fn with_decoder(options: EngineOptions, decoder: DecoderFactory) -> Rc<Self> {
+        Self::build(options, Some(decoder))
+    }
+
+    fn build(options: EngineOptions, decoder: Option<DecoderFactory>) -> Rc<Self> {
         let options = Arc::new(options);
         let probe = Arc::new(probe);
-        let client = Client::new(move |post| RealBackend::new(post, options), probe);
+        let client = Client::new(move |post| RealBackend::new(post, options, decoder), probe);
         Rc::new(Self { client })
     }
 }

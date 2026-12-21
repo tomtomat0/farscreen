@@ -11,12 +11,15 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use farscreen_codec::{CodecError, ColorMatrix, FileReader, Next, Picture, Sound, Wanted};
-use farscreen_core::{FileInput, PlayerAction, PlayerStatus};
+use farscreen_core::{
+    DecodeRequest, DecoderFactory, FileInput, PcmChunk, PlayerAction, PlayerStatus,
+};
 use farscreen_model::{FarscreenError, PlaybackState};
 use farscreen_rtc::audio::PcmFeed;
 use farscreen_video::{Colors, FeedPicture, FrameFeed, Matrix, Nv12};
 
 use crate::clock;
+use crate::ffmpeg::FfmpegMedia;
 
 /// How often the position is told while playing.
 const REPORT: Duration = Duration::from_millis(500);
@@ -406,10 +409,12 @@ pub(crate) struct Player {
 }
 
 impl Player {
-    /// Opens the file on a thread of its own. `report` runs on that thread.
+    /// Opens the file on a thread of its own. `report` runs on that thread. With `decoder`, a
+    /// file whose input names ffmpeg is decoded by it (5.2); without, the caller refuses those.
     pub(crate) fn start(
         input: FileInput,
         wanted: Wanted,
+        decoder: Option<DecoderFactory>,
         report: impl Fn(PlayerEvent) + Send + 'static,
     ) -> Result<Self, FarscreenError> {
         let (orders, inbox) = crossbeam_channel::unbounded();
@@ -417,7 +422,7 @@ impl Player {
         let worker_stopped = stopped.clone();
         std::thread::Builder::new()
             .name("farscreen-player".into())
-            .spawn(move || run(input, wanted, &inbox, &worker_stopped, &report))
+            .spawn(move || run(input, wanted, decoder, &inbox, &worker_stopped, &report))
             .map_err(|err| {
                 crate::convert::internal("The file could not be played.").with_source(err)
             })?;
@@ -437,13 +442,47 @@ impl Drop for Player {
     }
 }
 
+/// What an opened file has.
+struct Tracks {
+    duration: Option<Duration>,
+    /// The rate of its sound, when it has sound.
+    sound_rate: Option<u32>,
+    picture: bool,
+}
+
 fn run(
     input: FileInput,
     wanted: Wanted,
+    decoder: Option<DecoderFactory>,
     inbox: &Receiver<Order>,
     stopped: &AtomicBool,
     report: &dyn Fn(PlayerEvent),
 ) {
+    if let (Some(ffmpeg), Some(factory)) = (&input.ffmpeg, &decoder) {
+        let request = DecodeRequest {
+            ffmpeg: ffmpeg.clone(),
+            path: input.path.clone(),
+            start_sec: start_of(&input).as_secs_f64(),
+            sound: wanted.sound,
+            picture: wanted.picture,
+        };
+        let media = match FfmpegMedia::open(factory, &request) {
+            Ok(media) => media,
+            Err(err) => {
+                tracing::warn!(%err, "ffmpeg could not open a file");
+                let error = CodecError::Unsupported(format!("ffmpeg: {err}"));
+                report(PlayerEvent::Opened(Err(error.into())));
+                return;
+            }
+        };
+        // ffmpeg's pipe tells no length; the session knows it from probing.
+        let tracks = Tracks {
+            duration: None,
+            sound_rate: wanted.sound.then_some(PcmChunk::RATE),
+            picture: media.picture_format().is_some(),
+        };
+        return play(media, tracks, &input, wanted, inbox, stopped, report);
+    }
     let reader = match FileReader::open(&input.path, wanted) {
         Ok(reader) => reader,
         Err(err) => {
@@ -452,12 +491,33 @@ fn run(
             return;
         }
     };
+    let info = *reader.info();
+    let tracks = Tracks {
+        duration: info.duration,
+        sound_rate: info.sound.ready().map(|format| format.sample_rate),
+        picture: info.picture.ready().is_some(),
+    };
+    play(reader, tracks, &input, wanted, inbox, stopped, report);
+}
+
+fn start_of(input: &FileInput) -> Duration {
+    Duration::try_from_secs_f64(input.start_sec).unwrap_or_default()
+}
+
+fn play<M: Media>(
+    media: M,
+    tracks: Tracks,
+    input: &FileInput,
+    wanted: Wanted,
+    inbox: &Receiver<Order>,
+    stopped: &AtomicBool,
+    report: &dyn Fn(PlayerEvent),
+) {
     if stopped.load(Ordering::Acquire) {
         return;
     }
-    let info = *reader.info();
-    let sound = match info.sound.ready() {
-        Some(format) => match PcmFeed::new(format.sample_rate) {
+    let sound = match tracks.sound_rate {
+        Some(rate) => match PcmFeed::new(rate) {
             Ok(feed) => Some(Arc::new(feed)),
             Err(err) => {
                 report(PlayerEvent::Opened(Err(crate::convert::audio_error(err))));
@@ -466,7 +526,7 @@ fn run(
         },
         None => None,
     };
-    let frames = info.picture.ready().map(|_| FrameFeed::new());
+    let frames = tracks.picture.then(FrameFeed::new);
     if wanted.picture && frames.is_none() {
         let error = CodecError::Unsupported("the picture track could not be decoded".into());
         report(PlayerEvent::Opened(Err(error.into())));
@@ -477,14 +537,13 @@ fn run(
         sound: sound.clone(),
     };
     let mut playback = Playback::new(
-        reader,
+        media,
         feeds,
         sound.is_some(),
         frames.is_some(),
-        info.duration,
+        tracks.duration,
     );
-    let start = Duration::try_from_secs_f64(input.start_sec).unwrap_or_default();
-    if let Err(error) = playback.open_at(start, Instant::now()) {
+    if let Err(error) = playback.open_at(start_of(input), Instant::now()) {
         report(PlayerEvent::Opened(Err(error)));
         return;
     }
