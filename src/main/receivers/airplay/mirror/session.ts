@@ -75,6 +75,8 @@ const SETUP_SHAPE_REJECTED = new Set([400, 406, 415, 455, 501])
 /** Formats when the receiver does not tell its display (the configuration known to work on Apple TV). */
 const FALLBACK_DISPLAY = { width: 1280, height: 720, fps: 30 }
 const MAX_KBPS = 8000
+/** Never fewer pictures a second: a near-still stream leaves Apple TVs on the first picture. */
+export const MIN_MIRROR_FPS = 10
 
 export interface MirrorOptions {
   /** Authenticated control connection (HAP-encrypted when `secret` is set). Owned by the caller. */
@@ -137,7 +139,7 @@ export function mirrorFormat(want: MirrorFormat, display: DisplayInfo | null): M
   return {
     width: even(want.width * scale),
     height: even(want.height * scale),
-    fps: Math.max(1, Math.min(want.fps, limit.fps || 30, 60)),
+    fps: Math.max(MIN_MIRROR_FPS, Math.min(want.fps, limit.fps || 30, 60)),
     maxVideoKbps: Math.max(500, Math.min(want.maxVideoKbps, MAX_KBPS)),
   }
 }
@@ -163,7 +165,21 @@ export function displayOf(info: { [key: string]: PlistValue } | undefined): Disp
   const width = pick('widthPixels', 'width')
   const height = pick('heightPixels', 'height')
   if (!width || !height) return null
-  return { width, height, fps: pick('maxFPS', 'refreshRate') || 30 }
+  return { width, height, fps: displayRate(pick('maxFPS'), pick('refreshRate')) }
+}
+
+/** Lowest display rate believed; anything below is a misread value, not a display. */
+const MIN_DISPLAY_FPS = 10
+
+/**
+ * Frames per second of a receiver display. maxFPS is a rate. refreshRate is the time of one frame in
+ * seconds on Apple TVs (0.0166… for 60 Hz), but read it as Hz too when it is clearly a rate.
+ * Unknown or implausible values give 30: sending 1 frame per second freezes the picture.
+ */
+export function displayRate(maxFps: number, refreshRate: number): number {
+  const rates = [maxFps, refreshRate > 0 && refreshRate < 1 ? 1 / refreshRate : refreshRate]
+  const rate = rates.find(r => r >= MIN_DISPLAY_FPS)
+  return rate === undefined ? 30 : Math.round(rate)
 }
 
 /** A 63-bit stream id (the receiver formats it as unsigned decimal). */
@@ -241,7 +257,10 @@ export class MirrorSession extends Emitter<MirrorSinkEvents> implements MirrorSi
   private sent = 0
   private dropped = 0
   /** Delay figures since the last report: capture->encoded, encoded->sent (ms). */
-  private timing0 = { n: 0, encode: 0, encodeMax: 0, deliver: 0, deliverMax: 0, at: 0, bytes: 0 }
+  private timing0 = { n: 0, encode: 0, encodeMax: 0, deliver: 0, deliverMax: 0, at: 0, bytes: 0, late: 0 }
+  /** Clock requests answered, and whether the first report went to the normal log. */
+  private timingRequests = 0
+  private reported = false
   private eventPort = 0
   /** supportedFormats.screenStream of the receiver's /info (sound formats it takes), when told. */
   private screenFormats: number | null = null
@@ -539,7 +558,10 @@ export class MirrorSession extends Emitter<MirrorSinkEvents> implements MirrorSi
       // 0xd2 requests only: answering a 0xd3 reply would start an endless ping-pong.
       if (msg.length < 32 || msg[1] !== 0xd2) return
       const reply = timingReply(msg, nowMs())
-      if (reply && !this.ended) socket.send(reply, from.port, from.address)
+      if (reply && !this.ended) {
+        this.timingRequests++
+        socket.send(reply, from.port, from.address)
+      }
     }).then(socket => {
       this.timing = socket
       return socket.address().port
@@ -727,13 +749,22 @@ export class MirrorSession extends Emitter<MirrorSinkEvents> implements MirrorSi
     t.deliver += deliver
     t.encodeMax = Math.max(t.encodeMax, encode)
     t.deliverMax = Math.max(t.deliverMax, deliver)
+    // Due on screen VIDEO_LEAD_MS after capture: later than that, a receiver may skip it.
+    if (now - meta.captureMs > VIDEO_LEAD_MS) t.late++
     if (!t.at) t.at = now
     if (now - t.at < 10_000) return
     const secs = (now - t.at) / 1000
-    this.o.log.debug(`mirroring: ${(t.n / secs).toFixed(1)} fps, ${((t.bytes * 8) / secs / 1000).toFixed(0)} kbit/s, ` +
+    const line = `mirroring: ${(t.n / secs).toFixed(1)} fps, ${((t.bytes * 8) / secs / 1000).toFixed(0)} kbit/s, ` +
       `capture->encoded ${(t.encode / t.n).toFixed(1)} ms (max ${t.encodeMax.toFixed(0)}), ` +
-      `encoded->sent ${(t.deliver / t.n).toFixed(1)} ms (max ${t.deliverMax.toFixed(0)}), dropped ${this.dropped}, queued ${this.data?.writableLength ?? 0} B`)
-    this.timing0 = { n: 0, encode: 0, encodeMax: 0, deliver: 0, deliverMax: 0, at: now, bytes: 0 }
+      `encoded->sent ${(t.deliver / t.n).toFixed(1)} ms (max ${t.deliverMax.toFixed(0)}), late ${t.late}, dropped ${this.dropped}, ` +
+      `queued ${this.data?.writableLength ?? 0} B, clock requests ${this.timingRequests}, sound ${this.audioStream ? 'on' : 'off'}`
+    // The first report goes to the normal log, so a report from a classroom shows how the stream started.
+    if (this.reported) this.o.log.debug(line)
+    else this.o.log.info(line)
+    this.reported = true
+    // Only NTP receivers ask us for the time; without it they cannot place later pictures.
+    if (this.timing && this.timingRequests === 0) this.o.log.warn('the receiver has not asked this PC for the time, so it may hold the first picture')
+    this.timing0 = { n: 0, encode: 0, encodeMax: 0, deliver: 0, deliverMax: 0, at: now, bytes: 0, late: 0 }
   }
 
   get stats(): { sent: number; dropped: number; audioPackets: number; audioResent: number } {
