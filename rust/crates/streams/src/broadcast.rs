@@ -297,7 +297,8 @@ impl Inner {
             QueueState::Ending
         };
         client.queue.borrow_mut().end(state);
-        self.events.send(LiveStreamEvent::Clients(self.clients.len()));
+        self.events
+            .send(LiveStreamEvent::Clients(self.clients.len()));
     }
 
     /// Forgets clients whose body went while the broadcaster was busy.
@@ -305,7 +306,8 @@ impl Inner {
         let before = self.clients.len();
         self.clients.retain(|c| !c.queue.borrow().gone);
         if self.clients.len() != before {
-            self.events.send(LiveStreamEvent::Clients(self.clients.len()));
+            self.events
+                .send(LiveStreamEvent::Clients(self.clients.len()));
         }
     }
 }

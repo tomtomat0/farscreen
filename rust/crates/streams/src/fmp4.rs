@@ -36,7 +36,9 @@ impl Mp4Tracks {
     /// RFC 6381 names in track order.
     pub fn codecs(&self) -> Vec<String> {
         let video = self.video.as_ref().map(|c| h264::codec_string(&c.sps));
-        let audio = self.audio.map(|_| format!("mp4a.40.{}", AacConfig::OBJECT_TYPE));
+        let audio = self
+            .audio
+            .map(|_| format!("mp4a.40.{}", AacConfig::OBJECT_TYPE));
         video.into_iter().chain(audio).collect()
     }
 }
@@ -80,7 +82,8 @@ impl BoxWriter {
     /// A full box: version and flags follow the type.
     fn begin_full(&mut self, kind: &[u8; 4], version: u8, flags: u32) {
         self.begin(kind);
-        self.out.put_u32((u32::from(version) << 24) | (flags & 0x00ff_ffff));
+        self.out
+            .put_u32((u32::from(version) << 24) | (flags & 0x00ff_ffff));
     }
 
     fn end(&mut self) {
@@ -187,7 +190,11 @@ fn trak(w: &mut BoxWriter, id: u32, video: Option<&H264Config>, audio: Option<Aa
     w.u32(0);
     w.bytes(if audio.is_some() { b"soun" } else { b"vide" });
     w.zeros(12);
-    w.bytes(if audio.is_some() { b"Sound\0" } else { b"Video\0" });
+    w.bytes(if audio.is_some() {
+        b"Sound\0"
+    } else {
+        b"Video\0"
+    });
     w.end();
 
     w.begin(b"minf");

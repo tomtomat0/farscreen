@@ -46,8 +46,15 @@ impl http_body::Body for WireBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         match self.get_mut() {
-            Self::Full(data) => Poll::Ready(data.take().filter(|d| !d.is_empty()).map(|d| Ok(Frame::data(d)))),
-            Self::Stream { data, .. } => data.as_mut().poll_next(cx).map(|item| item.map(|r| r.map(Frame::data))),
+            Self::Full(data) => Poll::Ready(
+                data.take()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| Ok(Frame::data(d))),
+            ),
+            Self::Stream { data, .. } => data
+                .as_mut()
+                .poll_next(cx)
+                .map(|item| item.map(|r| r.map(Frame::data))),
         }
     }
 
@@ -77,7 +84,9 @@ impl Asked {
     pub fn of(method: &Method, version: Version, headers: &HeaderMap) -> Self {
         let tokens = |token: &str| {
             let values = headers.get_all(CONNECTION).iter();
-            let mut words = values.filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+            let mut words = values
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','));
             words.any(|w| w.trim().eq_ignore_ascii_case(token))
         };
         let close = if version == Version::HTTP_11 {
@@ -193,5 +202,6 @@ pub fn bare(status: StatusCode, headers: HeaderMap, spellings: &Extensions) -> R
 /// The current time as `Date` wants it, like JavaScript's `toUTCString`.
 pub fn http_date() -> HeaderValue {
     let text = httpdate::fmt_http_date(SystemTime::now());
-    HeaderValue::from_str(&text).unwrap_or(HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"))
+    HeaderValue::from_str(&text)
+        .unwrap_or(HeaderValue::from_static("Thu, 01 Jan 1970 00:00:00 GMT"))
 }

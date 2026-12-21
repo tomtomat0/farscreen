@@ -32,7 +32,12 @@ fn handler(make: impl Fn() -> farscreen_core::Result<HttpReply> + 'static) -> Ht
 }
 
 fn text(body: &'static str) -> HttpHandler {
-    handler(move || Ok(HttpReply::new(StatusCode::OK, Body::Full(Bytes::from_static(body.as_bytes())))))
+    handler(move || {
+        Ok(HttpReply::new(
+            StatusCode::OK,
+            Body::Full(Bytes::from_static(body.as_bytes())),
+        ))
+    })
 }
 
 #[tokio::test(flavor = "local")]
@@ -45,9 +50,15 @@ async fn published_files_full_head_range_416_validators_dispose() {
     opts.headers.insert(extra, HeaderValue::from_static("yes"));
     let published = rig.server.publish_file(&file, opts);
     let path = published.path.clone();
-    let shape = path.strip_prefix("/media/").and_then(|p| p.strip_suffix("/Hello-world-1.mp4"));
+    let shape = path
+        .strip_prefix("/media/")
+        .and_then(|p| p.strip_suffix("/Hello-world-1.mp4"));
     assert_eq!(shape.map(str::len), Some(24), "{path}");
-    assert!(rig.server.base_url_for(None).starts_with("http://127.0.0.1:"));
+    assert!(
+        rig.server
+            .base_url_for(None)
+            .starts_with("http://127.0.0.1:")
+    );
     let port = rig.port();
 
     let full = raw(port, "GET", &path, &[]).await;
@@ -71,11 +82,28 @@ async fn published_files_full_head_range_416_validators_dispose() {
     assert_eq!(bad.status, 416);
     assert_eq!(bad.header("content-range"), Some("bytes */1000"));
 
-    let same = raw(port, "GET", &path, &[("Range", "bytes=0-1"), ("If-Range", &etag)]).await;
+    let same = raw(
+        port,
+        "GET",
+        &path,
+        &[("Range", "bytes=0-1"), ("If-Range", &etag)],
+    )
+    .await;
     assert_eq!(same.status, 206);
-    let changed = raw(port, "GET", &path, &[("Range", "bytes=0-1"), ("If-Range", "\"other\"")]).await;
+    let changed = raw(
+        port,
+        "GET",
+        &path,
+        &[("Range", "bytes=0-1"), ("If-Range", "\"other\"")],
+    )
+    .await;
     assert_eq!(changed.status, 200);
-    assert_eq!(raw(port, "GET", &path, &[("If-None-Match", &etag)]).await.status, 304);
+    assert_eq!(
+        raw(port, "GET", &path, &[("If-None-Match", &etag)])
+            .await
+            .status,
+        304
+    );
     assert_eq!(raw(port, "OPTIONS", &path, &[]).await.status, 204);
     assert_eq!(raw(port, "DELETE", &path, &[]).await.status, 405);
 
@@ -87,22 +115,37 @@ async fn published_files_full_head_range_416_validators_dispose() {
 async fn published_buffers_subtitles_get_a_sub_url_empty_documents_work() {
     let rig = Rig::start(|_| {}).await;
     let data = Bytes::from("WEBVTT\n\nä");
-    let vtt = rig.server.publish_bytes(data.clone(), options("text/vtt", Some("x.vtt")));
-    let token = vtt.path.strip_prefix("/sub/").and_then(|p| p.strip_suffix(".vtt"));
+    let vtt = rig
+        .server
+        .publish_bytes(data.clone(), options("text/vtt", Some("x.vtt")));
+    let token = vtt
+        .path
+        .strip_prefix("/sub/")
+        .and_then(|p| p.strip_suffix(".vtt"));
     assert!(token.is_some_and(|t| t.len() == 24), "{}", vtt.path);
     let answer = raw(rig.port(), "GET", &vtt.path, &[]).await;
-    assert_eq!(answer.header("content-type"), Some("text/vtt; charset=utf-8"));
+    assert_eq!(
+        answer.header("content-type"),
+        Some("text/vtt; charset=utf-8")
+    );
     assert_eq!(answer.body, data);
-    let empty = rig.server.publish_bytes(Bytes::new(), options("text/plain", Some("e.txt")));
+    let empty = rig
+        .server
+        .publish_bytes(Bytes::new(), options("text/plain", Some("e.txt")));
     let answer = raw(rig.port(), "GET", &empty.path, &[]).await;
     assert_eq!(answer.status, 200);
     assert_eq!(answer.header("content-length"), Some("0"));
     assert!(answer.body.is_empty());
     // The TypeScript refused a header with a line break; `HeaderValue` cannot hold one. A type
     // that is no header value is sent as bytes instead.
-    let odd = rig.server.publish_bytes(Bytes::new(), options("text/plain\r\nB: y", Some("o")));
+    let odd = rig
+        .server
+        .publish_bytes(Bytes::new(), options("text/plain\r\nB: y", Some("o")));
     let answer = raw(rig.port(), "GET", &odd.path, &[]).await;
-    assert_eq!(answer.header("content-type"), Some("application/octet-stream"));
+    assert_eq!(
+        answer.header("content-type"),
+        Some("application/octet-stream")
+    );
 }
 
 #[tokio::test(flavor = "local")]
@@ -110,13 +153,20 @@ async fn deleted_files_answer_404_a_client_that_aborts_does_not_break_the_server
     let rig = Rig::start(|_| {}).await;
     let gone = rig.dir.path().join("gone.bin");
     std::fs::write(&gone, "x").unwrap();
-    let published = rig.server.publish_file(&gone, options("application/octet-stream", None));
+    let published = rig
+        .server
+        .publish_file(&gone, options("application/octet-stream", None));
     std::fs::remove_file(&gone).unwrap();
-    assert_eq!(raw(rig.port(), "GET", &published.path, &[]).await.status, 404);
+    assert_eq!(
+        raw(rig.port(), "GET", &published.path, &[]).await.status,
+        404
+    );
 
     let big = rig.dir.path().join("big.bin");
     std::fs::write(&big, vec![7; 30 * 1024 * 1024]).unwrap();
-    let b = rig.server.publish_file(&big, options("application/octet-stream", None));
+    let b = rig
+        .server
+        .publish_file(&big, options("application/octet-stream", None));
     let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
     let request = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", b.path);
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -142,7 +192,9 @@ async fn dispose_cuts_a_transfer_that_is_still_running() {
     let big = rig.dir.path().join("big2.bin");
     let size = 30 * 1024 * 1024;
     std::fs::write(&big, vec![7; size]).unwrap();
-    let b = rig.server.publish_file(&big, options("application/octet-stream", None));
+    let b = rig
+        .server
+        .publish_file(&big, options("application/octet-stream", None));
     let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
     let request = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", b.path);
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -157,7 +209,9 @@ async fn dispose_cuts_a_transfer_that_is_still_running() {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), read_all).await.expect("cut in time");
+    tokio::time::timeout(Duration::from_secs(5), read_all)
+        .await
+        .expect("cut in time");
     assert!(received < size, "{received}");
 }
 
@@ -194,13 +248,26 @@ async fn static_pages_come_from_a_fixed_list_no_traversal() {
 #[tokio::test(flavor = "local")]
 async fn api_info_and_the_host_check_on_api() {
     let rig = Rig::start(|_| {}).await;
-    let info = raw(rig.port(), "GET", "/api/info", &[("Origin", "http://evil.example")]).await;
+    let info = raw(
+        rig.port(),
+        "GET",
+        "/api/info",
+        &[("Origin", "http://evil.example")],
+    )
+    .await;
     let json: serde_json::Value = serde_json::from_slice(&info.body).unwrap();
-    let expected = serde_json::json!({ "app": "Farscreen", "name": "Study PC", "version": "1.2.3" });
+    let expected =
+        serde_json::json!({ "app": "Farscreen", "name": "Study PC", "version": "1.2.3" });
     assert_eq!(json, expected);
     // Other web sites cannot read the computer name.
     assert_eq!(info.header("access-control-allow-origin"), None);
-    let foreign = raw(rig.port(), "GET", "/api/info", &[("Host", "evil.example:4747")]).await;
+    let foreign = raw(
+        rig.port(),
+        "GET",
+        "/api/info",
+        &[("Host", "evil.example:4747")],
+    )
+    .await;
     assert_eq!(foreign.status, 403);
 }
 
@@ -210,13 +277,19 @@ async fn published_files_cannot_run_scripts_in_the_origin_of_our_pages() {
     let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
     let mut opts = options("image/svg+xml", Some("x.svg"));
     let policy = HeaderName::from_static("content-security-policy");
-    opts.headers.insert(policy, HeaderValue::from_static("script-src *"));
-    let svg = rig.server.publish_bytes(Bytes::from_static(svg.as_bytes()), opts);
+    opts.headers
+        .insert(policy, HeaderValue::from_static("script-src *"));
+    let svg = rig
+        .server
+        .publish_bytes(Bytes::from_static(svg.as_bytes()), opts);
     let answer = raw(rig.port(), "GET", &svg.path, &[]).await;
     assert_eq!(answer.header("content-security-policy"), Some("sandbox"));
     // TVs may still fetch it.
     assert_eq!(answer.header("access-control-allow-origin"), Some("*"));
-    let vtt = rig.server.publish_bytes(Bytes::from_static(b"WEBVTT"), options("text/vtt", Some("x.vtt")));
+    let vtt = rig.server.publish_bytes(
+        Bytes::from_static(b"WEBVTT"),
+        options("text/vtt", Some("x.vtt")),
+    );
     let answer = raw(rig.port(), "GET", &vtt.path, &[]).await;
     assert_eq!(answer.header("content-security-policy"), Some("sandbox"));
 }
@@ -245,7 +318,10 @@ async fn one_address_cannot_take_all_connections() {
         assert!(!closed_soon(socket).await);
     }
     if let Ok(mut extra) = TcpStream::connect((LOOPBACK, port)).await {
-        assert!(closed_soon(&mut extra).await, "the fourth connection is cut");
+        assert!(
+            closed_soon(&mut extra).await,
+            "the fourth connection is cut"
+        );
     }
     sockets.pop();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -260,7 +336,10 @@ async fn routes_longest_prefix_wins_errors_become_500_dispose_removes() {
     let rig = Rig::start(|_| {}).await;
     let a = rig.server.route("/live/", text("short"));
     let b = rig.server.route("/live/abc/", text("long"));
-    let c = rig.server.route("/exact", handler(|| Err(FarscreenError::new(ErrorCode::Internal, "boom"))));
+    let c = rig.server.route(
+        "/exact",
+        handler(|| Err(FarscreenError::new(ErrorCode::Internal, "boom"))),
+    );
     let d = rig.server.route("/broken", handler(|| panic!("boom")));
     let port = rig.port();
     assert_eq!(raw(port, "GET", "/live/abc/x", &[]).await.body, b"long");
@@ -288,7 +367,10 @@ async fn a_busy_fixed_port_falls_back_with_a_notice_start_stop_and_restart_may_r
     assert_ne!(server.port(), 0);
     assert_ne!(server.port(), port);
     let notices = rig.base.notices.list();
-    assert!(notices.iter().any(|n| n.text.contains(&port.to_string())), "{notices:?}");
+    assert!(
+        notices.iter().any(|n| n.text.contains(&port.to_string())),
+        "{notices:?}"
+    );
     tokio::join!(server.stop(), server.stop());
     assert_eq!(server.port(), 0);
 
@@ -317,7 +399,10 @@ async fn stop_ends_endless_responses() {
     });
     let _route = rig.server.route("/live/", endless);
     let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
-    stream.write_all(b"GET /live/1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    stream
+        .write_all(b"GET /live/1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
     let mut first = [0; 256];
     assert!(stream.read(&mut first).await.unwrap() > 0);
     let started = tokio::time::Instant::now();
@@ -336,7 +421,11 @@ async fn request_bodies_get_413_and_slow_heads_are_dropped() {
         b"POST /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
     )
     .await;
-    assert!(posted.starts_with(b"HTTP/1.1 413 "), "{}", String::from_utf8_lossy(&posted));
+    assert!(
+        posted.starts_with(b"HTTP/1.1 413 "),
+        "{}",
+        String::from_utf8_lossy(&posted)
+    );
 
     // An idle connection and a head that never ends are both closed after the limit.
     for start in [&b""[..], b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n"] {
@@ -366,7 +455,10 @@ async fn a_client_that_goes_away_drops_the_handler() {
     });
     let _route = rig.server.route("/hls/", waiting);
     let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
-    stream.write_all(b"GET /hls/x/index.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    stream
+        .write_all(b"GET /hls/x/index.m3u8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     drop(stream);
     until(|| dropped.get()).await;

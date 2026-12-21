@@ -93,7 +93,9 @@ mod tests {
 
     #[test]
     fn start_codes_of_both_lengths() {
-        let data = [0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 0x65, 1, 2, 0, 0, 0, 0, 1, 0x41, 3];
+        let data = [
+            0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 0x65, 1, 2, 0, 0, 0, 0, 1, 0x41, 3,
+        ];
         let nals = split_annex_b(&data);
         assert_eq!(nals, [&[9, 0xf0][..], &[0x65, 1, 2], &[0x41, 3]]);
         assert!(split_annex_b(&[1, 2, 3]).is_empty());

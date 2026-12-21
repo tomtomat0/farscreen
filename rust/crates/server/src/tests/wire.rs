@@ -49,17 +49,34 @@ fn live(pieces: usize, seed: u8) -> HttpHandler {
             ("transfermode.dlna.org", "Streaming"),
         ];
         for (name, value) in headers {
-            reply.headers.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+            reply.headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
         }
-        let features = HeaderValue::from_str(&DlnaFeatures { live: true, ..Default::default() }.header());
-        reply.headers.insert(HeaderName::from_static("contentfeatures.dlna.org"), features.unwrap());
-        reply.headers.insert(HeaderName::from_static("accept-ranges"), HeaderValue::from_static("none"));
+        let features = HeaderValue::from_str(
+            &DlnaFeatures {
+                live: true,
+                ..Default::default()
+            }
+            .header(),
+        );
+        reply.headers.insert(
+            HeaderName::from_static("contentfeatures.dlna.org"),
+            features.unwrap(),
+        );
+        reply.headers.insert(
+            HeaderName::from_static("accept-ranges"),
+            HeaderValue::from_static("none"),
+        );
         Box::pin(async move { Ok(reply) })
     })
 }
 
 fn expected_live(pieces: usize, seed: u8) -> Vec<u8> {
-    (0..pieces).flat_map(|i| pattern(64 * 1024, seed.wrapping_add(i as u8))).collect()
+    (0..pieces)
+        .flat_map(|i| pattern(64 * 1024, seed.wrapping_add(i as u8)))
+        .collect()
 }
 
 /// Names and order compared with what `src/main/server/files.ts` sent under Node 26 for the same
@@ -70,9 +87,16 @@ async fn header_names_are_spelled_as_node_wrote_them() {
     let file = rig.dir.path().join("film.mp4");
     std::fs::write(&file, pattern(1000, 0)).unwrap();
     let mut headers = HeaderMap::new();
-    let features = DlnaFeatures { seekable: true, ..Default::default() }.header();
+    let features = DlnaFeatures {
+        seekable: true,
+        ..Default::default()
+    }
+    .header();
     let features = HeaderValue::from_str(&features).unwrap();
-    headers.insert(HeaderName::from_static("contentfeatures.dlna.org"), features);
+    headers.insert(
+        HeaderName::from_static("contentfeatures.dlna.org"),
+        features,
+    );
     let mode = HeaderValue::from_static("Streaming");
     headers.insert(HeaderName::from_static("transfermode.dlna.org"), mode);
     let options = PublishOptions {
@@ -109,7 +133,11 @@ async fn header_names_are_spelled_as_node_wrote_them() {
         "Connection: keep-alive",
         "Keep-Alive: timeout=15",
     ];
-    assert!(answer.head.starts_with("HTTP/1.1 200 OK\r\n"), "{}", answer.head);
+    assert!(
+        answer.head.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{}",
+        answer.head
+    );
     assert_eq!(names_and_values(&answer.head), expected);
     assert_eq!(answer.body, pattern(1000, 0));
 }
@@ -117,9 +145,17 @@ async fn header_names_are_spelled_as_node_wrote_them() {
 #[tokio::test(flavor = "local")]
 async fn small_answers_carry_nodes_own_headers() {
     let rig = Rig::start(|_| {}).await;
-    let bytes = exchange(rig.port(), b"GET /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").await;
+    let bytes = exchange(
+        rig.port(),
+        b"GET /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
     let answer = parse(&bytes, false);
-    assert!(answer.head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{}", answer.head);
+    assert!(
+        answer.head.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{}",
+        answer.head
+    );
     let expected = [
         "Content-Type: text/plain; charset=utf-8",
         "Content-Length: 10",
@@ -131,8 +167,16 @@ async fn small_answers_carry_nodes_own_headers() {
     assert_eq!(names_and_values(&answer.head), expected);
     assert_eq!(answer.body, b"Not found\n");
     // HTTP/1.0 clients got HTTP/1.1 from Node too.
-    let bytes = exchange(rig.port(), b"GET /api/info HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").await;
-    assert!(bytes.starts_with(b"HTTP/1.1 200 OK\r\n"), "{}", String::from_utf8_lossy(&bytes));
+    let bytes = exchange(
+        rig.port(),
+        b"GET /api/info HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    assert!(
+        bytes.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
     assert!(find(&bytes, b"\r\nConnection: close\r\n").is_some());
 }
 
@@ -140,9 +184,17 @@ async fn small_answers_carry_nodes_own_headers() {
 async fn a_live_answer_has_no_length_and_no_chunks() {
     let rig = Rig::start(|_| {}).await;
     let _route = rig.server.route("/live/", live(8, 3));
-    let bytes = exchange(rig.port(), b"GET /live/a HTTP/1.1\r\nHost: 127.0.0.1\r\ntransferMode.dlna.org: Streaming\r\n\r\n").await;
+    let bytes = exchange(
+        rig.port(),
+        b"GET /live/a HTTP/1.1\r\nHost: 127.0.0.1\r\ntransferMode.dlna.org: Streaming\r\n\r\n",
+    )
+    .await;
     let answer = parse(&bytes, false);
-    assert!(answer.head.starts_with("HTTP/1.1 200 OK\r\n"), "{}", answer.head);
+    assert!(
+        answer.head.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{}",
+        answer.head
+    );
     // Node set the CORS headers of media paths first, then the live handler its own.
     let expected = [
         "Access-Control-Allow-Origin: *",
@@ -162,9 +214,17 @@ async fn a_live_answer_has_no_length_and_no_chunks() {
     assert_eq!(answer.body, expected_live(8, 3));
 
     // HEAD describes it without a body.
-    let bytes = exchange(rig.port(), b"HEAD /live/a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+    let bytes = exchange(
+        rig.port(),
+        b"HEAD /live/a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
     let answer = parse(&bytes, true);
-    assert!(answer.head.starts_with("HTTP/1.1 200 OK\r\n"), "{}", answer.head);
+    assert!(
+        answer.head.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{}",
+        answer.head
+    );
     assert_eq!(answer.header("content-length"), None);
     assert_eq!(answer.header("transfer-encoding"), None);
     assert_eq!(find(&bytes, b"\r\n\r\n").unwrap() + 4, bytes.len());
@@ -211,7 +271,11 @@ async fn a_live_answer_after_a_pipelined_large_answer_to_a_slow_reader() {
     assert!(two.head.starts_with("HTTP/1.1 200 OK\r\n"), "{}", two.head);
     assert_eq!(two.header("transfer-encoding"), None);
     assert_eq!(two.header("content-length"), None);
-    assert!(two.body == expected_live(64, 9), "live body differs: {} bytes", two.body.len());
+    assert!(
+        two.body == expected_live(64, 9),
+        "live body differs: {} bytes",
+        two.body.len()
+    );
 }
 
 /// A client with a small receive buffer, so that the server's writes wait for it.
@@ -239,7 +303,10 @@ async fn throughput_of_one_large_file() {
     };
     let published = rig.server.publish_file(&file, options);
     for round in 0..3 {
-        let request = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", published.path);
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            published.path
+        );
         let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
         let started = std::time::Instant::now();
         stream.write_all(request.as_bytes()).await.unwrap();

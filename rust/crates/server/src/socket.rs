@@ -36,7 +36,10 @@ impl Shared {
     /// and nothing of an earlier answer comes before it. Then the next head gets `HTTP/1.1`.
     pub async fn patch_next_head(&self) {
         let start = self.flushes.load(Ordering::Acquire);
-        if std::env::var("NO_WAIT").is_ok() { self.patch.store(true, Ordering::Release); return; }
+        if std::env::var("NO_WAIT").is_ok() {
+            self.patch.store(true, Ordering::Release);
+            return;
+        }
         poll_fn(|cx| {
             self.flushed.register(cx.waker());
             if self.flushes.load(Ordering::Acquire) > start {

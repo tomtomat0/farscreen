@@ -103,7 +103,11 @@ pub fn send_buffer(request: &HttpRequest, data: Bytes, mime: &str, ranges: bool)
                 _ => len.saturating_sub(1),
             };
             if len == 0 || start > end || start >= len {
-                put(&mut headers, header::CONTENT_RANGE, &format!("bytes */{len}"));
+                put(
+                    &mut headers,
+                    header::CONTENT_RANGE,
+                    &format!("bytes */{len}"),
+                );
                 let mut reply = HttpReply::new(StatusCode::RANGE_NOT_SATISFIABLE, Body::Empty);
                 reply.headers = headers;
                 return reply;
@@ -114,7 +118,11 @@ pub fn send_buffer(request: &HttpRequest, data: Bytes, mime: &str, ranges: bool)
             body = data.slice(start as usize..=end as usize);
         }
     }
-    put(&mut headers, header::CONTENT_LENGTH, &body.len().to_string());
+    put(
+        &mut headers,
+        header::CONTENT_LENGTH,
+        &body.len().to_string(),
+    );
     let body = if request.method == Method::HEAD {
         Body::Empty
     } else {

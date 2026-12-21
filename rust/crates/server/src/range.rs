@@ -208,7 +208,10 @@ mod tests {
         assert_eq!(parse_range(Some("bytes=-10"), 1000), part(990, 999));
         assert_eq!(parse_range(Some("bytes=-5000"), 1000), part(0, 999));
         assert_eq!(parse_range(Some(" BYTES = 1 - 2 "), 1000), part(1, 2));
-        assert_eq!(parse_range(Some("bytes=1000-"), 1000), Wanted::Unsatisfiable);
+        assert_eq!(
+            parse_range(Some("bytes=1000-"), 1000),
+            Wanted::Unsatisfiable
+        );
         assert_eq!(parse_range(Some("bytes=-0"), 1000), Wanted::Unsatisfiable);
         assert_eq!(parse_range(Some("bytes=0-"), 0), Wanted::Unsatisfiable);
         let huge = "bytes=99999999999999999999999-";

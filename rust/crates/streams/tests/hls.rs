@@ -100,7 +100,10 @@ fn playlists_are_those_of_the_typescript_window() {
     let golden: Vec<&str> = golden.split("----\n").collect();
     assert_eq!(lists, golden);
     assert_eq!(w.file("init-1.mp4").as_deref(), Some(&b"init-b"[..]));
-    assert!(w.file("init.mp4").is_some(), "kept while a kept segment needs it");
+    assert!(
+        w.file("init.mp4").is_some(),
+        "kept while a kept segment needs it"
+    );
     let last = (w.playlist().lines())
         .filter_map(|l| l.strip_prefix("seg-"))
         .last()

@@ -150,8 +150,8 @@ impl HlsWindow {
         // A segment sliding out takes its discontinuity tag with it, which the counter must
         // reflect.
         let listed = self.options.listed;
-        if let Some(out) = (self.segments.len().checked_sub(listed + 1))
-            .and_then(|index| self.segments.get(index))
+        if let Some(out) =
+            (self.segments.len().checked_sub(listed + 1)).and_then(|index| self.segments.get(index))
             && out.discontinuity
         {
             self.discontinuity_seq += 1;

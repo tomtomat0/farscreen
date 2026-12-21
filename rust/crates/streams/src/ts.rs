@@ -71,7 +71,14 @@ fn put_timestamp(buf: &mut [u8], prefix: u8, value: i64) {
 fn pcr_field(value: i64) -> [u8; 6] {
     let v = value.rem_euclid(WRAP);
     let high = ((v / 2) as u32).to_be_bytes();
-    [high[0], high[1], high[2], high[3], (((v % 2) << 7) | 0x7e) as u8, 0]
+    [
+        high[0],
+        high[1],
+        high[2],
+        high[3],
+        (((v % 2) << 7) | 0x7e) as u8,
+        0,
+    ]
 }
 
 fn blank_packet() -> [u8; TS_PACKET] {
@@ -203,7 +210,8 @@ impl TsMuxer {
             if af > 0 {
                 p[4] = (af - 1) as u8;
                 if af > 1 {
-                    p[5] = if first && random_access { 0x40 } else { 0 } | if pcr { 0x10 } else { 0 };
+                    p[5] =
+                        if first && random_access { 0x40 } else { 0 } | if pcr { 0x10 } else { 0 };
                     if pcr {
                         p[6..12].copy_from_slice(&pcr_field(pcr_base));
                     }

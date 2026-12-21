@@ -121,7 +121,9 @@ pub fn parse(bytes: &[u8], head_only: bool) -> Answer {
         head,
         body: Vec::new(),
     };
-    let length = answer.header("content-length").map(|l| l.parse::<usize>().unwrap());
+    let length = answer
+        .header("content-length")
+        .map(|l| l.parse::<usize>().unwrap());
     answer.body = match (head_only, length) {
         (true, _) => Vec::new(),
         (false, Some(length)) => rest[..length.min(rest.len())].to_vec(),
@@ -138,7 +140,10 @@ pub fn find(bytes: &[u8], what: &[u8]) -> Option<usize> {
 pub async fn until(mut check: impl FnMut() -> bool) {
     let end = tokio::time::Instant::now() + Duration::from_secs(3);
     while !check() {
-        assert!(tokio::time::Instant::now() < end, "condition not reached in time");
+        assert!(
+            tokio::time::Instant::now() < end,
+            "condition not reached in time"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }

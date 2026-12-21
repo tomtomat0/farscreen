@@ -32,9 +32,13 @@ struct Page {
 impl Page {
     /// Connects; `Err` holds the status of a refused upgrade.
     async fn open(port: u16, origin: Option<&str>, host: Option<&str>) -> Result<Self, u16> {
-        let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+        let mut request = format!("ws://127.0.0.1:{port}/ws")
+            .into_client_request()
+            .unwrap();
         if let Some(origin) = origin {
-            request.headers_mut().insert("origin", origin.parse().unwrap());
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
         }
         if let Some(host) = host {
             request.headers_mut().insert("host", host.parse().unwrap());
@@ -186,7 +190,10 @@ async fn greeting_rules_version_check_and_dispatch() {
     let no_handler = Page::open(port, None, None).await.ok().unwrap();
     no_handler.send(json!({ "t": "hello", "role": "remote", "v": 1, "name": "Phone" }));
     let bye = no_handler.next("bye").await;
-    assert!(bye["reason"].as_str().unwrap().contains("still starting"), "{bye}");
+    assert!(
+        bye["reason"].as_str().unwrap().contains("still starting"),
+        "{bye}"
+    );
 
     let old = Page::open(port, None, None).await.ok().unwrap();
     old.send(hello(0));
@@ -235,7 +242,13 @@ async fn limits_size_rate_invalid_messages_binary_connections_per_address() {
         fast.send(json!({ "t": "pong" }));
     }
     let bye = fast.next("bye").await;
-    assert!(bye["reason"].as_str().unwrap().contains("Too many messages"), "{bye}");
+    assert!(
+        bye["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Too many messages"),
+        "{bye}"
+    );
 
     let junk = join().await;
     for _ in 0..5 {
@@ -328,9 +341,13 @@ async fn the_upgrade_answer_is_spelled_as_ws_wrote_it() {
     let request = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
                    Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
     let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
-    tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes()).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes())
+        .await
+        .unwrap();
     let mut head = vec![0; 1024];
-    let n = tokio::io::AsyncReadExt::read(&mut stream, &mut head).await.unwrap();
+    let n = tokio::io::AsyncReadExt::read(&mut stream, &mut head)
+        .await
+        .unwrap();
     let head = String::from_utf8_lossy(&head[..n]);
     let expected = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
                     Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";

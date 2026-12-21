@@ -89,7 +89,9 @@ fn whole(items: &[Item]) -> Vec<u8> {
     let mut out = Vec::new();
     for item in items {
         match item {
-            Item::Header { data: Some(data), .. } => out.extend_from_slice(data),
+            Item::Header {
+                data: Some(data), ..
+            } => out.extend_from_slice(data),
             Item::Header { data: None, .. } => {}
             Item::Packet(packet) => out.extend_from_slice(&packet.data),
         }
@@ -108,7 +110,14 @@ fn run(program: &str, arguments: &[&str]) -> (String, String) {
 fn probe(path: &Path) -> String {
     let text = path.to_string_lossy();
     let entries = "stream=codec_name,profile,width,height,sample_rate,channels,nb_read_frames";
-    let arguments = ["-v", "error", "-count_frames", "-show_entries", entries, &text];
+    let arguments = [
+        "-v",
+        "error",
+        "-count_frames",
+        "-show_entries",
+        entries,
+        &text,
+    ];
     let (streams, warnings) = run("ffprobe", &arguments);
     assert!(warnings.trim().is_empty(), "ffprobe {text}: {warnings}");
     let (_, errors) = run("ffmpeg", &["-v", "error", "-i", &text, "-f", "null", "-"]);
@@ -125,13 +134,22 @@ fn frames(streams: &str) -> Vec<u32> {
 }
 
 fn check_both(streams: &str, pictures: std::ops::RangeInclusive<u32>) {
-    assert!(streams.contains("codec_name=h264") && streams.contains("width=320"), "{streams}");
+    assert!(
+        streams.contains("codec_name=h264") && streams.contains("width=320"),
+        "{streams}"
+    );
     assert!(streams.contains("height=180"));
     assert!(streams.contains("codec_name=aac") && streams.contains("profile=LC"));
     assert!(streams.contains("sample_rate=48000") && streams.contains("channels=2"));
     let counted = frames(streams);
-    assert!(counted.iter().any(|n| pictures.contains(n)), "pictures: {counted:?}");
-    assert!(counted.iter().any(|n| (138..=142).contains(n)), "sound: {counted:?}");
+    assert!(
+        counted.iter().any(|n| pictures.contains(n)),
+        "pictures: {counted:?}"
+    );
+    assert!(
+        counted.iter().any(|n| (138..=142).contains(n)),
+        "sound: {counted:?}"
+    );
 }
 
 #[test]
@@ -164,7 +182,10 @@ fn a_late_joiner_gets_a_playable_stream() {
     let folder = TempFolder::new();
     for container in [Container::Mp4, Container::Ts] {
         let items = package(container, true);
-        let header = items.iter().find(|i| matches!(i, Item::Header { .. })).unwrap();
+        let header = items
+            .iter()
+            .find(|i| matches!(i, Item::Header { .. }))
+            .unwrap();
         let last_start = (items.iter())
             .rposition(|i| matches!(i, Item::Packet(p) if p.start && p.time > 1.5))
             .unwrap();

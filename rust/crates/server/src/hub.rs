@@ -158,7 +158,12 @@ impl SocketHub {
         if request.uri().path() != "/ws" {
             return refuse(StatusCode::NOT_FOUND);
         }
-        let text = |name| request.headers().get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+        let text = |name| {
+            request
+                .headers()
+                .get(name)
+                .and_then(|v: &HeaderValue| v.to_str().ok())
+        };
         if !is_allowed_origin(text(header::ORIGIN), text(header::HOST)) {
             tracing::warn!("refused a connection from {address}: foreign origin or host name");
             return refuse(StatusCode::FORBIDDEN);
@@ -174,12 +179,18 @@ impl SocketHub {
         }
         let websocket = text(header::UPGRADE).is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
         let version = text(header::SEC_WEBSOCKET_VERSION) == Some("13");
-        let key = text(header::SEC_WEBSOCKET_KEY).map(str::trim).unwrap_or_default();
+        let key = text(header::SEC_WEBSOCKET_KEY)
+            .map(str::trim)
+            .unwrap_or_default();
         if request.method() != http::Method::GET || !websocket || !version || key.len() != 24 {
             return refuse(StatusCode::BAD_REQUEST);
         }
         let accept = derive_accept_key(key.as_bytes());
-        let user_agent: String = text(header::USER_AGENT).unwrap_or_default().chars().take(400).collect();
+        let user_agent: String = text(header::USER_AGENT)
+            .unwrap_or_default()
+            .chars()
+            .take(400)
+            .collect();
         let upgrading = hyper::upgrade::on(&mut *request);
         let Some(hub) = self.me.upgrade() else {
             return refuse(StatusCode::SERVICE_UNAVAILABLE);
@@ -280,11 +291,18 @@ impl SocketHub {
     }
 
     fn remove(&self, client: &ClientShared) {
-        self.clients.borrow_mut().retain(|c| !std::ptr::eq(&**c, client));
+        self.clients
+            .borrow_mut()
+            .retain(|c| !std::ptr::eq(&**c, client));
     }
 
     /// Hands a page to whoever took [`WebHub::receivers`]. False when nobody did yet.
-    fn offer_receiver(&self, hello: ReceiverHello, shared: &Rc<ClientShared>, user_agent: &str) -> bool {
+    fn offer_receiver(
+        &self,
+        hello: ReceiverHello,
+        shared: &Rc<ClientShared>,
+        user_agent: &str,
+    ) -> bool {
         let (incoming, stream) = events();
         let client = web_client::<ReceiverToServer, ServerToReceiver>(shared, user_agent, stream);
         *shared.incoming.borrow_mut() = Some(Inbox::Receiver(incoming));
@@ -297,7 +315,12 @@ impl SocketHub {
     }
 
     /// Hands a phone to whoever took [`WebHub::remotes`]. False when nobody did yet.
-    fn offer_remote(&self, hello: RemoteHello, shared: &Rc<ClientShared>, user_agent: &str) -> bool {
+    fn offer_remote(
+        &self,
+        hello: RemoteHello,
+        shared: &Rc<ClientShared>,
+        user_agent: &str,
+    ) -> bool {
         let (incoming, stream) = events();
         let client = web_client::<RemoteToServer, ServerToRemote>(shared, user_agent, stream);
         *shared.incoming.borrow_mut() = Some(Inbox::Remote(incoming));
@@ -452,7 +475,9 @@ async fn write_queue(shared: Rc<ClientShared>, sink: &mut SplitSink<Socket, Mess
             Some(Outgoing::Text(text)) => {
                 let length = text.len();
                 let sent = sink.send(Message::text(text)).await;
-                shared.buffered.set(shared.buffered.get().saturating_sub(length));
+                shared
+                    .buffered
+                    .set(shared.buffered.get().saturating_sub(length));
                 if sent.is_err() {
                     shared.finish();
                     return false;
@@ -539,7 +564,10 @@ impl Client {
             return self.shared.close(BYE_RELOAD);
         }
         let taken = match hello {
-            Hello::Receiver(hello) => self.hub.offer_receiver(hello, &self.shared, &self.user_agent),
+            Hello::Receiver(hello) => {
+                self.hub
+                    .offer_receiver(hello, &self.shared, &self.user_agent)
+            }
             Hello::Remote(hello) => self.hub.offer_remote(hello, &self.shared, &self.user_agent),
         };
         if !taken {

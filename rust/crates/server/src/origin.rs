@@ -146,7 +146,10 @@ mod tests {
         }
         // Rebinding: origin and host agree, but on a foreign name.
         let evil = "evil.example:4747";
-        assert!(!is_allowed_origin(Some("http://evil.example:4747"), Some(evil)));
+        assert!(!is_allowed_origin(
+            Some("http://evil.example:4747"),
+            Some(evil)
+        ));
         let mapped: IpAddr = "::ffff:192.168.1.9".parse().unwrap();
         assert_eq!(normalize_address(mapped), IpAddr::from([192, 168, 1, 9]));
         assert!(is_loopback("::ffff:127.0.0.1".parse().unwrap()));

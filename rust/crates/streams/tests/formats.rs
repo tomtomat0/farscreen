@@ -60,8 +60,15 @@ fn assert_golden(name: &str, packets: &[Packet]) {
     let index = golden_index(&format!("{name}.json"));
     assert_eq!(packets.len(), index.len(), "{name}: number of packets");
     for (n, (p, (len, start, time, end))) in packets.iter().zip(&index).enumerate() {
-        assert_eq!((p.data.len(), p.start), (*len, *start), "{name}: packet {n}");
-        assert!((p.time - time).abs() < 1e-9 && (p.end - end).abs() < 1e-9, "{name}: {n}");
+        assert_eq!(
+            (p.data.len(), p.start),
+            (*len, *start),
+            "{name}: packet {n}"
+        );
+        assert!(
+            (p.time - time).abs() < 1e-9 && (p.end - end).abs() < 1e-9,
+            "{name}: {n}"
+        );
     }
     assert!(concat(packets) == expected, "{name}: bytes differ");
 }
@@ -114,7 +121,8 @@ fn mpeg_ts_output_parses_back_tables_continuity_timestamps_nal_units_adts() {
     assert!(video[0].random_access && !video[1].random_access);
     let a = &audio[0].data;
     assert_eq!([a[0], a[1]], [0xff, 0xf1]);
-    let declared = (usize::from(a[3] & 3) << 11) | (usize::from(a[4]) << 3) | usize::from(a[5] >> 5);
+    let declared =
+        (usize::from(a[3] & 3) << 11) | (usize::from(a[4]) << 3) | usize::from(a[5] >> 5);
     assert_eq!(declared, a.len());
     assert_eq!(a.len(), 207);
     // The clock must never run ahead of the data and never pause for long.
@@ -135,7 +143,14 @@ fn mpeg_ts_does_not_wait_forever_for_a_silent_track() {
 /// are no B-frames: the engine gives one time stamp per picture.
 #[test]
 fn mpeg_ts_new_parameter_sets_keep_time_and_continuity_audio_only() {
-    let mut p = Packager::new(Container::Ts, Tracks { video: true, audio: false }, aac());
+    let mut p = Packager::new(
+        Container::Ts,
+        Tracks {
+            video: true,
+            audio: false,
+        },
+        aac(),
+    );
     let mut items = Vec::new();
     for packet in second(0, true, false, 1920, 300) {
         items.extend(p.push(packet));
@@ -158,7 +173,14 @@ fn mpeg_ts_new_parameter_sets_keep_time_and_continuity_audio_only() {
     assert_eq!(dts[30], 90000);
     assert!(dts.windows(2).all(|w| w[1] > w[0]));
 
-    let mut q = Packager::new(Container::Ts, Tracks { video: false, audio: true }, aac());
+    let mut q = Packager::new(
+        Container::Ts,
+        Tracks {
+            video: false,
+            audio: true,
+        },
+        aac(),
+    );
     let mut out = Vec::new();
     for packet in second(0, false, true, 1920, 300) {
         out.extend(packets(&q.push(packet)));
@@ -179,7 +201,10 @@ fn init_segment_codecs_parameter_sets_defaults() {
     };
     assert_eq!(tracks.codecs(), ["avc1.64002a", "mp4a.40.2"]);
     let init = fmp4::init_segment(&tracks);
-    let top: Vec<String> = boxes(&init, 0, init.len()).into_iter().map(|b| b.0).collect();
+    let top: Vec<String> = boxes(&init, 0, init.len())
+        .into_iter()
+        .map(|b| b.0)
+        .collect();
     assert_eq!(top, ["ftyp", "moov"]);
     let moov = find(&init, &["moov"]).unwrap();
     let traks: Vec<_> = boxes(moov, 0, moov.len())
@@ -190,7 +215,13 @@ fn init_segment_codecs_parameter_sets_defaults() {
     let video = &moov[traks[0].1..traks[0].2];
     let entry = ["mdia", "minf", "stbl", "stsd", "avc1"];
     let avc1 = find(video, &entry).unwrap();
-    assert_eq!((u16::from_be_bytes([avc1[24], avc1[25]]), u16::from_be_bytes([avc1[26], avc1[27]])), (1920, 1080));
+    assert_eq!(
+        (
+            u16::from_be_bytes([avc1[24], avc1[25]]),
+            u16::from_be_bytes([avc1[26], avc1[27]])
+        ),
+        (1920, 1080)
+    );
     let avcc = find(video, &[&entry[..], &["avcC"]].concat()).unwrap();
     assert_eq!(avcc[..6], [1, 0x64, 0x00, 0x2a, 0xff, 0xe1]);
     assert_eq!(avcc[8..14], SPS);
@@ -209,15 +240,29 @@ fn init_segment_codecs_parameter_sets_defaults() {
         .map(|b| u32_at(mvex, b.1 + 4))
         .collect();
     assert_eq!(trex, [1, 2]);
-    assert_eq!(fmp4::init_segment(&tracks), init, "the same tracks give the same bytes");
+    assert_eq!(
+        fmp4::init_segment(&tracks),
+        init,
+        "the same tracks give the same bytes"
+    );
 }
 
 /// Adapted from "samples of two tracks in one moof".
 #[test]
 fn samples_of_two_tracks_in_one_moof() {
-    let mut p = Packager::new(Container::Mp4, Tracks { video: true, audio: true }, aac());
+    let mut p = Packager::new(
+        Container::Mp4,
+        Tracks {
+            video: true,
+            audio: true,
+        },
+        aac(),
+    );
     let mut items = Vec::new();
-    for packet in interleaved(0, true, true).into_iter().chain(interleaved(1, true, true)) {
+    for packet in interleaved(0, true, true)
+        .into_iter()
+        .chain(interleaved(1, true, true))
+    {
         items.extend(p.push(packet));
     }
     let out = packets(&items);
@@ -226,7 +271,10 @@ fn samples_of_two_tracks_in_one_moof() {
     let (video, sound) = (&runs[0], &runs[1]);
     assert_eq!(video.base, 0);
     assert!(video.samples[0].1 && !video.samples[1].1);
-    assert_eq!(length_prefixed(&video.samples[1].2), [frame_nal(false, 1, 300)]);
+    assert_eq!(
+        length_prefixed(&video.samples[1].2),
+        [frame_nal(false, 1, 300)]
+    );
     assert_eq!(sound.base, 0);
     assert_eq!(sound.samples[1].2, vec![1; 200]);
     assert!(sound.samples.iter().all(|s| s.0 == 1024));
@@ -236,29 +284,52 @@ fn samples_of_two_tracks_in_one_moof() {
 /// dropped". Sound goes into the fragment of the pictures it plays with; generations are gone.
 #[test]
 fn mp4_packets_audio_stays_with_the_pictures_it_belongs_to() {
-    let mut p = Packager::new(Container::Mp4, Tracks { video: true, audio: true }, aac());
+    let mut p = Packager::new(
+        Container::Mp4,
+        Tracks {
+            video: true,
+            audio: true,
+        },
+        aac(),
+    );
     let mut items = Vec::new();
     for n in 0..3 {
         for packet in interleaved(n, true, true) {
             items.extend(p.push(packet));
         }
     }
-    assert!(matches!(items[0], Item::Header { first: true, compatible: false, .. }));
+    assert!(matches!(
+        items[0],
+        Item::Header {
+            first: true,
+            compatible: false,
+            ..
+        }
+    ));
     let out = packets(&items);
     let mut sound_seen = 0;
     let mut last_end = 0.0;
     for packet in &out {
         let (_, runs) = read_fragment(&packet.data);
-        let video = runs.iter().find(|r| r.track == 1).expect("each fragment has pictures");
+        let video = runs
+            .iter()
+            .find(|r| r.track == 1)
+            .expect("each fragment has pictures");
         let start = video.base as f64 / 90000.0;
         let end = start + video.samples.iter().map(|s| f64::from(s.0)).sum::<f64>() / 90000.0;
         assert_eq!(packet.start, video.samples[0].1);
         assert!((packet.time - start).abs() < 1e-9 && (packet.end - end).abs() < 1e-9);
-        assert!((start - last_end).abs() < 1e-9, "pictures follow without a gap");
+        assert!(
+            (start - last_end).abs() < 1e-9,
+            "pictures follow without a gap"
+        );
         last_end = end;
         for run in runs.iter().filter(|r| r.track == 2) {
             let at = run.base as f64 / 48000.0;
-            assert!(at < end, "sound at {at} is not in a fragment that ends at {end}");
+            assert!(
+                at < end,
+                "sound at {at} is not in a fragment that ends at {end}"
+            );
             assert_eq!(run.base, sound_seen * 1024, "sound without gaps");
             sound_seen += run.samples.len() as u64;
         }
@@ -272,44 +343,83 @@ fn mp4_packets_audio_stays_with_the_pictures_it_belongs_to() {
 /// Adapted from "continuous MP4: a restart with the same configuration continues the timeline".
 #[test]
 fn mp4_the_same_configuration_continues_a_new_size_needs_a_new_header() {
-    let mut p = Packager::new(Container::Mp4, Tracks { video: true, audio: false }, aac());
+    let mut p = Packager::new(
+        Container::Mp4,
+        Tracks {
+            video: true,
+            audio: false,
+        },
+        aac(),
+    );
     let mut items = Vec::new();
     for n in 0..3 {
         for packet in second(n, true, false, 1920, 300) {
             items.extend(p.push(packet));
         }
     }
-    let headers = items.iter().filter(|i| matches!(i, Item::Header { .. })).count();
+    let headers = items
+        .iter()
+        .filter(|i| matches!(i, Item::Header { .. }))
+        .count();
     assert_eq!(headers, 1, "equal parameter sets keep the header");
     let out = packets(&items);
     let starts: Vec<f64> = out.iter().filter(|p| p.start).map(|p| p.time).collect();
     assert_eq!(starts, [0.0, 1.0, 2.0]);
     let changed = second(3, true, false, 800, 300);
-    let items = changed.into_iter().flat_map(|packet| p.push(packet)).collect::<Vec<_>>();
-    let header = items.iter().position(|i| matches!(i, Item::Header { .. })).unwrap();
-    assert!(matches!(items[header], Item::Header { compatible: false, first: false, data: Some(_) }));
+    let items = changed
+        .into_iter()
+        .flat_map(|packet| p.push(packet))
+        .collect::<Vec<_>>();
+    let header = items
+        .iter()
+        .position(|i| matches!(i, Item::Header { .. }))
+        .unwrap();
+    assert!(matches!(
+        items[header],
+        Item::Header {
+            compatible: false,
+            first: false,
+            data: Some(_)
+        }
+    ));
     // What came before the header completes the old stream, up to the new key frame.
     let before = packets(&items[..header]);
     assert!((before.last().unwrap().end - 3.0).abs() < 1e-9);
     let after = packets(&items[header..]);
-    assert!(after[0].start && (after[0].time - 3.0).abs() < 1e-9, "the timeline goes on");
+    assert!(
+        after[0].start && (after[0].time - 3.0).abs() < 1e-9,
+        "the timeline goes on"
+    );
     assert_eq!(p.codecs(), ["avc1.64002a"]);
 }
 
 #[test]
 fn time_stamps_follow_the_clock_of_capture_from_the_first_key_picture() {
-    let mut p = Packager::new(Container::Mp4, Tracks { video: true, audio: true }, aac());
+    let mut p = Packager::new(
+        Container::Mp4,
+        Tracks {
+            video: true,
+            audio: true,
+        },
+        aac(),
+    );
     let config = config(1920);
     let origin = 7_000_000_000;
     // Sound before the first key picture is dropped, pictures before it too.
     assert!(p.push(sound(1, origin - 100_000)).is_empty());
-    assert!(p.push(picture(false, 1, origin - 50_000, &config, 50)).is_empty());
+    assert!(
+        p.push(picture(false, 1, origin - 50_000, &config, 50))
+            .is_empty()
+    );
     let first = p.push(picture(true, 2, origin, &config, 50));
     assert!(matches!(first[0], Item::Header { first: true, .. }));
     // Jittery sound stays gapless; a long gap starts a new run.
     let mut items = Vec::new();
     for k in 0..6 {
-        items.extend(p.push(sound(3, origin + sound_time(k) + if k % 2 == 1 { 30_000 } else { 0 })));
+        items.extend(p.push(sound(
+            3,
+            origin + sound_time(k) + if k % 2 == 1 { 30_000 } else { 0 },
+        )));
     }
     items.extend(p.push(sound(4, origin + sound_time(9))));
     items.extend(p.push(picture(false, 5, origin + 1_000_000, &config, 50)));
@@ -318,7 +428,13 @@ fn time_stamps_follow_the_clock_of_capture_from_the_first_key_picture() {
     let (_, runs) = read_fragment(&out[0].data);
     let video = &runs[0];
     assert_eq!(video.base, 0);
-    assert_eq!(video.samples.iter().map(|s| s.0).collect::<Vec<_>>(), [9000, 9000]);
-    let sound: Vec<_> = runs[1..].iter().map(|r| (r.base, r.samples.len())).collect();
+    assert_eq!(
+        video.samples.iter().map(|s| s.0).collect::<Vec<_>>(),
+        [9000, 9000]
+    );
+    let sound: Vec<_> = runs[1..]
+        .iter()
+        .map(|r| (r.base, r.samples.len()))
+        .collect();
     assert_eq!(sound, [(0, 6), (9 * 1024, 1)]);
 }

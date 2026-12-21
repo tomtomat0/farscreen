@@ -1,7 +1,9 @@
 //! The HTTP server: port choice, connections and their limits, the route table, published files,
 //! the pages for other devices and `/api/info`.
 
-use crate::files::{PublishedFiles, cors_headers, headers, method_not_allowed, options_reply, text_reply};
+use crate::files::{
+    PublishedFiles, cors_headers, headers, method_not_allowed, options_reply, text_reply,
+};
 use crate::hub::{HubLimits, SocketHub};
 use crate::origin::{is_loopback, is_trusted_host, normalize_address};
 use crate::pages::{Assets, page, serve_page};
@@ -325,7 +327,12 @@ impl HttpServer {
                     continue;
                 };
                 let Some(server) = me.upgrade() else { break };
-                server.serve_connection(stream, SocketAddr::new(address, remote.port()), slot, &connections);
+                server.serve_connection(
+                    stream,
+                    SocketAddr::new(address, remote.port()),
+                    slot,
+                    &connections,
+                );
             }
             Ok(())
         })
@@ -362,7 +369,9 @@ impl HttpServer {
                 Ok(server.respond(request, remote, &shared).await)
             }
         });
-        let connection = builder.serve_connection(TokioIo::new(socket), service).with_upgrades();
+        let connection = builder
+            .serve_connection(TokioIo::new(socket), service)
+            .with_upgrades();
         let connections = connections.clone();
         connections.open.set(connections.open.get() + 1);
         spawn_logged("connection", async move {
@@ -427,12 +436,19 @@ impl HttpServer {
 
     /// The path, with dot segments removed as a URL parser would, and the request target in
     /// origin form. Or the refusal.
-    fn check(&self, request: &hyper::Request<Incoming>) -> std::result::Result<(String, Uri), HttpReply> {
+    fn check(
+        &self,
+        request: &hyper::Request<Incoming>,
+    ) -> std::result::Result<(String, Uri), HttpReply> {
         let limits = &self.deps.options.http;
         let uri = request.uri();
         let target_length = uri.to_string().len();
         if target_length > limits.max_url {
-            return Err(text_reply(StatusCode::URI_TOO_LONG, "Bad request", HeaderMap::new()));
+            return Err(text_reply(
+                StatusCode::URI_TOO_LONG,
+                "Bad request",
+                HeaderMap::new(),
+            ));
         }
         let bad = || text_reply(StatusCode::BAD_REQUEST, "Bad request", HeaderMap::new());
         // Absolute-form targets (proxies, a few TVs) are allowed; anything else must be a path.
@@ -445,7 +461,11 @@ impl HttpServer {
         let has_body = request.headers().contains_key(header::TRANSFER_ENCODING)
             || length.is_some_and(|l| l.as_bytes() != b"0");
         if has_body {
-            return Err(text_reply(StatusCode::PAYLOAD_TOO_LARGE, "Request bodies are not accepted", HeaderMap::new()));
+            return Err(text_reply(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request bodies are not accepted",
+                HeaderMap::new(),
+            ));
         }
         let path = normalize_path(uri.path());
         let target = match uri.query() {
@@ -457,7 +477,10 @@ impl HttpServer {
     }
 
     async fn dispatch(&self, request: HttpRequest, path: &str) -> HttpReply {
-        let host = request.headers.get(header::HOST).and_then(|h| h.to_str().ok());
+        let host = request
+            .headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok());
         // Control endpoints refuse foreign host names (DNS rebinding). Media URLs carry a secret
         // token instead, because some TVs send unusual Host headers.
         if path.starts_with("/api/") && !is_trusted_host(host) {
@@ -465,7 +488,9 @@ impl HttpServer {
         }
         let handler = {
             let routes = self.routes.borrow();
-            let fits = |r: &&Route| path == r.prefix || (r.prefix.ends_with('/') && path.starts_with(&r.prefix));
+            let fits = |r: &&Route| {
+                path == r.prefix || (r.prefix.ends_with('/') && path.starts_with(&r.prefix))
+            };
             routes.iter().find(fits).map(|r| r.handler.clone())
         };
         if let Some(handler) = handler {
@@ -475,11 +500,19 @@ impl HttpServer {
                 Ok(Ok(reply)) => reply,
                 Ok(Err(error)) => {
                     tracing::error!("request failed: {method} {target}: {error}");
-                    text_reply(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong", HeaderMap::new())
+                    text_reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Something went wrong",
+                        HeaderMap::new(),
+                    )
                 }
                 Err(_) => {
                     tracing::error!("request failed: {method} {target}: the handler broke");
-                    text_reply(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong", HeaderMap::new())
+                    text_reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Something went wrong",
+                        HeaderMap::new(),
+                    )
                 }
             };
         }
@@ -527,7 +560,9 @@ impl HttpServer {
             ("content-length", "0"),
             ("cache-control", "no-store"),
         ]);
-        reply.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        reply
+            .headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
         reply
     }
 }
@@ -639,7 +674,10 @@ mod tests {
     fn dot_segments_go() {
         assert_eq!(normalize_path("/../secret.txt"), "/secret.txt");
         assert_eq!(normalize_path("/%2e%2e/secret.txt"), "/secret.txt");
-        assert_eq!(normalize_path("/web/..%2fsecret.txt"), "/web/..%2fsecret.txt");
+        assert_eq!(
+            normalize_path("/web/..%2fsecret.txt"),
+            "/web/..%2fsecret.txt"
+        );
         assert_eq!(normalize_path("//x/secret.txt"), "//x/secret.txt");
         assert_eq!(normalize_path("/a/./b/../c/"), "/a/c/");
         assert_eq!(normalize_path("/a/.."), "/");

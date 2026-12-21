@@ -3,7 +3,9 @@
 mod common;
 
 use common::*;
-use farscreen_core::testing::{FakeEngine, FakeHttp, PipelineCall, VISITOR, fake_deps, read_body, settle};
+use farscreen_core::testing::{
+    FakeEngine, FakeHttp, PipelineCall, VISITOR, fake_deps, read_body, settle,
+};
 use farscreen_core::{
     AudioParams, Body, ByteStream, DlnaFeatures, EngineCapabilities, EngineInput, HttpReply,
     LiveContainer, LiveFormat, LiveStream, LiveStreamEvent, LiveStreamRequest, LiveStreamService,
@@ -180,7 +182,10 @@ async fn live_mp4_late_joiner_gets_header_and_latest_group_of_pictures_a_new_siz
     let env = setup(LiveOptions::default());
     let mut s = start(&env, MP4).await;
     let stream = s.live.handle.clone();
-    assert_eq!(stream.mime(), "video/mp4; codecs=\"avc1.64002a, mp4a.40.2\"");
+    assert_eq!(
+        stream.mime(),
+        "video/mp4; codecs=\"avc1.64002a, mp4a.40.2\""
+    );
     feed(&s.to, interleaved(1, true, true)).await;
     let url = stream.url_for(Some(VISITOR));
     assert_ne!(url, stream.url_for(Some(VISITOR)));
@@ -192,7 +197,10 @@ async fn live_mp4_late_joiner_gets_header_and_latest_group_of_pictures_a_new_siz
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(header_text(&reply, "content-length"), None);
     assert_eq!(header_text(&reply, "transfer-encoding"), None);
-    assert_eq!(header_text(&reply, "access-control-allow-origin").as_deref(), Some("*"));
+    assert_eq!(
+        header_text(&reply, "access-control-allow-origin").as_deref(),
+        Some("*")
+    );
     let mut body = live_body(reply);
     let (data, ended) = take_now(&mut body);
     assert!(!ended);
@@ -201,12 +209,18 @@ async fn live_mp4_late_joiner_gets_header_and_latest_group_of_pictures_a_new_siz
     let first = &data[init.len()..];
     let size = u32_at(first, 0) as usize + u32_at(first, u32_at(first, 0) as usize) as usize;
     let (_, runs) = read_fragment(&first[..size]);
-    assert_eq!(runs[0].base, 90000, "the kept group of pictures begins at one second");
+    assert_eq!(
+        runs[0].base, 90000,
+        "the kept group of pictures begins at one second"
+    );
     assert!(runs[0].samples[0].1);
     let seen = events(&mut s.live);
     assert_eq!(clients(&seen), [1]);
     // Every request names who asked, so a session can tell its own receiver from others.
-    assert!(seen.iter().any(|e| matches!(e, LiveStreamEvent::Fetched(a) if *a == VISITOR)));
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, LiveStreamEvent::Fetched(a) if *a == VISITOR))
+    );
 
     // The same parameter sets go on in the same answer.
     feed(&s.to, interleaved(2, true, true)).await;
@@ -218,13 +232,22 @@ async fn live_mp4_late_joiner_gets_header_and_latest_group_of_pictures_a_new_siz
     let (_, ended) = take_now(&mut body);
     assert!(ended);
     let seen = events(&mut s.live);
-    assert!(seen.iter().any(|e| matches!(e, LiveStreamEvent::Reload(None))));
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, LiveStreamEvent::Reload(None)))
+    );
     assert_eq!(clients(&seen), [0]);
     stream.stop().await;
     assert!(s.pipeline.stopped.get());
     assert!(s.pipeline.calls.borrow().contains(&PipelineCall::Stop));
-    assert_eq!(env.http.get(&url).await.unwrap().status, StatusCode::NOT_FOUND);
-    assert!(matches!(events(&mut s.live).last(), Some(LiveStreamEvent::Ended(None))));
+    assert_eq!(
+        env.http.get(&url).await.unwrap().status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(matches!(
+        events(&mut s.live).last(),
+        Some(LiveStreamEvent::Ended(None))
+    ));
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
@@ -238,10 +261,20 @@ async fn live_endpoint_head_options_resumed_range_post() {
     };
     let head = call(Method::HEAD, &[]).await;
     assert_eq!(head.status, StatusCode::OK);
-    assert!(header_text(&head, "content-type").unwrap().starts_with("video/mp4"));
+    assert!(
+        header_text(&head, "content-type")
+            .unwrap()
+            .starts_with("video/mp4")
+    );
     assert!(matches!(head.body, Body::Empty));
-    assert_eq!(call(Method::OPTIONS, &[]).await.status, StatusCode::NO_CONTENT);
-    assert_eq!(call(Method::POST, &[]).await.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        call(Method::OPTIONS, &[]).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(Method::POST, &[]).await.status,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
     let resumed = call(Method::GET, &[("range", "bytes=500-")]).await;
     assert_eq!(resumed.status, StatusCode::RANGE_NOT_SATISFIABLE);
     let dlna = call(Method::HEAD, &[("getcontentfeatures.dlna.org", "1")]).await;
@@ -252,7 +285,10 @@ async fn live_endpoint_head_options_resumed_range_post() {
     };
     assert_eq!(features, live.header());
     assert!(features.starts_with("DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=0950"));
-    assert_eq!(header_text(&dlna, "transfermode.dlna.org").as_deref(), Some("Streaming"));
+    assert_eq!(
+        header_text(&dlna, "transfermode.dlna.org").as_deref(),
+        Some("Streaming")
+    );
     s.live.handle.stop().await;
     s.live.handle.stop().await;
     assert_eq!(call(Method::GET, &[]).await.status, StatusCode::NOT_FOUND);
@@ -270,7 +306,9 @@ async fn a_receiver_that_stops_reading_is_disconnected_and_reported() {
     for n in 1..40 {
         feed(&s.to, second(n, true, true, 1920, 30_000)).await;
         let seen = events(&mut s.live);
-        reload = seen.into_iter().find(|e| matches!(e, LiveStreamEvent::Reload(_)));
+        reload = seen
+            .into_iter()
+            .find(|e| matches!(e, LiveStreamEvent::Reload(_)));
         if reload.is_some() {
             break;
         }
@@ -303,7 +341,10 @@ async fn hls_waits_for_segments_serves_playlist_init_and_segments_marks_restarts
     let env = setup(LiveOptions::default());
     let s = start(&env, HLS).await;
     let url = s.live.handle.url_for(None);
-    assert!(url.ends_with("/index.m3u8") && url.contains("/hls/"), "{url}");
+    assert!(
+        url.ends_with("/index.m3u8") && url.contains("/hls/"),
+        "{url}"
+    );
     assert_eq!(s.live.handle.mime(), "application/vnd.apple.mpegurl");
     let waiting = spawn_local({
         let (http, url) = (env.http.clone(), url.clone());
@@ -327,8 +368,14 @@ async fn hls_waits_for_segments_serves_playlist_init_and_segments_marks_restarts
         async move { http.request(Method::GET, &url, headers).await.unwrap() }
     };
     let init = file("init.mp4", &[]).await;
-    assert_eq!(header_text(&init, "content-type").as_deref(), Some("video/mp4"));
-    assert_eq!(read_body(init.body).await.unwrap(), fmp4::init_segment(&tracks(true, 1920)));
+    assert_eq!(
+        header_text(&init, "content-type").as_deref(),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        read_body(init.body).await.unwrap(),
+        fmp4::init_segment(&tracks(true, 1920))
+    );
     let part = file("seg-1.m4s", &[("range", "bytes=0-1")]).await;
     assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(read_body(part.body).await.unwrap().len(), 2);
@@ -336,7 +383,9 @@ async fn hls_waits_for_segments_serves_playlist_init_and_segments_marks_restarts
     for n in 5..8 {
         feed(&s.to, second(n, true, true, 640, 300)).await;
     }
-    let next = read_body(env.http.get(&url).await.unwrap().body).await.unwrap();
+    let next = read_body(env.http.get(&url).await.unwrap().body)
+        .await
+        .unwrap();
     let next = String::from_utf8_lossy(&next);
     let tail = "seg-2.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init-1.mp4\"\n#EXTINF:2.000,\nseg-3.m4s\n";
     assert!(next.ends_with(tail), "{next}");
@@ -365,7 +414,10 @@ async fn hls_a_receiver_that_loads_the_playlist_again_soon_after_is_reported_as_
         env.http.get(url).await.unwrap();
         let seen = events(&mut s.live);
         counts.extend(clients(&seen));
-        fetches += seen.iter().filter(|e| matches!(e, LiveStreamEvent::Fetched(a) if *a == VISITOR)).count();
+        fetches += seen
+            .iter()
+            .filter(|e| matches!(e, LiveStreamEvent::Fetched(a) if *a == VISITOR))
+            .count();
     };
     get(&url, &mut s).await;
     get(&url.replace("index.m3u8", "init.mp4"), &mut s).await;
@@ -375,7 +427,10 @@ async fn hls_a_receiver_that_loads_the_playlist_again_soon_after_is_reported_as_
     get(&url, &mut s).await;
     assert_eq!(counts, [1, 1]);
     assert_eq!(fetches, 4);
-    assert!(began.elapsed() < Duration::from_secs(4), "no playlist request waited");
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "no playlist request waited"
+    );
     s.live.handle.stop().await;
 }
 
@@ -410,13 +465,24 @@ async fn create_failures_timeout_close_while_starting() {
     settle().await;
     let cause = FarscreenError::new(ErrorCode::SourceGone, "The window is gone.");
     let pipeline = env.engine.last();
-    pipeline.events.send(PipelineEvent::Stopped(Some(Rc::new(cause))));
+    pipeline
+        .events
+        .send(PipelineEvent::Stopped(Some(Rc::new(cause))));
     let error = gone.await.unwrap().err().unwrap();
-    assert_eq!(error.code, ErrorCode::SourceGone, "the source ended while starting");
+    assert_eq!(
+        error.code,
+        ErrorCode::SourceGone,
+        "the source ended while starting"
+    );
 
-    env.engine.start_answers.fail(ErrorCode::Busy, "No encoder.");
+    env.engine
+        .start_answers
+        .fail(ErrorCode::Busy, "No encoder.");
     let error = env.live.create(request(MP4)).await.err().unwrap();
-    assert_eq!((error.code, error.message.as_str()), (ErrorCode::Busy, "No encoder."));
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (ErrorCode::Busy, "No encoder.")
+    );
 
     let closed = spawn_local(env.live.create(request(MP4)));
     settle().await;
@@ -442,16 +508,29 @@ async fn ended_capture_closed_versus_failure_and_stop() {
     let mut a = start(&env, MP4).await;
     events(&mut a.live);
     let gone = FarscreenError::new(ErrorCode::SourceGone, "gone");
-    a.pipeline.events.send(PipelineEvent::Stopped(Some(Rc::new(gone))));
+    a.pipeline
+        .events
+        .send(PipelineEvent::Stopped(Some(Rc::new(gone))));
     settle().await;
     let seen = events(&mut a.live);
-    assert!(matches!(&seen[..], [LiveStreamEvent::Ended(Some(e))] if e.code == ErrorCode::SourceGone));
-    assert_eq!(env.http.get(&a.live.handle.url_for(None)).await.unwrap().status, StatusCode::NOT_FOUND);
+    assert!(
+        matches!(&seen[..], [LiveStreamEvent::Ended(Some(e))] if e.code == ErrorCode::SourceGone)
+    );
+    assert_eq!(
+        env.http
+            .get(&a.live.handle.url_for(None))
+            .await
+            .unwrap()
+            .status,
+        StatusCode::NOT_FOUND
+    );
 
     let mut b = start(&env, MP4).await;
     events(&mut b.live);
     let boom = FarscreenError::new(ErrorCode::Internal, "boom");
-    b.pipeline.events.send(PipelineEvent::Stopped(Some(Rc::new(boom))));
+    b.pipeline
+        .events
+        .send(PipelineEvent::Stopped(Some(Rc::new(boom))));
     settle().await;
     let seen = events(&mut b.live);
     assert!(matches!(&seen[..], [LiveStreamEvent::Ended(Some(e))] if e.message == "boom"));
@@ -459,7 +538,10 @@ async fn ended_capture_closed_versus_failure_and_stop() {
     let mut c = start(&env, MP4).await;
     events(&mut c.live);
     c.live.handle.stop().await;
-    assert!(matches!(&events(&mut c.live)[..], [LiveStreamEvent::Ended(None)]));
+    assert!(matches!(
+        &events(&mut c.live)[..],
+        [LiveStreamEvent::Ended(None)]
+    ));
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
@@ -479,11 +561,20 @@ async fn mime_follows_a_picture_that_goes() {
     stream.update(change.clone());
     assert_eq!(stream.mime(), "audio/mp4; codecs=\"mp4a.40.2\"");
     assert!(!stream.has_video());
-    assert!(s.pipeline.calls.borrow().contains(&PipelineCall::Update(change)));
+    assert!(
+        s.pipeline
+            .calls
+            .borrow()
+            .contains(&PipelineCall::Update(change))
+    );
     feed(&s.to, second(2, false, true, 1920, 300)).await;
     let (_, ended) = take_now(&mut body);
     assert!(ended, "a receiver that played the picture loads again");
-    assert!(events(&mut s.live).iter().any(|e| matches!(e, LiveStreamEvent::Reload(None))));
+    assert!(
+        events(&mut s.live)
+            .iter()
+            .any(|e| matches!(e, LiveStreamEvent::Reload(None)))
+    );
     let mut fresh = live_body(env.http.get(&stream.url_for(None)).await.unwrap());
     let (data, _) = take_now(&mut fresh);
     let init = fmp4::init_segment(&tracks(false, 0));
@@ -502,7 +593,10 @@ async fn mime_follows_a_picture_that_goes() {
     stream.update(back);
     assert!(stream.has_video());
     feed(&s.to, interleaved(3, true, true)).await;
-    assert_eq!(stream.mime(), "video/mp4; codecs=\"avc1.64002a, mp4a.40.2\"");
+    assert_eq!(
+        stream.mime(),
+        "video/mp4; codecs=\"avc1.64002a, mp4a.40.2\""
+    );
     stream.stop().await;
 }
 
@@ -528,10 +622,22 @@ async fn pick_format_honours_the_order_of_the_driver_and_what_the_engine_can_mak
         audio: true,
     };
     let mirror = LiveFormat::AirplayMirror { audio: true };
-    assert_eq!(env.live.pick_format(&[nothing.clone(), MP4], &can), Some(MP4));
-    assert_eq!(env.live.pick_format(&[MP4, TS, sound.clone()], &cannot), Some(sound));
+    assert_eq!(
+        env.live.pick_format(&[nothing.clone(), MP4], &can),
+        Some(MP4)
+    );
+    assert_eq!(
+        env.live.pick_format(&[MP4, TS, sound.clone()], &cannot),
+        Some(sound)
+    );
     assert_eq!(env.live.pick_format(&[mirror.clone()], &cannot), None);
-    assert_eq!(env.live.pick_format(&[mirror.clone(), TS], &can), Some(mirror));
-    assert_eq!(env.live.pick_format(&[LiveFormat::WebRtc], &cannot), Some(LiveFormat::WebRtc));
+    assert_eq!(
+        env.live.pick_format(&[mirror.clone(), TS], &can),
+        Some(mirror)
+    );
+    assert_eq!(
+        env.live.pick_format(&[LiveFormat::WebRtc], &cannot),
+        Some(LiveFormat::WebRtc)
+    );
     assert_eq!(env.live.pick_format(&[], &can), None);
 }

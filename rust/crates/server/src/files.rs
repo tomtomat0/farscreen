@@ -3,7 +3,9 @@
 
 use crate::range::{Wanted, if_range_matches, none_match_hits, parse_range, safe_url_name};
 use bytes::Bytes;
-use farscreen_core::{Body, ByteStream, HttpReply, HttpRequest, Lease, PublishOptions, Published, ids};
+use farscreen_core::{
+    Body, ByteStream, HttpReply, HttpRequest, Lease, PublishOptions, Published, ids,
+};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode};
 use std::cell::RefCell;
@@ -46,7 +48,10 @@ const SANDBOX: (&str, &str) = ("content-security-policy", "sandbox");
 pub fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (name, value) in pairs {
-        map.append(HeaderName::from_static(name), HeaderValue::from_static(value));
+        map.append(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
     }
     map
 }
@@ -128,18 +133,32 @@ impl Source {
 
 /// Answers GET and HEAD (with Range) and refuses other methods, as `serveBody` did. `extra` comes
 /// after the validators.
-pub fn serve(request: &HttpRequest, source: &Source, extra: HeaderMap, cut: CancellationToken) -> HttpReply {
+pub fn serve(
+    request: &HttpRequest,
+    source: &Source,
+    extra: HeaderMap,
+    cut: CancellationToken,
+) -> HttpReply {
     let get = request.method == Method::GET;
     if !get && request.method != Method::HEAD {
         return method_not_allowed();
     }
-    let header = |name| request.headers.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+    let header = |name| {
+        request
+            .headers
+            .get(name)
+            .and_then(|v: &HeaderValue| v.to_str().ok())
+    };
     let modified = UNIX_EPOCH + Duration::from_millis(source.modified_ms);
     let mut base = HeaderMap::new();
     base.insert(header::CONTENT_TYPE, source.mime.clone());
     base.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     insert_text(&mut base, header::ETAG, &source.etag);
-    insert_text(&mut base, header::LAST_MODIFIED, &httpdate::fmt_http_date(modified));
+    insert_text(
+        &mut base,
+        header::LAST_MODIFIED,
+        &httpdate::fmt_http_date(modified),
+    );
     base.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     merge(&mut base, extra.clone());
     if none_match_hits(header(header::IF_NONE_MATCH), &source.etag) {
@@ -149,7 +168,8 @@ pub fn serve(request: &HttpRequest, source: &Source, extra: HeaderMap, cut: Canc
         return reply;
     }
     // Ranges are defined for GET only; HEAD always describes the whole file.
-    let ranged = get && if_range_matches(header(header::IF_RANGE), &source.etag, source.modified_ms);
+    let ranged =
+        get && if_range_matches(header(header::IF_RANGE), &source.etag, source.modified_ms);
     let wanted = match ranged {
         true => parse_range(header(header::RANGE), source.size),
         false => Wanted::Whole,
@@ -158,8 +178,16 @@ pub fn serve(request: &HttpRequest, source: &Source, extra: HeaderMap, cut: Canc
         Wanted::Unsatisfiable => {
             let mut more = extra;
             more.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            insert_text(&mut more, header::CONTENT_RANGE, &format!("bytes */{}", source.size));
-            return text_reply(StatusCode::RANGE_NOT_SATISFIABLE, "Range not satisfiable", more);
+            insert_text(
+                &mut more,
+                header::CONTENT_RANGE,
+                &format!("bytes */{}", source.size),
+            );
+            return text_reply(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "Range not satisfiable",
+                more,
+            );
         }
         Wanted::Part { start, end } => (start, end),
         Wanted::Whole => (0, source.size.saturating_sub(1)),
@@ -201,7 +229,12 @@ fn file_stream(path: PathBuf, start: u64, length: u64, cut: CancellationToken) -
         left: u64,
         cut: CancellationToken,
     }
-    fn read_piece(file: Option<File>, path: PathBuf, start: u64, wanted: u64) -> JoinHandle<io::Result<(File, Bytes)>> {
+    fn read_piece(
+        file: Option<File>,
+        path: PathBuf,
+        start: u64,
+        wanted: u64,
+    ) -> JoinHandle<io::Result<(File, Bytes)>> {
         tokio::task::spawn_blocking(move || {
             let mut file = match file {
                 Some(file) => file,
@@ -220,7 +253,10 @@ fn file_stream(path: PathBuf, start: u64, length: u64, cut: CancellationToken) -
                 }
             }
             if filled == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file got shorter"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the file got shorter",
+                ));
             }
             piece.truncate(filled);
             Ok((file, Bytes::from(piece)))
@@ -257,7 +293,9 @@ fn file_stream(path: PathBuf, start: u64, length: u64, cut: CancellationToken) -
 fn file_source(path: &Path, mime: HeaderValue) -> Option<Source> {
     let info = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     let modified = info.modified().unwrap_or(UNIX_EPOCH);
-    let modified_ms = modified.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let modified_ms = modified
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
     let etag = format!("\"{}-{}\"", base36(info.len()), base36(modified_ms));
     Some(Source {
         size: info.len(),
@@ -304,7 +342,10 @@ impl PublishedFiles {
     /// Publishes a file under the name of `options`, or its own.
     pub fn add_file(self: &Rc<Self>, path: &Path, options: PublishOptions) -> Published {
         let own = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        let name = safe_url_name(options.name.as_deref().or(own.as_deref()).unwrap_or(""), "file");
+        let name = safe_url_name(
+            options.name.as_deref().or(own.as_deref()).unwrap_or(""),
+            "file",
+        );
         let mime = mime_value(&options.mime);
         self.add(name, Item::File(path.to_owned()), mime, options)
     }
@@ -327,7 +368,13 @@ impl PublishedFiles {
         self.add(name, Item::Bytes(Rc::new(source)), mime, options)
     }
 
-    fn add(self: &Rc<Self>, name: String, item: Item, mime: HeaderValue, options: PublishOptions) -> Published {
+    fn add(
+        self: &Rc<Self>,
+        name: String,
+        item: Item,
+        mime: HeaderValue,
+        options: PublishOptions,
+    ) -> Published {
         let token = ids::random_id(18);
         let vtt = options.mime.starts_with("text/vtt");
         let path = match vtt {
@@ -361,7 +408,12 @@ impl PublishedFiles {
                 Item::File(path) => Item::File(path.clone()),
                 Item::Bytes(source) => Item::Bytes(source.clone()),
             };
-            Some((item, entry.mime.clone(), entry.headers.clone(), entry.cut.clone()))
+            Some((
+                item,
+                entry.mime.clone(),
+                entry.headers.clone(),
+                entry.cut.clone(),
+            ))
         });
         let Some((item, mime, mut extra, cut)) = found else {
             return text_reply(StatusCode::NOT_FOUND, "Not found", HeaderMap::new());
@@ -383,7 +435,10 @@ impl PublishedFiles {
             let text = "The file is no longer available";
             return text_reply(StatusCode::NOT_FOUND, text, HeaderMap::new());
         };
-        extra.insert(HeaderName::from_static(SANDBOX.0), HeaderValue::from_static(SANDBOX.1));
+        extra.insert(
+            HeaderName::from_static(SANDBOX.0),
+            HeaderValue::from_static(SANDBOX.1),
+        );
         serve(request, &source, extra, cut)
     }
 }
@@ -392,7 +447,9 @@ impl PublishedFiles {
 /// decoration: some players re-encode it.
 fn token_of(path: &str) -> Option<&str> {
     let is_token = |t: &str| {
-        (20..=40).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        (20..=40).contains(&t.len())
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     };
     if let Some(rest) = path.strip_prefix("/media/") {
         let (token, name) = rest.split_once('/').unwrap_or((rest, ""));

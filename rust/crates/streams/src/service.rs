@@ -7,10 +7,11 @@ use crate::hls::{HlsOptions, HlsWindow};
 use crate::packets::{Container, Item, Packager, Tracks};
 use crate::web::{other_method, peer_address, put, send_buffer, status};
 use farscreen_core::{
-    AudioParams, BaseDeps, Body, EngineCapabilities, EngineClient, EngineInput, EventSender, EventStream, HttpHandler, HttpReply, HttpRequest, HttpService, Lease,
-    LiveContainer, LiveFormat, LiveStream, LiveStreamEvent, LiveStreamRequest, LiveStreamService,
-    MediaPacket, Opened, Pipeline, PipelineChange, PipelineEvent, PipelineOutput, PipelineSpec,
-    PlayerAction, Result, Task, VideoParams, events, ids, spawn_scoped, within,
+    AudioParams, BaseDeps, Body, EngineCapabilities, EngineClient, EngineInput, EventSender,
+    EventStream, HttpHandler, HttpReply, HttpRequest, HttpService, Lease, LiveContainer,
+    LiveFormat, LiveStream, LiveStreamEvent, LiveStreamRequest, LiveStreamService, MediaPacket,
+    Opened, Pipeline, PipelineChange, PipelineEvent, PipelineOutput, PipelineSpec, PlayerAction,
+    Result, Task, VideoParams, events, ids, spawn_scoped, within,
 };
 use farscreen_model::{ErrorCode, FarscreenError};
 use http::header;
@@ -167,14 +168,16 @@ impl LiveStreamService for LiveStreams {
     }
 
     fn pick_format(&self, formats: &[LiveFormat], can: &EngineCapabilities) -> Option<LiveFormat> {
-        formats.iter().find(|format| match format {
-            LiveFormat::WebRtc | LiveFormat::Pcm { .. } => true,
-            LiveFormat::AirplayMirror { .. } => can.video,
-            LiveFormat::Http { video, audio, .. } | LiveFormat::Hls { video, audio, .. } => {
-                (*video || *audio) && (!*video || can.video)
-            }
-        })
-        .cloned()
+        formats
+            .iter()
+            .find(|format| match format {
+                LiveFormat::WebRtc | LiveFormat::Pcm { .. } => true,
+                LiveFormat::AirplayMirror { .. } => can.video,
+                LiveFormat::Http { video, audio, .. } | LiveFormat::Hls { video, audio, .. } => {
+                    (*video || *audio) && (!*video || can.video)
+                }
+            })
+            .cloned()
     }
 }
 
@@ -740,4 +743,3 @@ impl Drop for StreamHandle {
         self.0.end(None);
     }
 }
-

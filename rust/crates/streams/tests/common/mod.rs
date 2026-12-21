@@ -11,7 +11,9 @@ pub const SPS: [u8; 6] = [0x67, 0x64, 0x00, 0x2a, 0xac, 0x11];
 pub const PPS: [u8; 4] = [0x68, 0xee, 0x3c, 0x80];
 
 pub fn data_file(name: &str) -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
@@ -136,7 +138,11 @@ pub fn read_ts(ts: &[u8]) -> Result<TsRead, String> {
             return Err(format!("PES length {declared} but {} bytes", b.len() - 6));
         }
         let pts = stamp(&b[9..14]);
-        let dts = if b[7] >> 6 == 3 { stamp(&b[14..19]) } else { pts };
+        let dts = if b[7] >> 6 == 3 {
+            stamp(&b[14..19])
+        } else {
+            pts
+        };
         let data = b[9 + usize::from(b[8])..].to_vec();
         out.pes.push(TsPes {
             pid,
@@ -215,7 +221,8 @@ pub fn read_ts(ts: &[u8]) -> Result<TsRead, String> {
 
 /// NAL units of Annex B data with four-byte start codes.
 pub fn nals(b: &[u8]) -> Vec<Vec<u8>> {
-    let find = |from: usize| (from..b.len().saturating_sub(3)).find(|&i| b[i..i + 4] == [0, 0, 0, 1]);
+    let find =
+        |from: usize| (from..b.len().saturating_sub(3)).find(|&i| b[i..i + 4] == [0, 0, 0, 1]);
     let mut out = Vec::new();
     let mut at = find(0);
     while let Some(start) = at {
@@ -256,7 +263,9 @@ pub fn find<'a>(data: &'a [u8], path: &[&str]) -> Option<&'a [u8]> {
             Some("dref") => 8,
             _ => 0,
         };
-        let found = boxes(data, from + skip, to).into_iter().find(|b| b.0 == *name)?;
+        let found = boxes(data, from + skip, to)
+            .into_iter()
+            .find(|b| b.0 == *name)?;
         (from, to) = (found.1, found.2);
     }
     Some(&data[from..to])
@@ -292,7 +301,11 @@ pub fn read_fragment(data: &[u8]) -> (u32, Vec<Mp4Run>) {
         let parts = boxes(data, from, to);
         let get = |name: &str| parts.iter().find(|b| b.0 == name).expect(name);
         let tfhd = get("tfhd");
-        assert_eq!(u32_at(data, tfhd.1) & 0xff_ffff, 0x02_0000, "base is the moof");
+        assert_eq!(
+            u32_at(data, tfhd.1) & 0xff_ffff,
+            0x02_0000,
+            "base is the moof"
+        );
         let track = u32_at(data, tfhd.1 + 4);
         let tfdt = get("tfdt");
         assert_eq!(data[tfdt.1], 1, "64-bit tfdt");
@@ -309,7 +322,10 @@ pub fn read_fragment(data: &[u8]) -> (u32, Vec<Mp4Run>) {
                 u32_at(data, entry + 4) as usize,
                 u32_at(data, entry + 8),
             );
-            assert!(at >= mdat.1 && at + size <= mdat.2, "sample outside of mdat");
+            assert!(
+                at >= mdat.1 && at + size <= mdat.2,
+                "sample outside of mdat"
+            );
             let key = flags & 0x1_0000 == 0;
             samples.push((duration, key, data[at..at + size].to_vec()));
             at += size;
