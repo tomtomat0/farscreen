@@ -1,0 +1,1000 @@
+//! The services of the core thread, wired in the order of `main.ts`, and what happens to all of
+//! them together: the start, commands that app owns, standby, the end of the Windows session and
+//! the shutdown (ARCHITECTURE.md, 2.6 and 2.7).
+
+use crate::helpers::{
+    KeepAwake, SharedWatching, WatchView, allowed_external_url, fill_server_info,
+};
+use crate::profile::Profile;
+use crate::toasts::ToastFeed;
+use farscreen_core::{
+    BaseDeps, Drivers, EngineClient, HttpService, Lease, MediaLibrary, NetworkInfo,
+    PlatformService, Result, SourcesService, Step, Task, WebHub, run_steps, spawn_logged, within,
+};
+use farscreen_discovery::{
+    DROP_AFTER, Discovery, DiscoveryDeps, DiscoveryOptions, Registry, RegistryDeps, SocketOptions,
+    WEB_DROP_AFTER,
+};
+use farscreen_media::{DecodeProbe, Library, MediaDeps, MediaOptions};
+use farscreen_model::{
+    AppState, Command, CommandOrigin, CommandResult, CommandType, ErrorCode, FarscreenError,
+    NoticeLevel, SettingsKey, SettingsPatch, SourceSpec, UpdateStatus,
+};
+use farscreen_server::{HttpServer, RemoteDeps, RemoteService, ServerDeps, ServerOptions};
+use farscreen_sessions::{SessionDeps, Sessions};
+use farscreen_shell::{Hotkey, ShellHandle, WindowKind};
+use farscreen_store::LockFile;
+use farscreen_streams::{LiveDeps, LiveStreams};
+use farscreen_update::{
+    CHECK_INTERVAL, FIRST_CHECK, FeedOptions, GitHub, Launcher, UpdateDeps, Updater,
+};
+use serde_json::Value;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::future::ready;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+/// How long standby may take before Windows goes to sleep anyway (2.6).
+pub const SUSPEND_LIMIT: Duration = Duration::from_millis(1800);
+/// How long the end of the Windows session may take (2.6).
+pub const END_SESSION_LIMIT: Duration = Duration::from_millis(2800);
+/// The firewall is checked again when the panel opens after this long.
+const FIREWALL_RECHECK: Duration = Duration::from_secs(5 * 60);
+/// The ids of the two global hotkeys.
+const PANEL_HOTKEY: u16 = 1;
+const STOP_HOTKEY: u16 = 2;
+/// The value that remembers the pin of the panel.
+pub const PINNED_KEY: &str = "panelPinned";
+/// Set after the first start, which shows the panel.
+const LAUNCHED_KEY: &str = "launchedBefore";
+
+const PORT_FAILED: &str = "Farscreen could not open its network port, so other devices cannot \
+                           connect. Choose another port in Settings, Network.";
+
+/// Answers one command, on whatever thread asked.
+pub type Answer = Box<dyn FnOnce(CommandResult) + Send>;
+
+/// What the shell thread, stdin and the app itself ask of the core thread.
+pub enum ToCore {
+    /// The shell exists (or there is none): start the network and the rest.
+    Begin(Option<ShellHandle>),
+    /// A `Command` of src/shared/commands.ts, not yet checked.
+    Command {
+        origin: CommandOrigin,
+        command: Value,
+        answer: Answer,
+    },
+    /// Something the shell saw.
+    Event(AppEvent),
+    /// The computer goes to sleep; answer when sending has stopped.
+    Suspend(std::sync::mpsc::Sender<()>),
+    /// Awake again.
+    Resume,
+    /// Windows ends the session or an installer ends us; answer when everything is saved.
+    EndSession(std::sync::mpsc::Sender<()>),
+    /// Shut down and end the core thread.
+    Quit,
+    /// Development only: holds the core thread, to test what the shell does with a slow core.
+    Block(Duration),
+    /// Development only: a panic on the core thread, to test that the program still ends.
+    Crash,
+}
+
+/// The events of the shell that the core thread handles, without the shell's own types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEvent {
+    /// The panel was shown or hidden.
+    PanelVisible(bool),
+    /// The pin of the panel changed; `remember` keeps it for the next start.
+    Pinned { pinned: bool, remember: bool },
+    /// A global shortcut was pressed.
+    Hotkey(u16),
+    /// Windows refused a global shortcut.
+    HotkeyRefused(u16),
+    /// The settings window opened: tools and the virtual display are looked at again.
+    SettingsOpened,
+}
+
+/// The parts that differ between the program and in-process tests.
+pub struct Parts {
+    pub profile: Profile,
+    pub base: BaseDeps,
+    pub net: Rc<dyn NetworkInfo>,
+    pub engine: Rc<dyn EngineClient>,
+    pub sources: Rc<dyn SourcesService>,
+    pub platform: Rc<dyn PlatformService>,
+    /// Ends the input thread, power requests and helper programs.
+    pub close_platform: Rc<dyn Fn()>,
+    pub assets: Rc<dyn farscreen_server::Assets>,
+    pub drivers: Box<dyn FnOnce(&DriverInputs) -> Drivers>,
+    pub decode_probe: DecodeProbe,
+    pub discovery: DiscoveryOptions,
+    /// The folder of an installed copy; `None` turns updates off.
+    pub install_dir: Option<PathBuf>,
+    pub launcher: Rc<dyn Launcher>,
+    /// Filled once the shell exists; empty when headless.
+    pub shell: Rc<OnceCell<ShellHandle>>,
+    /// Held until the last step of the shutdown.
+    pub lock: Option<LockFile>,
+    /// Asks the core loop to quit.
+    pub to_core: mpsc::Sender<ToCore>,
+}
+
+/// What the drivers are made with.
+pub struct DriverInputs {
+    pub base: BaseDeps,
+    pub net: Rc<dyn NetworkInfo>,
+    pub http: Rc<dyn farscreen_core::HttpService>,
+    pub hub: Rc<dyn WebHub>,
+    pub registry: Rc<Registry>,
+}
+
+/// The discovery options of a profile.
+pub fn discovery_options(profile: &Profile) -> DiscoveryOptions {
+    let defaults = DiscoveryOptions::default();
+    DiscoveryOptions {
+        sockets: SocketOptions {
+            enabled: profile.discovery,
+            listen_any: profile.listen_any,
+            ..SocketOptions::default()
+        },
+        bluetooth: defaults.bluetooth.filter(|_| profile.bluetooth),
+        ..defaults
+    }
+}
+
+/// Every service, and what app keeps of its own.
+pub struct App {
+    me: Weak<App>,
+    profile: Profile,
+    pub base: BaseDeps,
+    net: Rc<dyn NetworkInfo>,
+    pub http: Rc<HttpServer>,
+    pub engine: Rc<dyn EngineClient>,
+    sources: Rc<dyn SourcesService>,
+    platform: Rc<dyn PlatformService>,
+    close_platform: Rc<dyn Fn()>,
+    panel_watch: Rc<WatchView>,
+    drivers: Drivers,
+    discovery: Rc<Discovery>,
+    live: Rc<LiveStreams>,
+    media: Rc<Library>,
+    pub sessions: Rc<Sessions>,
+    remote: Rc<RemoteService>,
+    updater: Rc<Updater>,
+    shell: Rc<OnceCell<ShellHandle>>,
+    to_core: mpsc::Sender<ToCore>,
+    lock: RefCell<Option<LockFile>>,
+    firewall_blocked: Cell<bool>,
+    firewall_running: Cell<bool>,
+    firewall_checked: Cell<Option<Instant>>,
+    /// Commands are refused while the computer sleeps.
+    standby: RefCell<Option<Lease>>,
+    /// The session of Windows ends: nothing comes back.
+    ending: Cell<bool>,
+    stopping: Cell<bool>,
+    port_changes: RefCell<Option<mpsc::UnboundedSender<()>>>,
+    awake: KeepAwake,
+    toasts: RefCell<ToastFeed>,
+    /// Listeners that end with the first step of the shutdown.
+    leases: RefCell<Vec<Lease>>,
+}
+
+impl App {
+    /// Makes every service. Nothing is opened yet; [`begin`](Self::begin) starts the network.
+    pub fn compose(parts: Parts) -> Rc<Self> {
+        let Parts {
+            profile,
+            base,
+            net,
+            engine,
+            sources,
+            platform,
+            close_platform,
+            assets,
+            drivers,
+            decode_probe,
+            discovery,
+            install_dir,
+            launcher,
+            shell,
+            lock,
+            to_core,
+        } = parts;
+        let options = ServerOptions::new(profile.bind, profile.first_port);
+        let http = HttpServer::new(ServerDeps {
+            base: base.clone(),
+            net: net.clone(),
+            assets,
+            options,
+        });
+        let hub: Rc<dyn WebHub> = http.hub();
+        let watching = SharedWatching::new(sources.clone());
+        let registry = Registry::new(RegistryDeps {
+            store: base.store.clone(),
+            state: base.state.clone(),
+            clock: base.clock.clone(),
+            drop_after: DROP_AFTER,
+            web_drop_after: WEB_DROP_AFTER,
+        });
+        let drivers = drivers(&DriverInputs {
+            base: base.clone(),
+            net: net.clone(),
+            http: http.clone(),
+            hub: hub.clone(),
+            registry: registry.clone(),
+        });
+        let found = Discovery::new(
+            DiscoveryDeps {
+                base: base.clone(),
+                net: net.clone(),
+                drivers: drivers.clone(),
+                registry: registry.clone(),
+            },
+            discovery,
+        );
+        let live = LiveStreams::new(LiveDeps {
+            base: base.clone(),
+            http: http.clone(),
+            engine: engine.clone(),
+        });
+        let media = Library::new(
+            MediaDeps {
+                base: base.clone(),
+                http: http.clone(),
+                decode_probe,
+            },
+            MediaOptions::default(),
+        );
+        let sessions = Sessions::new(SessionDeps {
+            base: base.clone(),
+            engine: engine.clone(),
+            sources: watching.view(),
+            registry: registry.clone(),
+            drivers: drivers.clone(),
+            live: live.clone(),
+            media: media.clone(),
+        });
+        let remote = RemoteService::new(RemoteDeps {
+            base: base.clone(),
+            net: net.clone(),
+            http: http.clone(),
+            hub,
+            engine: engine.clone(),
+            sources: watching.view(),
+        });
+        let pending = GitHub::default_pending_dir()
+            .filter(|_| profile.release)
+            .unwrap_or_else(|| profile.data_dir.join("pending"));
+        let updater = Updater::new(UpdateDeps {
+            base: base.clone(),
+            install_dir: install_dir.filter(|_| profile.updates),
+            github: GitHub::new(
+                farscreen_net::Client::default(),
+                FeedOptions::default(),
+                pending,
+            ),
+            launcher,
+            quit: Rc::new({
+                let to_core = to_core.clone();
+                move || {
+                    let _ = to_core.try_send(ToCore::Quit);
+                }
+            }),
+            first_check: FIRST_CHECK,
+            interval: CHECK_INTERVAL,
+        });
+        let awake = KeepAwake::new(Box::new({
+            let platform = platform.clone();
+            move |display| platform.keep_awake(display)
+        }));
+        let app = Rc::new_cyclic(|me| Self {
+            me: me.clone(),
+            profile,
+            base,
+            net,
+            http,
+            engine,
+            sources,
+            platform,
+            close_platform,
+            panel_watch: watching.view(),
+            drivers,
+            discovery: found,
+            live,
+            media,
+            sessions,
+            remote,
+            updater,
+            shell,
+            to_core,
+            lock: RefCell::new(lock),
+            firewall_blocked: Cell::new(false),
+            firewall_running: Cell::new(false),
+            firewall_checked: Cell::new(None),
+            standby: RefCell::default(),
+            ending: Cell::new(false),
+            stopping: Cell::new(false),
+            port_changes: RefCell::default(),
+            awake,
+            toasts: RefCell::default(),
+            leases: RefCell::default(),
+        });
+        app.register_commands();
+        app.provide_state();
+        app
+    }
+
+    /// Command types that nobody handles; empty when the wiring is complete.
+    pub fn unhandled(&self) -> Vec<CommandType> {
+        self.base.bus.unhandled()
+    }
+
+    fn shell(&self) -> Option<&ShellHandle> {
+        self.shell.get()
+    }
+
+    /// Asks the core loop to shut down.
+    pub fn quit(&self) {
+        let _ = self.to_core.try_send(ToCore::Quit);
+    }
+
+    // ---- start ----------------------------------------------------------------------------------
+
+    /// After the tray icon is shown: the server, discovery and the rest.
+    pub fn begin(&self, shell: Option<ShellHandle>) {
+        if let Some(shell) = shell {
+            let _ = self.shell.set(shell);
+        }
+        self.listen();
+        let settings = self.base.store.settings();
+        if self.profile.release
+            && settings.launch_at_login
+            && self.platform.login_item() != Some(true)
+        {
+            // People switch start-up apps off in Windows itself; show that instead of undoing it.
+            let patch = SettingsPatch(serde_json::json!({ "launchAtLogin": false }));
+            let _ = self.base.store.update_settings(patch);
+        }
+        self.apply_hotkeys();
+        let first_run = self.base.store.value(LAUNCHED_KEY) != Some(Value::Bool(true));
+        if first_run {
+            self.base
+                .store
+                .set_value(LAUNCHED_KEY, Some(Value::Bool(true)));
+        }
+        if let Some(shell) = self.shell()
+            && (first_run || self.profile.show_panel)
+        {
+            // Without a window it would look as if Farscreen had not started.
+            shell.show_panel();
+        }
+        self.start_http_task();
+        let engine = self.engine.clone();
+        spawn_logged("capture engine", async move {
+            let can = engine.capabilities().await;
+            if !can.video {
+                tracing::warn!("this computer has no usable H.264 encoder");
+            }
+            Ok(())
+        });
+        let sources = self.sources.clone();
+        spawn_logged("reading displays and windows", async move {
+            sources.refresh().await;
+            Ok(())
+        });
+        self.look_at_tools();
+    }
+
+    /// Tool detection and the virtual display, at the start and when the settings open.
+    fn look_at_tools(&self) {
+        let platform = self.platform.clone();
+        spawn_logged("virtual display check", async move {
+            platform.refresh_virtual_display().await;
+            Ok(())
+        });
+        let media = self.media.clone();
+        spawn_logged("tool detection", async move {
+            media.refresh_tools().await;
+            Ok(())
+        });
+    }
+
+    /// Settings, network, sessions and the state, until the shutdown begins.
+    fn listen(&self) {
+        let mut leases = Vec::new();
+        let mut settings = self.base.store.events().subscribe();
+        let me = self.me.clone();
+        leases.push(farscreen_core::spawn_scoped("settings", async move {
+            while let Some(change) = settings.recv().await {
+                let Some(app) = me.upgrade() else { break };
+                app.settings_changed(&change.changed);
+            }
+            Ok(())
+        }));
+        let mut addresses = self.net.events().subscribe();
+        let me = self.me.clone();
+        leases.push(farscreen_core::spawn_scoped("network", async move {
+            while addresses.recv().await.is_some() {
+                let Some(app) = me.upgrade() else { break };
+                app.base.state.invalidate();
+                app.check_firewall();
+            }
+            Ok(())
+        }));
+        let mut sessions = self.sessions.events().subscribe();
+        let me = self.me.clone();
+        leases.push(farscreen_core::spawn_scoped("keep awake", async move {
+            while sessions.recv().await.is_some() {
+                let Some(app) = me.upgrade() else { break };
+                let keep = app.base.store.settings().keep_awake;
+                app.awake.update(&app.sessions.list(), keep);
+            }
+            Ok(())
+        }));
+        let mut states = self.base.state.events().subscribe();
+        let me = self.me.clone();
+        leases.push(farscreen_core::spawn_scoped("state out", async move {
+            while let Some(state) = states.recv().await {
+                let Some(app) = me.upgrade() else { break };
+                app.published(&state);
+            }
+            Ok(())
+        }));
+        self.leases.borrow_mut().extend(leases);
+    }
+
+    /// A new state went out: tell the shell and stdout, and notify what is new.
+    fn published(&self, state: &AppState) {
+        if self.profile.stdio {
+            crate::stdio::print_state(state);
+        }
+        let Some(shell) = self.shell() else { return };
+        shell.state_changed();
+        let toasts = self.toasts.borrow_mut().next(state, shell.panel_visible());
+        if state.settings.show_notifications {
+            for toast in toasts {
+                shell.notify(toast.title, toast.body);
+            }
+        }
+    }
+
+    fn settings_changed(&self, changed: &[SettingsKey]) {
+        let settings = self.base.store.settings();
+        if changed.contains(&SettingsKey::ServerPort)
+            && let Some(changes) = &*self.port_changes.borrow()
+        {
+            let _ = changes.send(());
+        }
+        if changed.contains(&SettingsKey::PanelShortcut)
+            || changed.contains(&SettingsKey::StopShortcut)
+        {
+            self.apply_hotkeys();
+        }
+        if changed.contains(&SettingsKey::LaunchAtLogin)
+            && let Err(error) = self.platform.set_login_item(settings.launch_at_login)
+        {
+            tracing::warn!("could not change the sign-in entry: {error}");
+            let text = if error.code == ErrorCode::Unsupported {
+                error.message
+            } else {
+                "Windows did not let Farscreen change whether it starts at sign-in.".into()
+            };
+            self.base.notices.add(NoticeLevel::Warning, text, None);
+        }
+        if changed.contains(&SettingsKey::KeepAwake) {
+            self.awake
+                .update(&self.sessions.list(), settings.keep_awake);
+        }
+        self.base.state.invalidate();
+    }
+
+    fn apply_hotkeys(&self) {
+        let Some(shell) = self.shell() else { return };
+        let settings = self.base.store.settings();
+        let mut keys = Vec::new();
+        for (id, text) in [
+            (PANEL_HOTKEY, &settings.panel_shortcut),
+            (STOP_HOTKEY, &settings.stop_shortcut),
+        ] {
+            if text.is_empty() {
+                continue;
+            }
+            match text.parse::<Hotkey>() {
+                Ok(key) => keys.push((id, key)),
+                Err(error) => {
+                    tracing::warn!("shortcut {text} was refused: {error}");
+                    self.hotkey_refused(id);
+                }
+            }
+        }
+        shell.set_hotkeys(keys);
+    }
+
+    fn hotkey_refused(&self, id: u16) {
+        let settings = self.base.store.settings();
+        let (keys, what) = match id {
+            PANEL_HOTKEY => (&settings.panel_shortcut, "open Farscreen"),
+            _ => (&settings.stop_shortcut, "stop sending"),
+        };
+        let shown = keys.replace("CommandOrControl", "Ctrl");
+        let text = format!(
+            "Another app already uses {shown}. Pick a different shortcut to {what} in Settings."
+        );
+        self.base.notices.add(NoticeLevel::Warning, text, None);
+    }
+
+    // ---- the server -------------------------------------------------------------------------------
+
+    /// One task starts the server, then discovery, and applies port changes one after the other,
+    /// always ending with the newest value.
+    fn start_http_task(&self) {
+        let (changes, mut changed) = mpsc::unbounded_channel();
+        *self.port_changes.borrow_mut() = Some(changes);
+        let me = self.me.clone();
+        let lease = farscreen_core::spawn_scoped("server", async move {
+            let Some(app) = me.upgrade() else {
+                return Ok(());
+            };
+            app.start_http().await;
+            if !app.stopping.get() {
+                app.discovery.start();
+            }
+            drop(app);
+            while changed.recv().await.is_some() {
+                while changed.try_recv().is_ok() {}
+                let Some(app) = me.upgrade() else { break };
+                let wanted = app.base.store.settings().server_port;
+                if app.stopping.get() || (wanted != 0 && wanted == app.http.port()) {
+                    continue;
+                }
+                let reason = Some("The network port was changed.".to_owned());
+                app.sessions.stop_all(reason).await;
+                app.http.stop().await;
+                app.start_http().await;
+            }
+            Ok(())
+        });
+        self.leases.borrow_mut().push(lease);
+    }
+
+    async fn start_http(&self) {
+        if self.stopping.get() {
+            return;
+        }
+        match self.http.start().await {
+            Ok(()) => {
+                tracing::info!("listening on port {}", self.http.port());
+                self.check_firewall();
+            }
+            Err(error) => {
+                tracing::error!("starting the server failed: {error}");
+                if !self.stopping.get() {
+                    self.base.notices.add(NoticeLevel::Error, PORT_FAILED, None);
+                }
+            }
+        }
+        self.base.state.invalidate();
+    }
+
+    /// Whether other devices can reach us. Only where we listen on the real networks.
+    fn check_firewall(&self) {
+        let port = self.http.port();
+        if self.firewall_running.get() || port == 0 || !self.profile.bind.is_unspecified() {
+            return;
+        }
+        self.firewall_running.set(true);
+        self.firewall_checked.set(Some(Instant::now()));
+        let me = self.me.clone();
+        let check = self.platform.check_inbound_reachable(port);
+        spawn_logged("firewall check", async move {
+            let reachable = check.await;
+            if let Some(app) = me.upgrade() {
+                app.firewall_running.set(false);
+                if app.firewall_blocked.replace(!reachable) == reachable {
+                    app.base.state.invalidate();
+                }
+            }
+            Ok(())
+        });
+    }
+
+    fn provide_state(&self) {
+        let me = self.me.clone();
+        self.base.state.provide("server", move |state| {
+            if let Some(app) = me.upgrade() {
+                let addresses: Vec<_> = app.net.addresses().iter().map(|a| a.address).collect();
+                let port = app.http.port();
+                let blocked = app.firewall_blocked.get();
+                fill_server_info(&mut state.server, port, &addresses, blocked);
+            }
+        });
+        let me = self.me.clone();
+        self.base.state.provide("panelPinned", move |state| {
+            if let Some(app) = me.upgrade() {
+                state.panel_pinned = app.shell().map(ShellHandle::pinned);
+            }
+        });
+    }
+
+    // ---- commands ---------------------------------------------------------------------------------
+
+    /// Checks and runs a command; `answer` gets the result.
+    pub fn command(&self, origin: CommandOrigin, command: Value, answer: Answer) {
+        let command: Command = match serde_json::from_value(command) {
+            Ok(command) => command,
+            Err(error) => {
+                tracing::debug!("a command was not understood: {error}");
+                let text = "The request was not understood.";
+                return answer(CommandResult::failed(ErrorCode::Invalid, text));
+            }
+        };
+        let running = self.base.bus.execute(command, origin);
+        let notices = self.base.notices.clone();
+        spawn_logged("command", async move {
+            let result = running.await;
+            let failed = !result.ok && result.error_code != Some(ErrorCode::Cancelled);
+            if origin == CommandOrigin::Tray && failed {
+                let text = result.error.clone().unwrap_or("That did not work.".into());
+                notices.add(NoticeLevel::Error, text, None);
+            }
+            answer(result);
+            Ok(())
+        });
+    }
+
+    fn register_commands(&self) {
+        use CommandType as T;
+        let me = self.me.clone();
+        self.base.bus.register(
+            &[
+                T::SettingsUpdate,
+                T::SettingsReset,
+                T::NoticeDismiss,
+                T::MediaBrowse,
+                T::AppOpenSettings,
+                T::AppOpenReceiverPage,
+                T::AppOpenExternal,
+                T::AppHidePanel,
+                T::AppSetPanelPinned,
+                T::AppQuit,
+            ],
+            move |command, origin| match me.upgrade() {
+                Some(app) => app.own_command(command, origin),
+                None => Box::pin(ready(Ok(()))),
+            },
+        );
+    }
+
+    fn own_command(&self, command: Command, origin: CommandOrigin) -> Task<Result<()>> {
+        let done = |result| -> Task<Result<()>> { Box::pin(ready(result)) };
+        match command {
+            Command::SettingsUpdate { patch } => done(self.base.store.update_settings(patch)),
+            Command::SettingsReset => {
+                self.base.store.reset_settings();
+                done(Ok(()))
+            }
+            Command::NoticeDismiss { notice_id } => {
+                self.base.notices.dismiss(&notice_id);
+                done(Ok(()))
+            }
+            Command::MediaBrowse => self.browse(origin),
+            Command::AppOpenSettings { section } => {
+                if let Some(shell) = self.shell() {
+                    shell.open_settings(section);
+                }
+                self.event(AppEvent::SettingsOpened);
+                done(Ok(()))
+            }
+            Command::AppOpenReceiverPage => {
+                let port = self.http.port();
+                if port == 0 {
+                    let text =
+                        "The receiver page is not running. Check the port in Settings, Network.";
+                    return done(Err(FarscreenError::new(ErrorCode::Internal, text)));
+                }
+                self.platform.open_url(&format!("http://127.0.0.1:{port}/"))
+            }
+            Command::AppOpenExternal { url } => match allowed_external_url(&url) {
+                Some(url) => self.platform.open_url(&url),
+                None => {
+                    let text = "Farscreen does not open this link.";
+                    done(Err(FarscreenError::new(ErrorCode::Invalid, text)))
+                }
+            },
+            Command::AppHidePanel => {
+                if let Some(shell) = self.shell() {
+                    shell.hide_panel();
+                }
+                done(Ok(()))
+            }
+            Command::AppSetPanelPinned { pinned } => {
+                if let Some(shell) = self.shell() {
+                    shell.set_pinned(pinned, true);
+                }
+                done(Ok(()))
+            }
+            Command::AppQuit => {
+                // The window that asked still gets its answer: the loop takes it later.
+                self.quit();
+                done(Ok(()))
+            }
+            _ => done(Ok(())),
+        }
+    }
+
+    /// The file dialog, then `media.add`; from the tray it also selects the queue and opens the
+    /// panel.
+    fn browse(&self, origin: CommandOrigin) -> Task<Result<()>> {
+        let window = match origin {
+            CommandOrigin::Panel => Some(WindowKind::Panel),
+            CommandOrigin::Settings => Some(WindowKind::Settings),
+            _ => None,
+        };
+        let shell = self.shell().cloned();
+        let owner = window.and_then(|w| shell.as_ref().and_then(|s| s.window(w)));
+        let dialog = shell.as_ref().map(|s| s.dialog(window));
+        let picking = self.platform.pick_media(owner);
+        let bus = self.base.bus.clone();
+        Box::pin(async move {
+            let paths = picking.await;
+            drop(dialog);
+            let paths = paths?;
+            if paths.is_empty() {
+                let text = "No files were chosen.";
+                return Err(FarscreenError::new(ErrorCode::Cancelled, text));
+            }
+            let paths = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let add = Command::MediaAdd { paths, play: None };
+            let added = bus.execute(add, CommandOrigin::Internal).await;
+            if !added.ok {
+                let code = added.error_code.unwrap_or(ErrorCode::Internal);
+                let text = added.error.unwrap_or_default();
+                return Err(FarscreenError::new(code, text));
+            }
+            if origin == CommandOrigin::Tray {
+                let select = Command::SourceSelect {
+                    source: SourceSpec::Media,
+                };
+                bus.execute(select, CommandOrigin::Internal).await;
+                if let Some(shell) = shell {
+                    shell.show_panel();
+                }
+            }
+            Ok(())
+        })
+    }
+
+    // ---- events of the shell ----------------------------------------------------------------------
+
+    /// Handles what the shell saw.
+    pub fn event(&self, event: AppEvent) {
+        match event {
+            AppEvent::PanelVisible(visible) => {
+                self.panel_watch.set_watching(visible);
+                let stale = self
+                    .firewall_checked
+                    .get()
+                    .is_none_or(|at| at.elapsed() > FIREWALL_RECHECK);
+                if visible && (self.firewall_blocked.get() || stale) {
+                    self.check_firewall();
+                }
+            }
+            AppEvent::Pinned { pinned, remember } => {
+                if remember {
+                    self.base
+                        .store
+                        .set_value(PINNED_KEY, Some(Value::Bool(pinned)));
+                }
+                self.base.state.invalidate();
+            }
+            AppEvent::Hotkey(PANEL_HOTKEY) => {
+                if let Some(shell) = self.shell() {
+                    shell.toggle_panel();
+                }
+            }
+            AppEvent::Hotkey(_) => {
+                let stop = self
+                    .base
+                    .bus
+                    .execute(Command::SessionsStopAll, CommandOrigin::Internal);
+                spawn_logged("stop shortcut", async move {
+                    stop.await;
+                    Ok(())
+                });
+            }
+            AppEvent::HotkeyRefused(id) => self.hotkey_refused(id),
+            AppEvent::SettingsOpened => self.look_at_tools(),
+        }
+    }
+
+    // ---- standby ----------------------------------------------------------------------------------
+
+    /// Stops everything before the computer sleeps (2.6). The first part runs before this
+    /// returns; the task waits for sessions and engine, at most [`SUSPEND_LIMIT`].
+    pub fn suspend(&self) -> Task<()> {
+        if !self.ending.get() {
+            let refusal =
+                (self.base.bus).refuse(CommandOrigin::ALL, "The computer is going to sleep.");
+            self.standby.replace(Some(refusal));
+        }
+        let sessions = (self.sessions).stop_all(Some("The computer went to sleep.".into()));
+        let engine = self.engine.stop_all();
+        Box::pin(async move {
+            let both = async { tokio::join!(sessions, engine) };
+            if tokio::time::timeout(SUSPEND_LIMIT, both).await.is_err() {
+                tracing::warn!("sending had not stopped when the computer went to sleep");
+            }
+        })
+    }
+
+    /// Awake again: starts are allowed and receivers looked for. Sessions do not come back.
+    pub fn resume(&self) {
+        if self.ending.get() || self.stopping.get() {
+            return;
+        }
+        self.engine.allow_start();
+        drop(self.standby.take());
+        let discovery = self.discovery.clone();
+        spawn_logged("looking for devices", async move {
+            discovery.rescan().await;
+            Ok(())
+        });
+        let platform = self.platform.clone();
+        spawn_logged("virtual display check", async move {
+            platform.refresh_virtual_display().await;
+            Ok(())
+        });
+    }
+
+    /// Windows ends the session or an installer ends us: save, then stop sending. Never undone.
+    pub fn end_session(&self) -> Task<()> {
+        self.ending.set(true);
+        let refusal = (self.base.bus).refuse(CommandOrigin::ALL, "Farscreen is stopping.");
+        self.standby.replace(Some(refusal));
+        let flush = self.base.store.flush();
+        let me = self.me.clone();
+        Box::pin(async move {
+            let started = Instant::now();
+            let saved = within(Duration::from_secs(1), flush, || {
+                FarscreenError::new(ErrorCode::Internal, "Saving took too long.")
+            });
+            if let Err(error) = saved.await {
+                tracing::warn!("saving at the end of the session: {error}");
+            }
+            let Some(app) = me.upgrade() else { return };
+            let sessions = app
+                .sessions
+                .stop_all(Some("Windows is shutting down.".into()));
+            let engine = app.engine.stop_all();
+            drop(app);
+            let left = END_SESSION_LIMIT.saturating_sub(started.elapsed());
+            let both = async { tokio::join!(sessions, engine) };
+            let _ = tokio::time::timeout(left, both).await;
+        })
+    }
+
+    // ---- shutdown ---------------------------------------------------------------------------------
+
+    /// The steps of 2.7, each with its limit. Runs once; a second call returns at once.
+    pub fn shutdown(&self) -> Task<()> {
+        let Some(app) = self.me.upgrade().filter(|_| !self.stopping.replace(true)) else {
+            return Box::pin(ready(()));
+        };
+        tracing::info!("shutting down");
+        Box::pin(async move {
+            let a = app.clone();
+            let mut steps = vec![Step::new("listeners", 100, async move {
+                let refusal = (a.base.bus).refuse(CommandOrigin::ALL, "Farscreen is stopping.");
+                refusal.keep();
+                drop(a.leases.take());
+                drop(a.port_changes.take());
+                a.updater.close();
+                Ok(())
+            })];
+            let a = app.clone();
+            steps.push(Step::new("settings", 1000, async move {
+                a.base.store.flush().await
+            }));
+            let a = app.clone();
+            steps.push(Step::new("shell", 500, async move {
+                if let Some(shell) = a.shell() {
+                    shell.hide_panel();
+                    shell.set_hotkeys(Vec::new());
+                }
+                a.awake.stop();
+                a.panel_watch.set_watching(false);
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("sessions", 3000, async move {
+                a.sessions
+                    .stop_all(Some("Farscreen was closed.".into()))
+                    .await;
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("session manager", 1500, async move {
+                a.sessions.close().await;
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("live streams", 200, async move {
+                a.live.close().await;
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("media", 200, async move {
+                a.media.close();
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("remotes", 200, async move {
+                a.remote.close().await;
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("discovery", 1000, async move {
+                a.discovery.stop().await;
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("drivers", 200, async move {
+                for driver in a.drivers.all() {
+                    driver.dispose();
+                }
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("server", 1500, async move {
+                a.http.stop().await;
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("engine", 500, async move {
+                a.engine.stop_all().await;
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("platform", 500, async move {
+                (a.close_platform)();
+                Ok(())
+            }));
+            let a = app.clone();
+            steps.push(Step::new("store", 1000, async move {
+                let saved = a.base.store.flush().await;
+                if let Some(lock) = a.lock.take() {
+                    lock.release();
+                }
+                saved
+            }));
+            drop(app);
+            run_steps(steps).await;
+            tracing::info!("shut down");
+        })
+    }
+
+    /// Whether an installer was downloaded, so the end needs the installer's budget (2.7).
+    pub fn update_ready(&self) -> bool {
+        self.updater.info().status == UpdateStatus::Ready
+    }
+
+    /// After the shutdown: starts the installer of a downloaded update. True when it did.
+    pub fn finish_quit(&self) -> bool {
+        self.updater.finish_quit()
+    }
+
+    /// The shell, to end its message loop.
+    pub fn shell_handle(&self) -> Option<ShellHandle> {
+        self.shell().cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests;

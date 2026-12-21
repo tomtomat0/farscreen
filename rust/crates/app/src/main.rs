@@ -1,3 +1,7 @@
-//! The program `Farscreen.exe`.
+//! Farscreen.exe: a tray program without a console window in release builds.
 
-fn main() {}
+#![cfg_attr(farscreen_release, windows_subsystem = "windows")]
+
+fn main() {
+    std::process::exit(farscreen_app::run());
+}
