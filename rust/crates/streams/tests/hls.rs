@@ -24,7 +24,7 @@ fn hls_window_rolling_sequence_numbers_discontinuity_count_ts_segments_are_self_
     };
     let mut w = HlsWindow::new(false, options);
     w.header(None);
-    let mut second = |w: &mut HlsWindow, t: u8| {
+    let second = |w: &mut HlsWindow, t: u8| {
         w.push(&packet(vec![t], true, f64::from(t), f64::from(t) + 1.0));
     };
     for t in 0..4 {
@@ -106,7 +106,7 @@ fn playlists_are_those_of_the_typescript_window() {
     );
     let last = (w.playlist().lines())
         .filter_map(|l| l.strip_prefix("seg-"))
-        .last()
+        .next_back()
         .map(|l| format!("seg-{l}"))
         .unwrap();
     assert!(w.file(&last).is_some());

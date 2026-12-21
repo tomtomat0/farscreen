@@ -75,11 +75,21 @@ fn fixture(origin: i64) -> Vec<MediaPacket> {
 }
 
 fn package(container: Container, video: bool) -> Vec<Item> {
-    let tracks = Tracks { video, audio: true };
+    package_tracks(container, Tracks { video, audio: true })
+}
+
+/// The fixture through a packager for `tracks`; the engine sends nothing else.
+fn package_tracks(container: Container, tracks: Tracks) -> Vec<Item> {
     let mut packager = Packager::new(container, tracks, AacConfig::stereo(48000));
     let mut items = Vec::new();
     for packet in fixture(123 * SECOND) {
-        items.extend(packager.push(packet));
+        let wanted = match packet {
+            MediaPacket::Picture(_) => tracks.video,
+            MediaPacket::Sound(_) => tracks.audio,
+        };
+        if wanted {
+            items.extend(packager.push(packet));
+        }
     }
     packager.finish(&mut items);
     items
@@ -174,6 +184,30 @@ fn mpeg_ts_over_http_opens_in_ffprobe() {
     check_both(&probe(&path), 90..=90);
 }
 
+/// A single track: pictures without sound, and sound alone in MPEG-TS.
+#[test]
+#[ignore = "needs ffprobe and ffmpeg"]
+fn single_tracks_open_in_ffprobe() {
+    let folder = TempFolder::new();
+    let pictures = Tracks {
+        video: true,
+        audio: false,
+    };
+    for container in [Container::Mp4, Container::Ts] {
+        let path = folder.path().join(format!("pictures-{container:?}"));
+        std::fs::write(&path, whole(&package_tracks(container, pictures))).unwrap();
+        let streams = probe(&path);
+        assert!(streams.contains("codec_name=h264"), "{streams}");
+        assert!(!streams.contains("codec_name=aac"), "{streams}");
+        assert_eq!(frames(&streams), [90], "{container:?}");
+    }
+    let path = folder.path().join("sound.ts");
+    std::fs::write(&path, whole(&package(Container::Ts, false))).unwrap();
+    let streams = probe(&path);
+    assert!(!streams.contains("h264") && streams.contains("codec_name=aac"));
+    assert!(frames(&streams).iter().all(|n| (138..=142).contains(n)));
+}
+
 /// A receiver that joins late starts at the kept group of pictures: header plus everything from
 /// the last start.
 #[test]
@@ -225,9 +259,14 @@ fn hls_with_ts_and_fmp4_segments_opens_in_ffprobe() {
         if fmp4 {
             std::fs::write(dir.join("init.mp4"), window.file("init.mp4").unwrap()).unwrap();
         }
-        let path = dir.join("index.m3u8");
-        std::fs::write(&path, &playlist).unwrap();
         assert_eq!(playlist.matches("#EXTINF:").count(), 3, "{playlist}");
+        assert!(
+            !playlist.contains("#EXT-X-ENDLIST"),
+            "a live playlist has no end"
+        );
+        // Without an end ffmpeg waits for more segments of the live playlist for ever.
+        let path = dir.join("index.m3u8");
+        std::fs::write(&path, format!("{playlist}#EXT-X-ENDLIST\n")).unwrap();
         check_both(&probe(&path), 90..=90);
     }
 }

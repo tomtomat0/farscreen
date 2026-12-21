@@ -16,9 +16,11 @@ use tokio_util::sync::CancellationToken;
 /// One file of `dist/`.
 #[derive(Debug, Clone)]
 pub struct Asset {
+    /// The content.
     pub data: Bytes,
     /// With quotes.
     pub etag: String,
+    /// For `Last-Modified`, in ms since 1970.
     pub modified_ms: u64,
 }
 

@@ -1,0 +1,151 @@
+//! The input thread: sends actions with `SendInput` in order, merges pointer motion and lets go
+//! of buttons that a vanished remote left pressed.
+
+use super::map::{Action, MAX_MOVE, MAX_WHEEL, Step, steps};
+use farscreen_model::{PointerAction, PointerButton};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+/// Hands steps to Windows. Returns how many were delivered.
+pub(crate) trait Sink: Send + Sync {
+    fn send(&self, steps: &[Step]) -> usize;
+}
+
+pub(crate) enum Msg {
+    Act(Action),
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ThreadTiming {
+    /// Motion is merged and sent at most this often.
+    pub flush: Duration,
+    /// Buttons still down after this long without input are let go.
+    pub hold_release: Duration,
+}
+
+const BUTTONS: [PointerButton; 3] = [
+    PointerButton::Left,
+    PointerButton::Right,
+    PointerButton::Middle,
+];
+
+#[derive(Default)]
+struct Pending {
+    dx: i32,
+    dy: i32,
+    v: i32,
+    h: i32,
+}
+
+struct Worker {
+    sink: Arc<dyn Sink>,
+    blocked: tokio::sync::mpsc::Sender<()>,
+    pending: Pending,
+    held: [bool; 3],
+}
+
+/// Runs until `Stop` or until the sender is gone, then lets go of held buttons.
+pub(crate) fn run(
+    inbox: Receiver<Msg>,
+    sink: Arc<dyn Sink>,
+    timing: ThreadTiming,
+    blocked: tokio::sync::mpsc::Sender<()>,
+) {
+    let mut w = Worker {
+        sink,
+        blocked,
+        pending: Pending::default(),
+        held: [false; 3],
+    };
+    let mut flush_at: Option<Instant> = None;
+    let mut last = Instant::now();
+    loop {
+        let now = Instant::now();
+        let wait = match flush_at {
+            Some(at) => at.saturating_duration_since(now),
+            None if w.held.contains(&true) => {
+                (last + timing.hold_release).saturating_duration_since(now)
+            }
+            None => Duration::from_secs(3600),
+        };
+        match inbox.recv_timeout(wait) {
+            Ok(Msg::Act(action)) => {
+                last = Instant::now();
+                match action {
+                    Action::Move { dx, dy } => {
+                        w.pending.dx = (w.pending.dx + dx).clamp(-MAX_MOVE, MAX_MOVE);
+                        w.pending.dy = (w.pending.dy + dy).clamp(-MAX_MOVE, MAX_MOVE);
+                        flush_at.get_or_insert(last + timing.flush);
+                    }
+                    Action::Wheel { v, h } => {
+                        w.pending.v = (w.pending.v + v).clamp(-MAX_WHEEL, MAX_WHEEL);
+                        w.pending.h = (w.pending.h + h).clamp(-MAX_WHEEL, MAX_WHEEL);
+                        flush_at.get_or_insert(last + timing.flush);
+                    }
+                    other => {
+                        // Pending motion first, so a click lands where the pointer is.
+                        w.flush();
+                        flush_at = None;
+                        w.note_buttons(&other);
+                        w.deliver(&other);
+                    }
+                }
+            }
+            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                if flush_at.is_some_and(|at| at <= now) {
+                    w.flush();
+                    flush_at = None;
+                }
+                // A remote that vanished mid-drag must not leave a button pressed.
+                if now >= last + timing.hold_release {
+                    w.release_held();
+                }
+            }
+        }
+    }
+    w.release_held();
+}
+
+impl Worker {
+    fn flush(&mut self) {
+        let p = std::mem::take(&mut self.pending);
+        if p.dx != 0 || p.dy != 0 {
+            self.deliver(&Action::Move { dx: p.dx, dy: p.dy });
+        }
+        if p.v != 0 || p.h != 0 {
+            self.deliver(&Action::Wheel { v: p.v, h: p.h });
+        }
+    }
+
+    fn note_buttons(&mut self, action: &Action) {
+        if let Action::Button(button, act) = action {
+            let i = BUTTONS.iter().position(|b| b == button).unwrap_or(0);
+            self.held[i] = *act == PointerAction::Down;
+        }
+    }
+
+    fn release_held(&mut self) {
+        for (i, button) in BUTTONS.iter().enumerate() {
+            if std::mem::take(&mut self.held[i]) {
+                self.deliver(&Action::Button(*button, PointerAction::Up));
+            }
+        }
+    }
+
+    fn deliver(&self, action: &Action) {
+        let steps = steps(action);
+        if steps.is_empty() {
+            return;
+        }
+        let sent = self.sink.send(&steps);
+        if sent < steps.len() {
+            tracing::debug!("SendInput delivered {sent} of {}", steps.len());
+            // Full means a report is already waiting.
+            let _ = self.blocked.try_send(());
+        }
+    }
+}

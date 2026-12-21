@@ -172,6 +172,7 @@ async fn greeting_rules_version_check_and_dispatch() {
                 while let Some(message) = page.incoming.recv().await {
                     let name = match message {
                         ReceiverToServer::Leave { .. } => "leave",
+                        ReceiverToServer::Pong => "pong",
                         _ => "other",
                     };
                     seen.borrow_mut().push(name.into());
@@ -210,7 +211,8 @@ async fn greeting_rules_version_check_and_dispatch() {
     until(|| seen.borrow().iter().any(|s| s == "leave")).await;
     drop(page);
     until(|| closes.get() == 1).await;
-    assert_eq!(*seen.borrow(), [DEVICE, "leave"], "pongs stay in the hub");
+    // Pongs go on like any message: the browser driver takes them as a sign of life.
+    assert_eq!(*seen.borrow(), [DEVICE, "pong", "leave"]);
 }
 
 #[tokio::test(flavor = "local")]
@@ -355,4 +357,49 @@ async fn the_upgrade_answer_is_spelled_as_ws_wrote_it() {
     let refused = super::exchange(rig.port(), b"GET /other HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").await;
     let expected = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
     assert_eq!(String::from_utf8_lossy(&refused), expected);
+}
+
+/// The hub's half of "over a real WebSocket" in `test/server/browser-driver.test.ts`: what the
+/// browser driver relies on, with a real page connection. The driver itself is not a dependency
+/// of this crate.
+#[tokio::test(flavor = "local")]
+async fn over_a_real_websocket() {
+    let rig = Rig::start(|o| o.hub.ping = Duration::from_millis(100)).await;
+    let port = rig.port();
+    let mut receivers = rig.server.hub().receivers().unwrap();
+    let own = format!("http://127.0.0.1:{port}");
+    let page = Page::open(port, Some(&own), None).await.ok().unwrap();
+    page.send(hello(1));
+    let (hello, mut client) = receivers.recv().await.unwrap();
+    assert_eq!(hello.device_id, DEVICE);
+    assert_eq!(client.remote, LOOPBACK);
+    assert!(client.out.is_open());
+
+    client.out.send(farscreen_model::ServerToReceiver::Idle);
+    page.next("idle").await;
+    page.send(json!({ "t": "leave", "sessionId": "s1" }));
+    let mut pongs = 0;
+    let mut left = false;
+    while pongs < 2 || !left {
+        match tokio::time::timeout(Duration::from_secs(3), client.incoming.recv()).await {
+            Ok(Some(ReceiverToServer::Pong)) => pongs += 1,
+            Ok(Some(ReceiverToServer::Leave { session_id })) => {
+                assert_eq!(session_id, "s1");
+                left = true;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    client.out.close("Replaced by another page.");
+    assert_eq!(
+        page.next("bye").await["reason"],
+        "Replaced by another page."
+    );
+    page.closed().await;
+    assert!(!client.out.is_open());
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        while client.incoming.recv().await.is_some() {}
+    });
+    ended.await.expect("incoming ends with the page");
 }

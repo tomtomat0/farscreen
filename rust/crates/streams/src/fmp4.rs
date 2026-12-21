@@ -18,7 +18,9 @@ const NOT_SYNC: u32 = 0x0101_0000;
 /// What the init segment describes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mp4Tracks {
+    /// The picture track, if any.
     pub video: Option<H264Config>,
+    /// The sound track, if any.
     pub audio: Option<AacConfig>,
 }
 
@@ -46,17 +48,22 @@ impl Mp4Tracks {
 /// One sample of a run.
 #[derive(Debug, Clone)]
 pub struct Sample {
+    /// Length-prefixed NAL units or one AAC frame.
     pub data: Bytes,
+    /// In the track's timescale.
     pub duration: u32,
+    /// A sync sample.
     pub key: bool,
 }
 
 /// Samples of one track that follow each other without a gap.
 #[derive(Debug, Clone)]
 pub struct Run {
+    /// Track of every sample.
     pub track_id: u32,
     /// Decode time of the first sample in the track's timescale.
     pub base: u64,
+    /// In decode order.
     pub samples: Vec<Sample>,
 }
 

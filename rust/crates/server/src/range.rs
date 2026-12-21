@@ -8,7 +8,12 @@ pub enum Wanted {
     /// No, a malformed or a multi-part range: answer 200 with the whole body.
     Whole,
     /// Answer 206. `end` is inclusive.
-    Part { start: u64, end: u64 },
+    Part {
+        /// First byte.
+        start: u64,
+        /// Last byte.
+        end: u64,
+    },
     /// Answer 416.
     Unsatisfiable,
 }

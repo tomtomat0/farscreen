@@ -25,7 +25,9 @@ pub enum WireBody {
     Full(Option<Bytes>),
     /// `length` is `None` for live answers, which end with the connection.
     Stream {
+        /// The pieces.
         data: ByteStream,
+        /// Sent as `Content-Length` when known.
         length: Option<u64>,
     },
 }
@@ -73,7 +75,9 @@ impl http_body::Body for WireBody {
 /// What the request said about the connection.
 #[derive(Debug, Clone, Copy)]
 pub struct Asked {
+    /// HEAD: the answer gets no body.
     pub method_is_head: bool,
+    /// The version of the request.
     pub version: Version,
     /// `Connection: close` in HTTP/1.1, or no `keep-alive` in HTTP/1.0.
     pub close: bool,
@@ -104,7 +108,9 @@ impl Asked {
 
 /// A finished response, and whether its first line must be corrected to HTTP/1.1.
 pub struct Wire {
+    /// What hyper sends.
     pub response: Response<WireBody>,
+    /// The socket must write `HTTP/1.1` in place of hyper's `HTTP/1.0`.
     pub patch: bool,
 }
 

@@ -177,11 +177,6 @@ pub(crate) fn at(a: u64, b: impl Into<u64>) -> u64 {
     a.saturating_add(b.into())
 }
 
-/// A file position as an index into a buffer that starts at file position 0.
-pub(crate) fn index(n: u64) -> usize {
-    usize::try_from(n).unwrap_or(usize::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

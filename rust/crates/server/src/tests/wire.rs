@@ -4,6 +4,7 @@
 use super::{LOOPBACK, Rig, exchange, find, parse};
 use bytes::Bytes;
 use farscreen_core::{Body, DlnaFeatures, HttpHandler, HttpReply, HttpService, PublishOptions};
+use farscreen_model::{ErrorCode, FarscreenError};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use std::rc::Rc;
 use std::time::Duration;
@@ -288,8 +289,10 @@ async fn slow_reader(port: u16) -> TcpStream {
     TcpStream::from_std(socket.into()).unwrap()
 }
 
-/// Throughput of one large file over loopback. Run by hand with `--ignored --nocapture` in a
-/// release build; compare with `node <scratch>/node-throughput.mjs`.
+/// Throughput of one large file over loopback, fetched by Windows' curl in its own process so
+/// that the client does not share the server's thread. Run by hand in a release build with
+/// `--ignored --nocapture`; compare with `node/node-throughput.mts`, which serves
+/// the same file through the TypeScript server to the same client.
 #[tokio::test(flavor = "local")]
 #[ignore = "measurement, run by hand"]
 async fn throughput_of_one_large_file() {
@@ -302,24 +305,296 @@ async fn throughput_of_one_large_file() {
         ..Default::default()
     };
     let published = rig.server.publish_file(&file, options);
+    let url = rig.url(&published.path);
     for round in 0..3 {
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-            published.path
-        );
-        let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
-        let started = std::time::Instant::now();
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut piece = vec![0; 256 * 1024];
-        let mut total = 0;
-        loop {
-            match stream.read(&mut piece).await.unwrap() {
-                0 => break,
-                n => total += n,
+        let out = tokio::process::Command::new("C:/Windows/System32/curl.exe")
+            .args([
+                "-s",
+                "-o",
+                "NUL",
+                "-w",
+                "%{size_download} %{time_total}",
+                &url,
+            ])
+            .output()
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (bytes, seconds) = text.split_once(' ').unwrap();
+        let (bytes, seconds): (f64, f64) = (bytes.parse().unwrap(), seconds.parse().unwrap());
+        let rate = bytes / seconds / 1e6;
+        println!("round {round}: {bytes} bytes in {seconds:.2} s, {rate:.0} MB/s");
+    }
+}
+
+/// Writes `request` on a new connection and returns what arrived until the server closed or was
+/// quiet for 300 ms, as the capture script did.
+async fn quiet_exchange(port: u16, request: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect((LOOPBACK, port)).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut all = Vec::new();
+    let mut piece = vec![0; 64 * 1024];
+    loop {
+        let read = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut piece));
+        match read.await {
+            Ok(Ok(n)) if n > 0 => all.extend_from_slice(&piece[..n]),
+            _ => return all,
+        }
+    }
+}
+
+/// Head and start of the body, with what changes between runs masked as the capture script did.
+fn masked(answer: &[u8]) -> (String, String) {
+    let text: String = answer.iter().map(|&b| b as char).collect();
+    let (head, body) = match text.find("\r\n\r\n") {
+        Some(end) => (&text[..end], text[end + 4..].chars().take(80).collect()),
+        None => (&text[..], String::new()),
+    };
+    let lines = head.split("\r\n").map(|line| {
+        for name in ["Date", "ETag", "Last-Modified"] {
+            if line.starts_with(&format!("{name}: ")) {
+                let mask = match name {
+                    "Date" => "<date>",
+                    "ETag" => "<etag>",
+                    _ => "<time>",
+                };
+                return format!("{name}: {mask}");
             }
         }
-        let seconds = started.elapsed().as_secs_f64();
-        let rate = total as f64 / seconds / 1e6;
-        println!("round {round}: {total} bytes in {seconds:.2} s, {rate:.0} MB/s");
+        line.to_owned()
+    });
+    let head = lines.collect::<Vec<_>>().join("\r\n");
+    (mask_urls(&head), mask_urls(&body))
+}
+
+/// `:<port>/` for ports and `/media/<token>` for tokens.
+fn mask_urls(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(':') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if (4..=5).contains(&digits) && after[digits..].starts_with('/') {
+            out.push_str(":<port>");
+            rest = &after[digits..];
+        } else {
+            out.push(':');
+            rest = after;
+        }
     }
+    out.push_str(rest);
+    let mut text = out;
+    if let Some(at) = text.find("/media/") {
+        let start = at + "/media/".len();
+        let token = text[start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        if (20..=40).contains(&token) {
+            text.replace_range(start..start + token, "<token>");
+        }
+    }
+    text
+}
+
+/// A live answer as `streams/live-http.ts` wrote it, with four bytes and an end after 50 ms.
+fn node_like_live() -> HttpHandler {
+    Rc::new(|_request| {
+        let data = futures_util::stream::unfold(0, |i| async move {
+            match i {
+                0 => Some((Ok(Bytes::from_static(b"live")), 1)),
+                _ => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    None
+                }
+            }
+        });
+        let mut reply = HttpReply::new(StatusCode::OK, Body::Live(Box::pin(data)));
+        for (name, value) in [
+            ("connection", "close"),
+            ("content-type", "video/mp2t"),
+            ("cache-control", "no-cache, no-store"),
+            ("access-control-allow-origin", "*"),
+            (
+                "access-control-expose-headers",
+                "Content-Length, Content-Range",
+            ),
+            ("accept-ranges", "none"),
+        ] {
+            reply.headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        Box::pin(async move { Ok(reply) })
+    })
+}
+
+/// Every head compared byte for byte with what the TypeScript server sent under Node 26 for the
+/// same requests (`node/heads.jsonl`, captured with `node/node-wire.mts` against `createRig`).
+/// Only the date, the validators and the port and token in URLs are masked. Page ETags differ on
+/// purpose: they come from SHA-256 now (ARCHITECTURE 4.1).
+#[tokio::test(flavor = "local")]
+async fn every_head_matches_node() {
+    let rig = Rig::start(|_| {}).await;
+    let port = rig.port();
+    let file = rig.dir.path().join("clip.mp4");
+    std::fs::write(&file, vec![7; 1000]).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("contentfeatures.dlna.org"),
+        HeaderValue::from_static("DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"),
+    );
+    headers.insert(
+        HeaderName::from_static("transfermode.dlna.org"),
+        HeaderValue::from_static("Streaming"),
+    );
+    let media = rig.server.publish_file(
+        &file,
+        PublishOptions {
+            mime: "video/mp4".into(),
+            name: None,
+            headers,
+        },
+    );
+    let sub = rig.server.publish_bytes(
+        Bytes::from_static(b"WEBVTT\n"),
+        PublishOptions {
+            mime: "text/vtt".into(),
+            name: Some("s.vtt".into()),
+            headers: HeaderMap::new(),
+        },
+    );
+    let _live = rig.server.route("/live/", node_like_live());
+    let _boom = rig.server.route(
+        "/boom",
+        Rc::new(|_| Box::pin(async { Err(FarscreenError::new(ErrorCode::Internal, "boom")) })),
+    );
+
+    let host = format!("Host: 127.0.0.1:{port}\r\n");
+    let get = |path: &str, extra: &str, method: &str, version: &str| {
+        format!("{method} {path} HTTP/{version}\r\n{host}{extra}\r\n")
+    };
+    let page = quiet_exchange(port, &get("/", "", "GET", "1.1")).await;
+    let page = parse(&page, false);
+    let etag = page.header("etag").unwrap().to_owned();
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let upgrade = |origin: &str| {
+        format!(
+            "GET /ws HTTP/1.1\r\n{host}Upgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: {origin}\r\n\r\n"
+        )
+    };
+    let long = format!("/{}", "a".repeat(5000));
+    let cases = [
+        ("page", get("/", "", "GET", "1.1")),
+        ("page head", get("/", "", "HEAD", "1.1")),
+        (
+            "page 304",
+            get("/", &format!("If-None-Match: {etag}\r\n"), "GET", "1.1"),
+        ),
+        (
+            "page by name",
+            format!("GET /remote HTTP/1.1\r\nHost: study-pc:{port}\r\n\r\n"),
+        ),
+        ("media", get(&media.path, "", "GET", "1.1")),
+        ("media head", get(&media.path, "", "HEAD", "1.1")),
+        (
+            "media range",
+            get(&media.path, "Range: bytes=10-19\r\n", "GET", "1.1"),
+        ),
+        (
+            "media 416",
+            get(&media.path, "Range: bytes=5000-\r\n", "GET", "1.1"),
+        ),
+        ("media options", get(&media.path, "", "OPTIONS", "1.1")),
+        ("media post", get(&media.path, "", "POST", "1.1")),
+        (
+            "media gone",
+            get("/media/abcdefghijklmnopqrstuvwx/x.mp4", "", "GET", "1.1"),
+        ),
+        ("sub", get(&sub.path, "", "GET", "1.1")),
+        ("info", get("/api/info", "", "GET", "1.1")),
+        (
+            "info foreign",
+            format!("GET /api/info HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
+        ),
+        (
+            "info close",
+            get("/api/info", "Connection: close\r\n", "GET", "1.1"),
+        ),
+        ("info 1.0", get("/api/info", "", "GET", "1.0")),
+        (
+            "info 1.0 keep",
+            get("/api/info", "Connection: keep-alive\r\n", "GET", "1.0"),
+        ),
+        ("not found", get("/nope", "", "GET", "1.1")),
+        ("too long", get(&long, "", "GET", "1.1")),
+        ("route throws", get("/boom", "", "GET", "1.1")),
+        ("live", get("/live/x", "", "GET", "1.1")),
+        ("live head", get("/live/x", "", "HEAD", "1.1")),
+        ("ws foreign", upgrade("http://evil.example")),
+        ("ws ok", upgrade(&format!("http://127.0.0.1:{port}"))),
+        (
+            "post body",
+            format!("POST /api/info HTTP/1.1\r\n{host}Content-Length: 5\r\n\r\nhello"),
+        ),
+        (
+            "huge head",
+            get(
+                "/",
+                &format!("X-Big: {}\r\n", "x".repeat(17 * 1024)),
+                "GET",
+                "1.1",
+            ),
+        ),
+        ("garbage", "NOT HTTP AT ALL\r\n\r\n".to_owned()),
+    ];
+    let golden: Vec<serde_json::Value> = include_str!("node/heads.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(golden.len(), cases.len());
+    // Answers that differ on purpose. A request body gets 413 by the contract (Node ignored the
+    // body and answered the method). hyper writes its own answer to a head it cannot parse, before
+    // any of our code runs; Node's `clientError` handler sent 400 for both. No receiver sends such
+    // requests.
+    let known = [
+        (
+            "post body",
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Length: 32\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+             Date: <date>\r\nConnection: close",
+            "Request bodies are not accepted\n",
+        ),
+        (
+            "huge head",
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0",
+            "",
+        ),
+        (
+            "garbage",
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0",
+            "",
+        ),
+    ];
+    let mut differences = Vec::new();
+    for ((name, request), node) in cases.iter().zip(&golden) {
+        assert_eq!(node["name"], *name);
+        let (head, body) = masked(&quiet_exchange(port, request).await);
+        let (node_head, node_body) = match known.iter().find(|k| k.0 == *name) {
+            Some((_, head, body)) => ((*head).to_owned(), (*body).to_owned()),
+            None => (
+                node["head"].as_str().unwrap().to_owned(),
+                mask_urls(node["body"].as_str().unwrap()),
+            ),
+        };
+        if head != node_head || body != node_body {
+            differences.push(format!(
+                "## {name}\nNode:\n{node_head}\n{node_body:?}\nRust:\n{head}\n{body:?}"
+            ));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }

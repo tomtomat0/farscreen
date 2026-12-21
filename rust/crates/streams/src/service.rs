@@ -44,6 +44,7 @@ pub struct LiveOptions {
     pub min_segments: usize,
     /// Rate of the AAC frames of the engine. The contract does not carry it yet.
     pub aac_sample_rate: u32,
+    /// Sizes of the HLS window.
     pub hls: HlsOptions,
 }
 
@@ -62,8 +63,11 @@ impl Default for LiveOptions {
 /// What the service is made with.
 #[derive(Clone)]
 pub struct LiveDeps {
+    /// State, commands and clock.
     pub base: BaseDeps,
+    /// Serves `/live` and `/hls`.
     pub http: Rc<dyn HttpService>,
+    /// Makes the pictures and sound.
     pub engine: Rc<dyn EngineClient>,
 }
 

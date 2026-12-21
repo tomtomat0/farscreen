@@ -17,11 +17,13 @@ use std::sync::Arc;
 /// A piece of output.
 #[derive(Debug, Clone)]
 pub struct Packet {
+    /// Container bytes, ready to send.
     pub data: Bytes,
     /// A receiver can begin here, right after the header if there is one.
     pub start: bool,
     /// Start and end on the main track's timeline, in seconds.
     pub time: f64,
+    /// See `time`.
     pub end: f64,
 }
 
@@ -31,24 +33,32 @@ pub enum Item {
     /// A new stream header: the init segment of MP4, nothing for MPEG-TS. `compatible`: receivers
     /// that already play may go on without seeing it.
     Header {
+        /// The init segment; `None` for MPEG-TS.
         data: Option<Bytes>,
+        /// Receivers that play may go on.
         compatible: bool,
+        /// The first header of the stream.
         first: bool,
     },
+    /// Media after the last header.
     Packet(Packet),
 }
 
 /// Which tracks the output has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tracks {
+    /// H.264 pictures.
     pub video: bool,
+    /// AAC sound.
     pub audio: bool,
 }
 
 /// Fragmented MP4 or MPEG-TS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Container {
+    /// Fragmented MP4.
     Mp4,
+    /// MPEG-TS.
     Ts,
 }
 

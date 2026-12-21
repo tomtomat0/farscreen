@@ -16,7 +16,7 @@ use farscreen_streams::aac::AacConfig;
 use farscreen_streams::fmp4::{self, Mp4Tracks};
 use farscreen_streams::{LiveDeps, LiveOptions, LiveStreams};
 use futures_util::{FutureExt, StreamExt};
-use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use std::rc::Rc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -630,7 +630,10 @@ async fn pick_format_honours_the_order_of_the_driver_and_what_the_engine_can_mak
         env.live.pick_format(&[MP4, TS, sound.clone()], &cannot),
         Some(sound)
     );
-    assert_eq!(env.live.pick_format(&[mirror.clone()], &cannot), None);
+    assert_eq!(
+        env.live.pick_format(std::slice::from_ref(&mirror), &cannot),
+        None
+    );
     assert_eq!(
         env.live.pick_format(&[mirror.clone(), TS], &can),
         Some(mirror)

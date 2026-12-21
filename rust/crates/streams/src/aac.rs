@@ -10,7 +10,9 @@ const RATES: [u32; 13] = [
 /// AAC-LC with a rate from the table of the standard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AacConfig {
+    /// Samples per second.
     pub sample_rate: u32,
+    /// Channel configuration of the standard: 2 is stereo.
     pub channels: u8,
 }
 

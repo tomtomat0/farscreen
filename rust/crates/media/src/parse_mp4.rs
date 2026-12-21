@@ -21,8 +21,6 @@ struct BoxRef {
 
 const MAX_TOP_LEVEL: usize = 4096;
 const MAX_CHILDREN: usize = 512;
-/// Biggest box payload loaded in one piece (stsd, hdlr, ilst entries).
-const MAX_BODY: u64 = 1024 * 1024;
 
 /// Major brands of HEIF pictures, which nothing we send to can show.
 pub(crate) const HEIF_BRANDS: &[&str] = &[
@@ -30,7 +28,12 @@ pub(crate) const HEIF_BRANDS: &[&str] = &[
 ];
 
 fn four(b: &[u8], o: usize) -> [u8; 4] {
-    [u8_at(b, o), u8_at(b, o + 1), u8_at(b, o + 2), u8_at(b, o + 3)]
+    [
+        u8_at(b, o),
+        u8_at(b, o + 1),
+        u8_at(b, o + 2),
+        u8_at(b, o + 3),
+    ]
 }
 
 /// Children of the byte range `[start, end)`, at most `limit`. Stops quietly at damaged headers.
@@ -112,7 +115,9 @@ fn major_brand(src: &dyn ByteSource) -> io::Result<Option<String>> {
 /// moov, mdat, wide or free).
 pub(crate) fn looks_like_iso_bmff(head: &[u8]) -> bool {
     let kind = four(head, 4);
-    let known: [&[u8; 4]; 7] = [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot"];
+    let known: [&[u8; 4]; 7] = [
+        b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot",
+    ];
     known.contains(&&kind) && u32be(head, 0) >= 8
 }
 
@@ -457,7 +462,7 @@ fn parse_metadata(src: &dyn ByteSource, udta: &BoxRef, info: &mut ProbeInfo) -> 
     };
     // ISO meta is a full box (4 bytes version and flags); QuickTime's is not.
     let probe = src.read(meta.body, 12)?;
-    let offset = if has(&probe, 4, b"hdlr") { 0 } else { 4 };
+    let offset: u64 = if has(&probe, 4, b"hdlr") { 0 } else { 4 };
     let parts = children(src, at(meta.body, offset), meta.end, MAX_CHILDREN)?;
     let Some(ilst) = find(&parts, b"ilst") else {
         return Ok(());
@@ -483,7 +488,11 @@ fn parse_metadata(src: &dyn ByteSource, udta: &BoxRef, info: &mut ProbeInfo) -> 
                 info.title = Some(text);
             }
         } else if !title && length > 0 && info.cover.is_none() {
-            let mime = if kind == 14 { "image/png" } else { "image/jpeg" };
+            let mime = if kind == 14 {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
             info.cover = Some(CoverRef {
                 offset: value_start,
                 length,

@@ -7,22 +7,39 @@ use farscreen_model::MediaKind;
 /// The kind of container, named as ffprobe's format would be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Container {
+    /// MPEG-4 (`mov,mp4,m4a`).
     Mp4,
+    /// QuickTime.
     Mov,
+    /// Matroska (MKV, MKA).
     Matroska,
+    /// WebM, a Matroska subset.
     Webm,
+    /// MPEG audio layer 3.
     Mp3,
+    /// FLAC.
     Flac,
+    /// RIFF or RF64 WAVE.
     Wav,
+    /// Ogg (Vorbis, Opus, FLAC, Theora).
     Ogg,
+    /// Raw AAC in ADTS frames.
     Aac,
+    /// MPEG transport stream (TS, M2TS).
     Mpegts,
+    /// AVI.
     Avi,
+    /// ASF (WMV, WMA).
     Asf,
+    /// MPEG program stream (VOB, MPG).
     Mpeg,
+    /// Flash video.
     Flv,
+    /// AIFF and AIFF-C.
     Aiff,
+    /// Raw AC-3.
     Ac3,
+    /// A picture (JPEG, PNG, GIF, WebP, BMP).
     Image,
 }
 
@@ -56,57 +73,84 @@ impl Container {
 pub struct VideoStream {
     /// ffmpeg stream index (for `-map`), when known.
     pub index: Option<u32>,
+    /// Codec in ffprobe's words (`h264`, `hevc`).
     pub codec: Option<String>,
+    /// Width in pixels.
     pub width: Option<u32>,
+    /// Height in pixels.
     pub height: Option<u32>,
     /// Not plain 8-bit 4:2:0: more than 8 bits per sample (10-bit HEVC or H.264, HDR) or 4:2:2,
     /// 4:4:4 or RGB. Needs encoding again for most TVs.
     pub high_bit_depth: bool,
+    /// Frames per second.
     pub fps: Option<f64>,
 }
 
 /// A sound track.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioStream {
+    /// ffmpeg stream index, when known.
     pub index: Option<u32>,
+    /// Codec in ffprobe's words (`aac`, `eac3`).
     pub codec: Option<String>,
+    /// Number of channels.
     pub channels: Option<u32>,
+    /// Language tag like `en`.
     pub language: Option<String>,
+    /// Track name given by the file.
     pub title: Option<String>,
+    /// Marked as the track to play first.
     pub default: bool,
 }
 
 /// A subtitle track inside the file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubtitleStream {
+    /// ffmpeg stream index, when known.
     pub index: Option<u32>,
+    /// Codec in ffprobe's words (`subrip`, `ass`, `hdmv_pgs_subtitle`).
     pub codec: Option<String>,
+    /// Language tag like `en`.
     pub language: Option<String>,
+    /// Track name given by the file.
     pub title: Option<String>,
     /// Text that can become WebVTT; pictures cannot.
     pub text: bool,
+    /// Only for foreign-language parts.
     pub forced: bool,
 }
 
 /// Cover art inside the file, as a byte range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverRef {
+    /// Where the picture starts in the file.
     pub offset: u64,
+    /// Its length in bytes.
     pub length: u64,
+    /// `image/jpeg` or `image/png`.
     pub mime: &'static str,
 }
 
 /// What probing found out about a file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeInfo {
+    /// The container found in the content.
     pub container: Container,
+    /// Video, music or picture.
     pub kind: MediaKind,
+    /// The MIME type to serve it with.
     pub mime: String,
+    /// The title from the tags.
     pub title: Option<String>,
+    /// Length in seconds.
     pub duration_sec: Option<f64>,
+    /// The first picture track; cover art is not one.
     pub video: Option<VideoStream>,
+    /// Sound tracks, the default one first.
     pub audio: Vec<AudioStream>,
+    /// Subtitle tracks inside the file.
     pub subtitles: Vec<SubtitleStream>,
+    /// Cover art inside the file.
     pub cover: Option<CoverRef>,
 }
 
@@ -144,8 +188,11 @@ pub fn is_text_subtitle(codec: Option<&str>) -> bool {
 /// What a file extension promises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeEntry {
+    /// Video, music or picture.
     pub kind: MediaKind,
+    /// The MIME type to serve it with.
     pub mime: &'static str,
+    /// The container it usually is.
     pub container: Container,
 }
 

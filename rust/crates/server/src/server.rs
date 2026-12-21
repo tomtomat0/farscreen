@@ -85,8 +85,11 @@ pub struct ServerOptions {
     pub bind: IpAddr,
     /// The first port tried when the setting names none. 0 means any free port right away.
     pub first_port: u16,
+    /// How many ports from `first_port` on are tried before any free one.
     pub port_attempts: u16,
+    /// Limits of connections and requests.
     pub http: HttpLimits,
+    /// Limits of the WebSocket hub.
     pub hub: HubLimits,
 }
 
@@ -105,9 +108,13 @@ impl ServerOptions {
 
 /// What the server is made with.
 pub struct ServerDeps {
+    /// Store, state, notices and the app's name and version.
     pub base: BaseDeps,
+    /// Our address as other devices reach it.
     pub net: Rc<dyn NetworkInfo>,
+    /// The files of `dist/`.
     pub assets: Rc<dyn Assets>,
+    /// Where and how to listen.
     pub options: ServerOptions,
 }
 
@@ -355,7 +362,6 @@ impl HttpServer {
             .header_read_timeout(limits.header_timeout)
             .max_header_size(limits.max_header_bytes)
             .max_buf_size(limits.buffer.max(8192))
-            .writev(std::env::var("FLAT").is_err())
             .title_case_headers(true)
             .auto_date_header(false)
             .keep_alive(true);

@@ -162,9 +162,13 @@ pub fn serve(
     base.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     merge(&mut base, extra.clone());
     if none_match_hits(header(header::IF_NONE_MATCH), &source.etag) {
-        base.remove(header::CONTENT_TYPE);
+        // Not `remove`: it moves the last header into the gap, and Node kept the order.
+        let mut rest = HeaderMap::new();
+        for (name, value) in base.iter().filter(|(n, _)| *n != header::CONTENT_TYPE) {
+            rest.append(name.clone(), value.clone());
+        }
         let mut reply = HttpReply::new(StatusCode::NOT_MODIFIED, Body::Empty);
-        reply.headers = base;
+        reply.headers = rest;
         return reply;
     }
     // Ranges are defined for GET only; HEAD always describes the whole file.

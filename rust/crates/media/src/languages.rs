@@ -3,6 +3,7 @@
 //! for the tags that media files carry.
 
 /// ISO 639-2 (bibliographic and terminology) to 639-1 for the common ones, plus old codes.
+#[rustfmt::skip]
 const ISO3: &[(&str, &str)] = &[
     ("eng", "en"), ("ger", "de"), ("deu", "de"), ("fre", "fr"), ("fra", "fr"), ("spa", "es"),
     ("ita", "it"), ("por", "pt"), ("dut", "nl"), ("nld", "nl"), ("swe", "sv"), ("nor", "no"),
@@ -19,6 +20,7 @@ const ISO3: &[(&str, &str)] = &[
 ];
 
 /// English names, from `Intl.DisplayNames`.
+#[rustfmt::skip]
 const NAMES: &[(&str, &str)] = &[
     ("aa", "Afar"), ("ab", "Abkhazian"), ("ae", "Avestan"), ("af", "Afrikaans"), ("ak", "Akan"),
     ("am", "Amharic"), ("an", "Aragonese"), ("ar", "Arabic"), ("as", "Assamese"),
@@ -99,9 +101,8 @@ pub fn normalize_language(raw: Option<&str>) -> Option<String> {
     let mut stage = 0;
     let mut singleton = false;
     for part in parts {
-        let valid = !part.is_empty()
-            && part.len() <= 8
-            && part.bytes().all(|b| b.is_ascii_alphanumeric());
+        let valid =
+            !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_alphanumeric());
         if !valid {
             return None;
         }
@@ -219,7 +220,10 @@ mod tests {
     fn names() {
         assert_eq!(language_name(Some("de")), Some("German"));
         assert_eq!(language_name(Some("pt-BR")), Some("Brazilian Portuguese"));
-        assert_eq!(language_name(Some("zh-Hant-TW")), Some("Traditional Chinese"));
+        assert_eq!(
+            language_name(Some("zh-Hant-TW")),
+            Some("Traditional Chinese")
+        );
         assert_eq!(language_name(Some("en-IN")), Some("English"));
         assert_eq!(language_name(Some("tlh")), None);
         assert_eq!(language_name(None), None);

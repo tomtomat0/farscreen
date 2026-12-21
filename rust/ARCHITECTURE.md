@@ -1,6 +1,6 @@
 # Architecture of the Rust version
 
-This document settles every decision that more than one port shares. Read `SPIKE.md` first. It was written against commit d1f63cb plus the uncommitted work in `crates/{model,rtc,shell,video}` of 2026-12-19, then corrected after a review while core was built and after the reports of packages 2, 16, 17, 18 and 23. Where it and the code of core differ, the code counts.
+This document settles every decision that more than one port shares. Read `SPIKE.md` first. It was written against commit d1f63cb plus the uncommitted work in `crates/{model,rtc,shell,video}` of 2026-12-19, then corrected after a review while core was built and after the reports of wave B (packages 1 to 4, 6, 9, 13, 14, 16 to 18, 20, 21 and 23). Where it and the code of core differ, the code counts.
 
 Words used for evidence: **measured** (run on the development laptop, method given), **read** (seen in source, not run), **estimate**. Paths like `core/types.ts` are relative to `src/main`.
 
@@ -12,31 +12,31 @@ Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimat
 |---|---|---|---|---|
 | model | State, commands, settings, web messages, validation | `src/shared/{model,commands,ipc,web}.ts`, `shell/settings.ts`, `server/validate.ts` | nothing of ours | 2600, exists |
 | core | Contract (section 3), events, state hub, command bus, notices, log, shutdown helpers, test fakes | `core/*`, types of `shared/engine.ts` | model | exists: 3800 with its tests, and 2900 for the fakes and theirs |
-| net | Addresses, HTTP client, TLS settings, precise pacing timer | `server/network.ts`, all `fetch` and `http.request` use | core | 1000 |
+| net | Addresses, network list, HTTP client, TLS settings, precise pacing timer | `server/network.ts`, all `fetch` and `http.request` use | core | exists |
 | crypto | AES-CBC/CTR/GCM, SRP, RSA-OAEP, HKDF, digest auth | `receivers/airplay/crypto.ts`, `receivers/raop/crypto.ts` | core (declared, not used) | exists |
 | fairplay | FairPlay handshake. **LGPL-3.0-or-later**. Uses aws-lc-rs itself (AES-128-ECB, HMAC-SHA1, SHA-512), not our crypto crate | `receivers/airplay/mirror/fairplay/*` | nothing of ours | exists |
-| store | farscreen.json, secrets, lock file | `shell/store.ts` | core | 800 |
-| server | HTTP, WebSocket hub, pages, published files, phone remote | `server/*` except network and validate | core, net | 2400 |
-| discovery | mDNS, SSDP, registry, pinned receivers | `discovery/*` | core, net | 1500 |
+| store | farscreen.json, secrets, lock file | `shell/store.ts` | core | exists |
+| server | HTTP, WebSocket hub, pages, published files, phone remote | `server/*` except network and validate | core (net declared, not used) | exists without remote and pairing |
+| discovery | mDNS, SSDP, registry, pinned receivers | `discovery/*` | core, net | exists |
 | cast | Cast driver | `receivers/cast/*` | core, net | 1400 |
 | dlna | DLNA driver | `receivers/dlna/*` | core, net | 900 |
-| browser | Driver for browser pages | `receivers/browser/*` | core | 800 |
+| browser | Driver for browser pages | `receivers/browser/*` | core | exists |
 | raop | AirPlay 1 sound, ALAC framing | `receivers/raop/*` | core, net, crypto | 1400 |
 | airplay | Pairing, control connection, mirroring | `receivers/airplay/*` without fairplay | core, net, crypto, fairplay, raop | 3600 |
-| streams | fMP4, MPEG-TS, HLS, live HTTP | `streams/*` without `webm.ts` | core | 1700 |
-| media | Queue, probing, subtitles, ffmpeg, conversions | `media/*` | core | 3500 |
+| streams | fMP4, MPEG-TS, HLS, live HTTP | `streams/*` without `webm.ts` | core | exists |
+| media | Queue, probing, subtitles, ffmpeg, conversions | `media/*` | core | exists without ffmpeg, conversion and prepare |
 | codec | Media Foundation file reader, AIFF reader, AAC encoder, JPEG through WIC. No ffmpeg | Chromium | core | exists |
 | video | Capture and H.264 | `src/capture` | nothing of ours | 4100, exists |
 | rtc | WebRTC, system sound, Opus | `src/capture` | nothing of ours | 4000, exists |
 | engine | Pipelines, encoder sharing, sources, thumbnails, previews | `engine/*`, rest of `src/capture` | core, codec, video, rtc | 2200 |
-| sessions | Sessions, recovery, playback queue | `sessions/*` | core | 2300 |
-| platform | Virtual display, firewall check, remote input, login item, file picker, keep-awake | `platform/*`, `shell/helpers.ts`, parts of `shell/index.ts` | core | 1500 |
+| sessions | Sessions, recovery, playback queue | `sessions/*` | core | exists |
+| platform | Virtual display, firewall check, remote input, login item, file picker, keep-awake | `platform/*`, `shell/helpers.ts`, parts of `shell/index.ts` | core | exists |
 | update | Update check, download, hand-over to the installer | `shell/updater.ts`, electron-updater | core, net | 600 |
 | shell | Tray, panel, settings window, hotkeys, power notices | `shell/{windows,tray,tray-menu,placement}.ts` | nothing of ours | 4500, exists |
 | app | The program `Farscreen.exe`: wiring, start, shutdown | `main.ts`, rest of `shell/index.ts`, `toasts.ts`, `wording.ts`, `trust.ts` | all | 1200 |
 
 - A crate depends only on crates above it, so there are no cycles. Drivers never depend on each other, except airplay on raop (today `mirror/audio.ts` uses `raop/packets.ts`). Sessions, media, streams and drivers reach each other only through traits of core.
-- `#![forbid(unsafe_code)]` in core, crypto, fairplay, server, discovery, the drivers, streams, media, sessions and update. net needs `unsafe` in two small modules (adapter list, waitable timer).
+- `#![forbid(unsafe_code)]` in core, crypto, fairplay, server, discovery, the drivers, streams, media, sessions and update. net needs `unsafe` in two small modules (adapter list, waitable timer), store in one (DPAPI); codec, platform, video, rtc and shell call Windows throughout.
 - **fairplay**: `license = "LGPL-3.0-or-later"`, its own `LICENSE` (LGPL and GPL text) and `NOTICE` with the doubletake attribution, taken from `THIRD_PARTY_NOTICES.md`, and an SPDX line in every file. Ported files that stay LGPL get the LGPL header of their origin back, also where the TypeScript copy speaks of conveying under the GPL. It takes and returns bytes and knows nothing of Farscreen. The program as a whole stays GPL-3.0-or-later; LGPL-3.0 code may be linked into it. `mirror/{session,stream,clock,audio}.ts` are our own GPL code, so their port belongs in airplay. Their notices go along.
 - `spike-e2e` is deleted when engine and app can do what it does. Then `rt-multi-thread` moves from the workspace's tokio to rtc's dev-dependencies, where the example `send.rs` still needs it.
 - `RtcSignal` exists twice: in model (`sdp_m_line_index`) and in rtc (`sdp_mline_index`), with the same JSON. The contract uses model's. engine converts in one module and nowhere else.
@@ -51,7 +51,8 @@ Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimat
 | main | `Shell::run`: windows, tray, hotkeys | always |
 | core | one tokio `LocalRuntime` (`core::local_runtime()`): every service, all sockets except those below | always |
 | log | in core: writes the log file | always |
-| blocking pool | tokio's, at most 8 threads, 5 s keep-alive, through `core::blocking`: files and short computing (SRP). **Nothing that can hang** | on demand |
+| blocking pool | tokio's, at most 8 threads, 5 s keep-alive, through `core::blocking`: files and short computing (SRP). **Nothing that can hang**. Open: discovery looks up pinned host names with `tokio::net::lookup_host`, which runs here; `DiscoveryOptions::resolve_host` is where net's lookup should go | on demand |
+| name lookup | in net: one short-lived thread per lookup (`farscreen-dns`); a caller that gives up discards the answer | per lookup |
 | engine control | in engine, one: opens, changes, stops and **drops** every object of video, rtc and codec | first use, ends with the engine |
 | thumbnails | in engine, one: `BitBlt` and `PrintWindow`, which can block for ever on a hung window. After 2 s without an answer the thread is given up and a new one takes over, leaving that window out; at most 3 may be lost that way | while somebody watches |
 | capture, encoder | in video | while a pipeline exists; video keeps the encoder a little longer |
@@ -62,12 +63,14 @@ Every crate is `farscreen-<name>` in `rust/crates/<name>`. "Lines" is an estimat
 | pacer | in raop: one per speaker connection | per connection |
 | mirror | in airplay: one for the picture socket and one for sound | per connection |
 | input | in platform: `SendInput` in order | first use, ends after 60 s idle |
+| file dialog | in platform: `IFileOpenDialog` | while it is open |
+| PowerShell, pnputil | in platform: hidden children with a time limit, in a job object that ends them with us | per script |
 
 **Zero tokio worker threads.** Nothing on the core thread is heavy, Node did the same work on one thread, idle workers only cost stacks, and one thread keeps the ordering the TypeScript relies on. Measured: hyper, WebSocket upgrade and a rustls client on such a runtime with non-`Send` services use 0.75 MB private working set after 200 requests (the whole test process).
 
 **Why an engine control thread** (read in the sources): `video::Pipeline` joins its threads when dropped, which can take up to 5 s, and so do `RtcPeer` and `SystemAudio`. A `start` inside `spawn_blocking` cannot be cancelled either. So what core holds (`Rc<dyn Pipeline>`) is only a sender to that thread, also in its `Drop`. A start whose caller has gone away finishes on the control thread and is closed there.
 
-tokio timers are too coarse for media on Windows. Measured: 100 sleeps of 1 ms took 829 ms, of 8 ms 1.56 s. Anything paced (RAOP sends every 7.98 ms, mirror sound) runs on its own thread with `net::PreciseTimer` (a high-resolution waitable timer, as in video) and sends late packets in a burst. Never call `timeBeginPeriod`, with one exception: video's `FineTimer` holds `timeBeginPeriod(1)` while a hardware encoder runs, because Intel's encoder otherwise delivers on a 15.6 ms grid and drops or repeats about every 15th picture at 60 fps (measured).
+tokio timers are too coarse for media on Windows. Measured: 100 sleeps of 1 ms took 829 ms, of 8 ms 1.56 s. Anything paced (RAOP sends every 7.98 ms, mirror sound) runs on its own thread with `net::PreciseTimer` (a high-resolution waitable timer, as in video) and sends late packets in a burst. Such a thread first calls `net::timer::raise_thread_priority()`, which changes only that thread: at normal priority a busy PC woke it 2.87 ms late (median) and up to 28 ms late (measured, WP1). Never call `timeBeginPeriod`, with one exception: video's `FineTimer` holds `timeBeginPeriod(1)` while a hardware encoder runs, because Intel's encoder otherwise delivers on a 15.6 ms grid and drops or repeats about every 15th picture at 60 fps (measured).
 
 ### 2.2 Two planes
 
@@ -103,7 +106,7 @@ Rules for every port:
 4. **One owner per piece of state.** Anything with a life (session, connection, live stream, discovery) is one task with a mailbox and local variables, not shared cells changed by many futures.
 5. **Late results need a generation.** Dropping a `Lease` stops new events, but some may already be queued. Messages about a replaceable object carry a counter; the owner ignores old ones.
 6. `wrap` only builds a value.
-7. **Opened objects have exactly one listener.** Where several need the events, the owner re-broadcasts them: `SharedStream` in sessions takes the only receiver of a `LiveStream` and emits through its own `Events`. It also keeps the final state, and a session that joins late gets it at once.
+7. **Opened objects have exactly one listener.** Where several need the events, the owner re-broadcasts them: `SharedStreams` in sessions takes the only receiver of a `LiveStream` and passes its events on to each `StreamLease`. It also keeps the final state, and a session that joins late gets it at once.
 
 ### 2.4 Where the TypeScript relies on its single thread
 
@@ -111,9 +114,9 @@ Rules for every port:
 |---|---|---|
 | `sessions/session.ts` `tail`, `revision`, `SUPERSEDED`, `guard()`, three `AbortController`s | Steps in order; a newer wish discards an older one | The session task of 2.5: one mailbox, connecting and delivery as separate futures in `select!`, controls in a queue. A newer wish drops **only the delivery** |
 | `session.ts` interrupt and failure handling on `busy` | Synchronous check and set | The task's local variable, no re-entry possible |
-| `sessions/index.ts` `host.removed` called from `close()` | Synchronous callback into the manager | The session task returns; the manager awaits it in a `JoinSet` |
+| `sessions/index.ts` `host.removed` called from `close()` | Synchronous callback into the manager | Still a call into the manager (`Host::removed`), which only takes the session out of its list, keeps it among the leaving ones and awaits its `close()` in a task of its own |
 | `queue-player.ts` `progress` re-entry, recapture count | Event handler calls back into itself | A message to itself, handled next |
-| `sessions/shared-streams.ts` leases | Counting without races | `Rc<SharedStream>`, stopped when the last lease drops, after the same grace time. It is the one listener of the stream and passes its events on (2.3, rule 7) |
+| `sessions/shared-streams.ts` leases | Counting without races | `SharedStreams` with a `StreamLease` per holder; the stream stops as soon as the last lease drops, with no grace time, as today. It is the one listener of the stream and passes its events on (2.3, rule 7); a holder that joins after the end gets only the end |
 | `engine/pipeline-handle.ts` `queueMicrotask`, 500 event buffer | Consumers attach late | `Opened`: the queue exists before the object starts |
 | `receivers/cast/channel.ts` emits `message` before the request resolves | Order inside one tick | Connection task: status updates are applied before the answer is sent on |
 | `discovery/registry.ts` `onReleased` and sync events | Callback into discovery | discovery owns the registry. `set_in_use(id, false)` removes the receiver or schedules its drop itself, no callback. `RegistryEvent` stays `Changed`, `Online`, `Offline` |
@@ -130,8 +133,8 @@ Rules for every port:
 - **Dropping a `Task` cancels it**, so implementations clean up with guards. `connect`, `open_*`, `create` and `prepare` leave nothing behind when dropped. Requests on a shared protocol connection are written by the connection task; dropping the caller only discards the answer, never half a message.
 - **Dropping never blocks.** An object whose end takes time (pipelines, peers, sound) is dropped on its own thread, see 2.1.
 - `tokio_util::sync::CancellationToken` only for whole scopes: one for the app, one child per service.
-- `close()` says goodbye to the receiver and has a limit of its own. Dropping the object without it cuts the connection.
-- Time limits are set by the caller with `core::within` and keep the values of `session.ts`: connect 20 s, request 15 s, prepare 30 s, WebRTC 20 s, disconnected 8 s, close 5 s; retry after 0.5, 2, 4, 8, 15, 15 s.
+- `close()` says goodbye to the receiver and has a limit of its own. Dropping the object without it may just cut the connection; browser says goodbye on drop as well (a dropped connection or RTC channel behaves like its `close()`).
+- Time limits are set by the caller with `core::within` and keep the values of `session.ts`: connect 20 s, request 15 s, prepare 30 s, engine ready 25 s, capture start 62 s, WebRTC 20 s, disconnected 8 s, close 5 s, fetch 15 s, healthy after 30 s; retry after 0.5, 2, 4, 8, 15, 15 s. sessions keeps them in `SessionTimeouts`.
 
 **The session task** (`sessions/session.ts` has three kinds of work with two abort signals, `life` and `wire`; the port keeps that):
 
@@ -142,7 +145,7 @@ Rules for every port:
 | Controls: play, pause, seek, subtitle | An ordered queue, one at a time, next to the delivery | A lost connection, closing. **Not** by a newer wish |
 | Volume and mute | Sent at once, beside everything else, newest value wins | Closing |
 
-A panic in a session task ends that session with an error and nothing else.
+Connecting and delivery never run at once: delivery starts only on a connection. A command that waits at a PIN or password prompt returns at once (a phone gets `AuthRequired`), it does not hang. Timers set from outside the task wake it. A panic in a session task is caught (`catch_unwind`) and ends that session with an error notice and nothing else.
 
 ### 2.6 Shell and core
 
@@ -199,7 +202,7 @@ Concrete, because they are pure and need no fake. `BaseDeps::new(app, store, clo
 
 - **`StateHub`**: `provide(name, fill)`, `invalidate()`, `snapshot()`, `published()` (the only `Send` part), `events()`. Rebuilds at most every 66 ms and **pushes only a state that differs**, so calling `invalidate` too often costs a rebuild and nothing else. A `fill` that panics keeps the last value of its slice and is logged once. `published()` holds the empty state until the first push and can be 66 ms old.
 - **`BaseDeps::device_name()`** is the name other devices see (the setting, else the computer's name). It can change, so it is asked each time; never use `AppInfo::computer_name` for that.
-- **Who invalidates.** Every owner, whenever its slice changed. The TypeScript polls three things once a second instead (`main.ts`): whether discovery is scanning, the number of connected phones, the port. Discovery, remote and server must announce those themselves. Until WP24 has checked that they do, app keeps a 1 s tick that calls `invalidate()`.
+- **Who invalidates.** Every owner, whenever its slice changed. The TypeScript polls three things once a second instead (`main.ts`): whether discovery is scanning, the number of connected phones, the port. Discovery, remote and server must announce those themselves; discovery does (WP6). Until WP24 has checked remote and server, app keeps a 1 s tick that calls `invalidate()`.
 - **`CommandBus`**: `register(types, handler)` panics on a second handler; `unhandled()` lets app check at start that nobody is missing; `refuse(origins, text)` blocks commands while its lease lives (standby, shutdown); `execute` checks the rules for phones, starts the handler at once and turns errors and panics into a `CommandResult`.
 - **`Notices`**: as today: at most 6, `Info` for 8 s, the same text only once.
 - **Tasks**: `spawn_logged`, `spawn_scoped` (ends with its lease), `supervise` (starts a task of the app again after a panic, waiting longer each time), `blocking`, `within`. A long-lived task is started with one of these, never with a bare `spawn_local`, so no panic goes unseen. `run_steps` and `Watchdog` are for 2.7.
@@ -212,7 +215,7 @@ Rules that go with them:
 - **Log.** `tracing` with the target `farscreen_<crate>`; `core::log::Log` writes it to the same file as today, in the same line form, with rotation at 2 MB. No service takes a logger. A dev build may add tracing-subscriber; the program does not need it.
 - **Redaction.** `src/main/core/log.ts` removes nothing; the TypeScript relies on every caller to leave secrets out. core now has `redact()`, which the log applies to every line: values behind names like `password`, `pin`, `token`, `secret` or `key` (also in camelCase and at the end of longer names), as JSON (also escaped inside another text), debug prints, headers (`Authorization`, `Cookie`) or URL parameters (`k`, `key`, `code`), AirPlay's SDP keys `rsaaeskey` and `aesiv`, six-digit pairing codes, and `user:pass@` in URLs. It is a net, not a permission: callers still never log secrets, and paths and receiver names do reach the log, as today.
 - **Numbers from devices.** `parse::<f64>` accepts `NaN` and `inf`; drivers drop numbers that are not finite.
-- **mDNS service types** are written in lower case, with `.local` and without a dot at the end (`_googlecast._tcp.local`), in `MdnsService::kind` and in `ReceiverDriver::mdns_types`, and compared as they are.
+- **mDNS service types** are written in lower case, with `.local` and without a dot at the end (`_googlecast._tcp.local`), in `MdnsService::kind` and in `ReceiverDriver::mdns_types`. discovery compares them without regard to ASCII case.
 - **Command owners** stay as they are: sessions (`source.select`, `receiver.connect`, `.disconnect`, `.setVolume`, `.setMuted`, `.submitAuth`, `.cancelAuth`, `session.*`, `sessions.stopAll`, playback `media.*`), media (queue `media.*`), discovery (`discovery.rescan`, `receiver.addByAddress`, `.forget`), engine (`sources.refresh`), platform (`virtualDisplay.*`, `app.openSystemCast`, `input.*`), server (`remote.*`), update (`app.checkForUpdates`, `.installUpdate`), app (the rest). `ShellHandle::run_window_command` is asked first. The owner of a state slice is the service that owns its commands.
 
 ### 3.2 Rules of the engine contract
@@ -232,7 +235,8 @@ Rules that go with them:
 ### 3.3 Structs without a trait, used by app only
 
 ```rust
-impl Sessions { pub fn new(deps: SessionDeps) -> Rc<Self>; pub fn list(&self) -> Vec<Session>;
+impl Sessions { pub fn new(deps: SessionDeps) -> Rc<Self>;
+    pub fn with_timeouts(deps: SessionDeps, timeouts: SessionTimeouts) -> Rc<Self>; pub fn list(&self) -> Vec<SessionView>;
     pub fn selected_source(&self) -> Option<SourceSpec>; pub fn playback(&self) -> PlaybackStatus;
     pub fn auth_prompt(&self) -> Option<AuthPrompt>;
     /// Marks every session as ending before it returns; the task waits for them.
@@ -247,8 +251,12 @@ impl Updater { pub fn new(deps: UpdateDeps) -> Rc<Self>; pub fn info(&self) -> U
 
 Each `XDeps` is `BaseDeps` plus the `Rc<dyn Trait>`s that `wiring.ts` lists for that service. Besides those:
 
-- `PlatformDeps` has `hold: HoldPanel`. `PlatformService` is created before sources and engine.
-- Discovery: app makes the registry first, `discovery::Registry::new(RegistryDeps { store, state, clock, drop_after, web_drop_after })`, then the drivers, then `Discovery::new(DiscoveryDeps { base, net, drivers, registry }, options)`.
+- `PlatformDeps` has `hold: HoldPanel`. app calls `Platform::new` inside the core runtime, before sources and engine. app calls `refresh_virtual_display()` at start and after Resume, and `close()` in the shutdown step "platform". `open_url` opens https, and http only on loopback (so `app.openReceiverPage` passes `http://127.0.0.1:<port>/`); the list of help hosts of `trust.ts` stays with app, which registers `app.openExternal`.
+- Discovery: app makes the registry first, `discovery::Registry::new(RegistryDeps { store, state, clock, drop_after, web_drop_after })`, then the drivers, then `Discovery::new(DiscoveryDeps { base, net, drivers, registry }, options)`, then `start()`; `stop()` is the shutdown step and `rescan()` runs on Resume. `SocketOptions::default()` is the release profile (binds 0.0.0.0); a development copy passes `enabled: false`, or with `--lan` `listen_any: false` (section 8).
+- browser takes the registry as a lazy `RegistryRef` closure, as the TypeScript did, and takes the hub's receiver pages: nothing else may call `WebHub::receivers`. `BrowserDriver::new` spawns tasks, so it runs inside the core runtime.
+- store: `LockFile::acquire(dir, 3 s)` before `JsonStore::open(data_dir, computer_name)`, held until the last step. The store is changed inside the core runtime (its writer task starts at the first change); what is not flushed is lost on drop.
+- media: `Library::new(MediaDeps { base, http, decode_probe }, MediaOptions)`. `Library::close` is synchronous today; 2.7 gives media 200 ms, so WP15 may make it return a `Task`.
+- sessions: `SessionDeps` is `base, engine, sources, registry, drivers, live, media`. sessions registers `media.play`, which media's `play = true` relies on.
 - engine gets media's ffmpeg function from app (5.2), and media gets `FileReader::probe` from app (5.3), so neither depends on the other.
 - `UpdateDeps` has the install folder, or `None` for a copy that was not installed. app finds it (registry), because update has no `unsafe`.
 - **`SourcesService::set_watching` has one user**: app counts who looks (the panel, each phone) as `shareWatching` in `shell/helpers.ts` does. WP24, with the ported case "sources are watched while anybody wants it".
@@ -274,6 +282,10 @@ Each `XDeps` is `BaseDeps` plus the `Rc<dyn Trait>`s that `wiring.ts` lists for 
 | `LiveStream::mime` returns a `String` | It changes while the stream runs |
 | The state is pushed only when it differs | Cheap polling, quiet phones |
 | `from_mdns`, `from_ssdp` are `draft_from_mdns`, `draft_from_ssdp` | Rust reserves `from_*` for constructors |
+| discovery: receivers sorted by lower-case name, then exact name, then id (not `localeCompare`); `parse_address` normalises an IP literal; driver calls run under `catch_unwind`; `WSAECONNRESET` and `WSAEMSGSIZE` on a UDP receive are ignored | No locale in Rust; the TypeScript's try/catch; on UDP Windows reports those after an ICMP answer or for an oversized packet, and the socket still works |
+| platform: elevation by `ShellExecuteEx` with `runas`, not PowerShell `Start-Process`; the Cast URI read from HKCR, not with `reg.exe`; links and the Cast panel opened by `ShellExecute`, not `explorer.exe`; input on a `SendInput` thread that ends after 60 s idle, not a PowerShell helper with 5 min, so the notice "input helper could not start" is gone; scripts write UTF-8 | Fewer child processes, no text protocol to a helper |
+| media refuses paths that are not UTF-8 ("That is not a valid file name.") | They cannot be saved in the queue's JSON |
+| store refuses a settings patch with any unusable value as a whole | As `FakeStore` and the TypeScript `settings.update` handler |
 
 **Old names.** `PipelineHandle` is `Pipeline`; `SessionManager` is `Sessions`; `DriverRegistry` is `Drivers`; `dlnaContentFeatures` is `DlnaFeatures::header`; `withTimeout` is `within`; `DiscoveryService` and `DiscoveryBundle` are `discovery::Discovery` with the registry; `HttpServerBundle` is `HttpServer`; `PublishedResource` is `Published`; `PublishFileOptions` is `PublishOptions`; `MediaConvertTarget` is `ConvertTarget`; `DriverDeps` and the `Create*` types are `XDeps` structs and `new`; `CommandHandler` is the closure of `register`; `Logger` is `tracing`; `Subscribable` and `emitter.ts` are `Events`.
 
@@ -293,7 +305,7 @@ Each `XDeps` is `BaseDeps` plus the `Rc<dyn Trait>`s that `wiring.ts` lists for 
 
 hyper 1.13 (`http1` only) directly on the core runtime, `tokio-tungstenite` on the upgraded connection. No axum, no tower, no reqwest: routing is a longest-prefix list of about ten entries, and they require `Send` services or bring worker threads.
 
-Keep every number of `server/*`: port 4747, then the next 19, then any; 400 connections, 64 per address (loopback exempt); header 16 KB and 15 s; request 60 s; keep-alive 15 s; URL 4096. Hub: hello within 10 s, ping every 6 s and gone after 3, 256 KB per message, 64 clients and 16 per address, 250 messages/s with bursts of 500, 4 MB unsent, 20 invalid messages. Also the redirect from the PC's name to its address.
+Keep every number of `server/*`: port 4747, then the next 19, then any; 400 connections, 64 per address (loopback exempt); header 16 KB and 15 s; keep-alive 15 s; URL 4096. Node's 60 s request limit has no counterpart: requests with a body get `413` and `Connection: close`, and hyper's 15 s header limit covers the head and an idle connection. Hub: hello within 10 s, ping every 6 s and gone after 3, 256 KB per message, 64 clients and 16 per address, 250 messages/s with bursts of 500, 4 MB unsent, 20 invalid messages. Also the redirect from the PC's name to its address.
 
 **Protections that must stay**, each with its ported test:
 
@@ -310,6 +322,10 @@ Keep every number of `server/*`: port 4747, then the next 19, then any; 400 conn
 | Keys and codes are compared in constant time (`core::ids::safe_equal`) | `core/ids.ts` |
 | Only the commands that `CommandType::refusal_for_remote` allows, checked by the bus | model, core |
 
+**Wire bytes match Node's.** hyper writes header names as spelled in a parsed request it is handed at start (`spelling.rs`: `ETag`, `contentFeatures.dlna.org`, `Sec-WebSocket-Accept` and others), and `wire.rs` adds `Date`, `Connection` with `Keep-Alive: timeout=15`, and `Content-Length` in Node's order. WP4's `every_head_matches_node` compares 27 heads with goldens captured from the TypeScript server (`server/src/tests/node`). Intended differences: 413 for a body (Node: 405 on `/api/info`), `431` for a head over 16 KB (Node: 400), `Content-Length: 0` on the 400 for a broken request line, ETags from SHA-256. **Never call `HeaderMap::remove` on a reply**: it moves the last header into the gap and changes the order on the wire; build a new map. The live answer's headers go `connection: close` first, then content type, cache control, the CORS pair, accept-ranges.
+
+**Hub.** It passes pongs on to `WebClient::incoming` (browser checks with them which tab is alive, so the remote service must ignore them), and `WebOut::close(reason)` sends `Bye { reason }` before it closes.
+
 **Pages** come from `include_bytes!`. app's `build.rs` lists `dist/ui`, `dist/web` and `dist/assets` (875 KB) and stops with "run npm run build" when a release build lacks them. Debug builds read `dist/` from disk (`shell::FolderAssets`). One ETag per file, made at build time from its SHA-256.
 
 **Ranges**: single `bytes=` ranges, suffix ranges, `If-Range`, 416 with the size, as in `range.ts`. A file is read in 256 KB pieces on the blocking pool with one piece of read-ahead.
@@ -318,22 +334,26 @@ Keep every number of `server/*`: port 4747, then the next 19, then any; 400 conn
 
 TVs and Cast devices got `HTTP/1.1 200` with `Connection: close`, no length and no chunked encoding. hyper always adds `Transfer-Encoding: chunked` to such an HTTP/1.1 answer (measured), and only omits it for HTTP/1.0.
 
-Decision: for `Body::Live` the server marks the answer as version 1.0 and the socket wrapper, which we need anyway to count connections, writes `HTTP/1.1` in place of the first eight bytes of that head. Measured with two pipelined requests on one connection: first a normal answer, then a 4 MB live answer, correct head, every byte there. The wrapper only acts when the handler has set the connection's flag. The flag and the counters are `Arc` atomics: hyper wants the socket of a connection with upgrades to be `Send`, and this is the one exception to the `Rc` rule. It depends on the head starting a write, and the wrapper offers no vectored writes, so hyper might put the end of an earlier answer in front. WP4 tests that with an earlier answer above 1 MB and a slow reader; if it fails, flush before setting the flag. hyper's `max_buf_size` is fixed when a connection is accepted, before anybody knows what it will carry. So there is **one value for all connections**. Start with 64 KB, which keeps little of a live stream behind a slow reader, and measure the speed of a large file with it (WP4); raise it if files get slower than today.
+Decision: for `Body::Live` the server marks the answer as version 1.0 and the socket wrapper, which we need anyway to count connections, writes `HTTP/1.1` in place of the first eight bytes of that head. The wrapper only acts when the handler has set the connection's flag. The flag and the counters are `Arc` atomics: hyper wants the socket of a connection with upgrades to be `Send`, and this is the one exception to the `Rc` rule. Vectored writes stay on: the head is the first slice of such a write. Before the live head the wrapper waits for one flush, so the end of an earlier answer cannot come in front; hyper 1.13 already reads a pipelined request only after the answer before it was flushed (read in `proto/h1/conn.rs`), so the wait is a guard against a later hyper. Tested in WP4: the live answer alone, after a pipelined answer of 1.5 MB, and to a reader with an 8 KB buffer. hyper's `max_buf_size` is fixed when a connection is accepted, so there is **one value for all connections**: 64 KB, which keeps little of a live stream behind a slow reader. Measured with a 512 MB file in a release build and curl: 541 to 697 MB/s, against 77 to 276 MB/s for the TypeScript server.
+
+**Open:** a live client that stops reading is dropped by streams at once (its queue freed, the body ended), but hyper polls the body only while it can buffer, so the socket stays open until the client reads again. The server should close a `Body::Live` connection whose writes make no progress for some seconds (WP4, asked for by WP13). TypeScript also destroyed, 5 s after a soft end, a receiver that never read its last bytes.
 
 ### 4.3 HTTP client
 
-`net::http::Client`: hyper's client over our own connection, one request per connection, https through tokio-rustls. `get`, `post`, a limit on body size, time and redirects for every call, and `local_address` for receivers. Used for Cast `eureka_info`, DLNA descriptions and SOAP, and GitHub. Known gap: it ignores a system proxy, which Electron honours for updates.
+`net::http::Client`: hyper's client over our own connection, one request per connection, https through tokio-rustls. `Request::get` or `post` with a body cap (1 MiB), a total time limit (15 s, redirects included) and a redirect count (0, so a 3xx comes back as it is; DLNA keeps 0) for every call; `send` gives `local_address` for receivers, `open` a streaming read for the updater. https never redirects to http. Connect, lookup, TLS and timeout errors become `Unreachable`. Used for Cast `eureka_info`, DLNA descriptions and SOAP, and GitHub. Header names go out in title case (`Soapaction`, not `SOAPACTION`); whether every TV accepts that is checked in WP8. Known gap: it ignores a system proxy, which Electron honours for updates.
+
+`net::LanNetwork` is core's `NetworkInfo`: it reads the adapter list from first use every 5 s and emits only when it changes. The default route comes from `GetBestRoute2`, not from the UDP connect of the TypeScript, which could make Windows ask about the firewall. It must be made on the core thread.
 
 ### 4.4 TLS and the crypto provider
 
 - **aws-lc-rs is the only provider.** str0m already brings it. rustls 0.23.49 with `default-features = false, features = ["std", "tls12", "aws_lc_rs"]`, always through `ClientConfig::builder_with_provider`; nobody installs a process default. Never enable a `ring` feature. CI runs `cargo tree -i ring -e normal --target x86_64-pc-windows-gnu`, which must find nothing. It finds nothing with the dependencies of all crates declared (run with WP0). `Cargo.lock` does list ring, for other systems.
 - **GitHub**: `rustls-platform-verifier` (Windows certificate store), https only, also after redirects.
-- **Cast (8009, and eureka on 8443)**: certificates are self-signed and name no host. A `ServerCertVerifier` in net accepts every certificate and every handshake signature without parsing them: a checked signature by an unknown key proves nothing, and webpki refuses some old device certificates. It is called `AnyCertificate` and only cast may use it. Nothing secret goes over this line.
+- **Cast (8009, and eureka on 8443)**: certificates are self-signed and name no host. A `ServerCertVerifier` in net accepts every certificate and every handshake signature without parsing them: a checked signature by an unknown key proves nothing, and webpki refuses some old device certificates. It is called `AnyCertificate` and only cast may use it (`Request::any_certificate()`, and `tls::any_certificate_config()` for the channel on 8009); nothing enforces that at compile time. Nothing secret goes over this line.
 - **What aws-lc-rs lacks** (checked in its source), each in crypto only: GCM with a 16-byte IV for AirPlay's legacy pairing (`aes-gcm`, `AesGcm<Aes128, U16>`), MD5 for digest auth (`md-5`), modular exponentiation for SRP (`num-bigint`, on the blocking pool). It does have AES-CBC and CTR without padding, RSA-OAEP with SHA-1, X25519, Ed25519, HKDF and ChaCha20-Poly1305. No other crypto crates.
 
 ### 4.5 Sockets
 
-Discovery uses one mDNS and one SSDP socket per address, as today, with `socket2` for address reuse and the multicast interface. Every listening socket asks the profile (section 8) for its bind address, so test runs stay on 127.0.0.1.
+Discovery uses one mDNS and one SSDP socket per address, as today, IPv4 only, with `socket2` for address reuse and the multicast interface. Every listening socket asks the profile (section 8) for its bind address, so test runs stay on 127.0.0.1: discovery's `SocketOptions.listen_any` binds 0.0.0.0 in the release profile and only the addresses `NetworkInfo` lists otherwise. WP6's loopback test sends real mDNS and SSDP on 127.0.0.1, ports 4828 and 4829.
 
 ## 5. Replacing Chromium
 
@@ -352,7 +372,8 @@ Discovery uses one mDNS and one SSDP socket per address, as today, with `socket2
 
 ### 5.1 Streams
 
-- **AAC**: raw AAC-LC stereo at 44.1 or 48 kHz, 96 to 192 kbit/s. Measured: 500 frames in 235 ms, first output after the third input. fMP4 and HLS use it raw, MPEG-TS gets ADTS headers from us. The encoder delay is taken off the time stamps.
+- **AAC**: raw AAC-LC stereo, 96 to 192 kbit/s. codec can encode 44.1 or 48 kHz, but the contract does not carry the rate, and streams writes 48 kHz stereo into ADTS and `esds` (`LiveOptions.aac_sample_rate`). So `Packets` sound is 48 kHz until the coordinator adds the rate and channels to `AacFrame` or `AudioParams`. Measured: 500 frames in 235 ms, first output after the third input. fMP4 and HLS use it raw, MPEG-TS gets ADTS headers from us. `AacFrame.captured` is already net of the encoder delay: Windows' encoder takes it off itself, and codec stamps each frame with the capture time of its first sample (measured, WP16).
+- Track ids are fixed: picture 1, sound 2. Without composition offsets in `EncodedPicture`, presentation equals decoding time.
 - **fMP4** for Cast and as DLNA fallback, **MPEG-TS** first for DLNA, **HLS** with TS segments first for AirPlay and fMP4 for Cast. One key frame per second, HLS segments of 2 s, 6 in the playlist and 6 older ones kept. Keep the rest of `streams/*`: the broadcaster starts a client at the kept group of pictures, drops it when it is more than max(4 MB, 6 s) behind, a group is at most 32 MB, the first playlist waits up to 12 s for two segments.
 - **WebM**: only cast lists it as a live format (the risk of dropping it is Cast's alone), behind fMP4 with the same H.264 and AAC, for engines that could not make H.264. Media Foundation always can: where no hardware encoder works, its software encoder does. Parsing MKV and WebM headers in media stays.
 
@@ -388,20 +409,25 @@ video takes such pictures as `PipelineSource::Frames(FrameFeed)` (`PipelineSpec.
 
 `parse-*.ts` are ported as they are: they give codec names in ffprobe's vocabulary, which the drivers compare. ffprobe, conversion to files and HLS, embedded subtitles and decoding for engine (5.2) use ffmpeg when it is there, found in the same places; all of that is media's (WP15). `chromiumCanPlay` becomes `FileReader::probe` and `FileInfo::is_playable`. media gets it as a function from app, so it does not depend on codec. `is_playable` cannot see tracks that Media Foundation does not list (FFV1 in MKV), so media compares the result with its own container parse. Child processes belong to a job object that ends with us.
 
+WP14 left three seams in `media/src/library.rs` for WP15, each marked: the body of `MediaLibrary::prepare` (today `Unsupported`, "Playing files on devices is not available in this version yet."), the body of `refresh_tools` (today only the restore of the queue), and the call of `set_tools(tools, ffprobe)` once ffmpeg is found, which also adds or drops embedded subtitles. `entry(id)` gives the probe result, sidecars and cover art. media gets `FileReader::probe` as `DecodeProbe` (`Arc<dyn Fn(&Path) -> Option<Decoded> + Send + Sync>`) and does not use it yet.
+
+The queue is saved under the value `media.queue` as `{version, paths, repeat, shuffle}` and restored at the first `add` or `refresh_tools`, so creating the library reads nothing.
+
 ## 6. Settings and secrets
 
-`%APPDATA%\Farscreen\farscreen.json` keeps version 1 and its form: `settings`, `credentials` (receiver id to base64), `pinned`, `values`. Unknown fields are written back. Same 300 ms delay, temp file and rename with 4 tries, `.bad` copy of a broken file, undecryptable secrets kept. Remember to write `deviceName` as `''` when it equals the PC's name. Going back to Electron works as long as no field changes its meaning: a new meaning gets a new key in `values`.
+`%APPDATA%\Farscreen\farscreen.json` keeps version 1 and its form: `settings`, `credentials` (receiver id to base64), `pinned`, `values`. Unknown fields are written back. Same 300 ms delay, temp file and rename with 4 tries, `.bad` copy of a broken file, undecryptable secrets kept. `deviceName` is written as `''` when it equals the PC's name. A settings patch with any unusable value is refused as a whole. Keys of `values` and unknown fields come back sorted (no `preserve_order`); Electron reads that. Going back to Electron works as long as no field changes its meaning: a new meaning gets a new key in `values`. Measured in WP3 with Electron 45.8.1 running the real `store.ts`: each side reads and writes back the other's file and opens the other's secrets.
 
 **Secrets keep Electron's form, in both directions.** Measured with Electron 45.8.1:
 
 - A secret is `v10`, 12-byte nonce, ciphertext, 16-byte tag: AES-256-GCM. The key is in `Local State` at `os_crypt.encrypted_key`: base64 of `DPAPI` followed by the 32-byte key wrapped with `CryptProtectData` for the current user, no extra entropy.
 - Our own code decrypted Electron's secrets, and Electron decrypted a secret that our own code sealed, also with a `Local State` containing nothing but a key we had made.
 - Rules: never change or delete an existing `Local State`. Create it only when it is missing, before the first secret. A file that exists but cannot be read leaves secrets unavailable and is not replaced.
+- Departure from 2.2: because `Store` is synchronous, reading `Local State`, calling DPAPI and creating a missing `Local State` happen on the core thread, inside the first `credential` or `set_credential`. That is once per process and a few hundred bytes; the settings file itself is written on the blocking pool.
 - WebView2 has a `Local State` of its own, so its folder is `<data>\webview2`. Electron's other folders (`Cache`, `GPUCache` and so on) stay until 0.2.0 is final, then app removes them by name.
 
 **Never two copies.** Electron holds `<data>\lockfile` open while it runs. Measured both ways: opening it without sharing fails while Electron runs, and Electron's `requestSingleInstanceLock()` returns false while we hold it. So the store opens it with share mode 0 and delete-on-close for its whole life, after `shell::acquire_instance`. If that fails for 3 s, app says that an older Farscreen is still running and ends. Only the real data folder needs this, but all profiles do it.
 
-Login item: value `Farscreen` in the `Run` key with `--hidden`. Path and value stay valid after the update.
+Login item (platform): value `Farscreen` in the `Run` key, written as `"<exe>" --hidden`; Electron's unquoted form is read too. Switching it on deletes the `StartupApproved` value, as Electron did; an odd first byte there means it was switched off in Task Manager. A development copy never reads or writes it. Path and value stay valid after the update, if the exe path is the same (7.1).
 
 ## 7. Updates and release
 
@@ -541,10 +567,10 @@ Thumbnails are freed when nobody watches. Closing a pipeline returns its memory 
 
 - **WP0 is done.** What it made: every crate with its final dependencies, the contract and core with tests, all fakes. Everything after it runs in parallel.
 - `rust/Cargo.toml`, `Cargo.lock` and this document belong to the coordinator. An agent edits only its own crate folder, plus the peers named for it. In its own `Cargo.toml` it may add features of the `windows` crate; who needs another crate asks. Contract changes go through the coordinator, who informs the others.
-- Cargo 1.100 warns about dependencies that are declared but not used yet (`cargo::unused_dependencies`, today 73 lines for the whole workspace). Ignore it while a crate is empty; the coordinator removes what is still unused at the end.
+- Cargo 1.100 warns about dependencies that are declared but not used yet (`cargo::unused_dependencies`). Ignore it while a crate is empty; the coordinator removes what is still unused at the end. Reported unused by finished packages: `farscreen-core` and `farscreen-model` in crypto, `socket2` in net, `farscreen-net` in server, `bytes` in discovery, `thiserror` and `futures-util` in browser, `tokio-util` in sessions, `thiserror`, `percent-encoding` and `windows-core` in platform; `percent-encoding` and `tokio-util` in media may still serve WP15.
+- **Waiting for the coordinator**: `farscreen-browser` as a dev-dependency of server, for the driver-level case "over a real WebSocket" (WP4); the rate and channels of AAC in the contract (5.1); a doc line on `AacFrame.captured` that it is already net of the encoder delay (5.1); the types of media's ffmpeg decoding function in core's contract, so engine and media can both name them (5.2); a doc line on `WebClient::incoming` that pongs are passed on (4.1); optionally `FakeHub::receiver_from(hello, remote)`, which browser's tests now emulate with a wrapper.
 - One `CARGO_TARGET_DIR` per agent, outside this long path. The coordinator seeds it with a copy of a built one, since aws-lc-sys and opusic-sys compile C code.
 - Done means for every package: its TypeScript test cases are ported or listed as not ported with the reason; `cargo fmt -p`, `clippy -D warnings` and tests pass; no `unwrap` outside tests; a public item has a one-line comment; the report says what was not checked.
-- **First commit what is there.** video, rtc, shell and model have uncommitted work, and their packages (17, 18, 23) change the same files. The coordinator commits that work and WP0; then 17, 18 and 23 start from that commit.
 - **H** marks packages that compile much or need the GPU. At most four of them run at a time.
 
 ### 11.2 Packages
@@ -554,29 +580,29 @@ Thumbnails are freed when nobody watches. Closing a pipeline returns its memory 
 | WP | Content | Edits | Needs | Tests | Accepted when |
 |---|---|---|---|---|---|
 | 0 | Skeleton, contract, core structs, fakes. **Done** | `rust/Cargo.*`, new crate folders, this file | model | `core/*`, shutdown case of `shell/helpers` | workspace builds; every trait used through its fake in a test |
-| 1 | net | `net` | 0 | `server/network` | client against a local server with limits, redirects and self-signed TLS; timer error below 1 ms at 8 ms; address scoring cases |
-| 2 | crypto and fairplay | `crypto`, `fairplay` | 0 | `airplay/{vectors,fairplay}` | all vectors byte for byte; licence files; fairplay builds alone |
-| 3 | store | `store` | 0 | `shell/store` | fixtures written by Electron 45 read and written back; broken files; a value set to `None` is gone from the file; lock file held; no real data folder touched |
-| 4 | server: HTTP, pages, files, hub | `server` without `remote`, `pairing` | 0, 1 | `server/{http,hub}`; those of the protections in 4.1 are **mandatory** | live answer alone, after a pipelined answer above 1 MB, and to a slow reader; range matrix; limits of 4.1; throughput of one large file against today's |
-| 5 | server: remote, pairing | `server/src/{remote,pairing}*` | 0; 4 for the last test | `server/remote` (protections mandatory), `remote/server` | lock-outs with paused time; "a pairing key kept in plain text by older versions is sealed and removed"; a renewed preview reaches the phone; phones never see a path, a host or `meta`, also not in the answer to a command |
-| 6 | discovery | `discovery` | 0, 1 | `discovery/*` | packets on loopback sockets only; every change of "scanning" invalidates the state |
+| 1 | net. **Done**; open: the platform verifier against a self-signed certificate (`#[ignore]`: Windows may fetch root lists), IPv6, the timer on a CI VM | `net` | 0 | `server/network` | client against a local server with limits, redirects and self-signed TLS; timer error below 1 ms at 8 ms; address scoring cases |
+| 2 | crypto and fairplay. **Done**; open: SRP is not constant time (num-bigint); only the client side of SRP exists, so an airplay mock receiver needs server helpers; raop must refuse a digest challenge without a quoted realm | `crypto`, `fairplay` | 0 | `airplay/{vectors,fairplay}` | all vectors byte for byte; licence files; fairplay builds alone |
+| 3 | store. **Done**; open: a rename refused by a virus scanner; whether the account-bound fixture `tests/data/electron45/Local State` and its throwaway `key.hex` belong in the public repository | `store` | 0 | `shell/store` | fixtures written by Electron 45 read and written back; broken files; a value set to `None` is gone from the file; lock file held; no real data folder touched |
+| 4 | server: HTTP, pages, files, hub. **Done**; open: the driver-level "over a real WebSocket" (dev-dependency, 11.1), closing stalled live clients (4.2), answers with an empty body and no length not compared with Node, no socket test at 400 connections | `server` without `remote`, `pairing` | 0, 1 | `server/{http,hub}`; those of the protections in 4.1 are **mandatory** | live answer alone, after a pipelined answer above 1 MB, and to a slow reader; range matrix; limits of 4.1; throughput of one large file against today's |
+| 5 | server: remote, pairing | `server/src/{remote,pairing}*` | 0; 4 for the last test | `server/remote` (protections mandatory), `remote/server` | the remote service ignores the pongs the hub passes on (4.1); lock-outs with paused time; "a pairing key kept in plain text by older versions is sealed and removed"; a renewed preview reaches the phone; phones never see a path, a host or `meta`, also not in the answer to a command |
+| 6 | discovery. **Done**; open: listening on every address never run (on purpose); no tests for reopening after a network change, the 60 s background pass and the re-fetch of descriptions; name lookup on the blocking pool (2.1) | `discovery` | 0, 1 | `discovery/*` | packets on loopback sockets only; every change of "scanning" invalidates the state |
 | 7 | cast | `cast`, `peers/cast.ts` | 0, 1 | `cast/cast` | peer plays fMP4 and a file from `FileServer`; ping loss; sender kicked out |
 | 8 | dlna | `dlna`, `peers/dlna.ts` | 0, 1 | `dlna/dlna` | peer plays TS and MP4 from `FileServer`; SOAP faults; description from another host refused |
-| 9 | browser | `browser` | 0 | `server/browser-driver` | all cases with the fake hub |
+| 9 | browser. **Done**; open: "over a real WebSocket" (WP24, WP25); `src/web` imports `PROBES` from `formats.ts` and needs its own copy, kept equal to `farscreen_browser::probes()`, once `src/main` goes | `browser` | 0 | `server/browser-driver` | all cases with the fake hub |
 | 10 | raop | `raop`, `peers/raop.ts` | 0, 1, 2 | `raop/raop` | peer reports no broken rule in 60 s; burst after a 300 ms stall; password; flush |
 | 11 | airplay: pairing, control, playback | `airplay` without `mirror`, `peers/airplay.ts` | 0, 1, 2 | `airplay/driver` | peer variants legacy, atv, tv; wrong PIN; digest auth |
 | 12 **H** | airplay: mirroring | `airplay/src/mirror`, `peers/mirror.ts` | 2, 10, 11 | `airplay/mirror` | mirror-mock writes a playable H.264 file and the right PCM; after a refusal `live_formats` stops offering mirroring |
-| 13 | streams | `streams` | 0 | `streams/*` | golden boxes and packets; output of each format opens in ffprobe; slow client dropped; playlist waits; `mime` follows a picture that goes |
-| 14 | media: parsers, queue, subtitles | `media` without `convert*`, `tools`, `prepare` | 0 | `media/{probe,subtitles-queue}`, queue part of `media/library` | all cases |
-| 15 | media: ffmpeg, conversion, prepare | `media/src/{convert*,tools,prepare}` | 14 | the rest of `media/*` | children end with us |
-| 16 **H** | codec | `codec` | 0 | none | the files of 5.2 decode to the right length and end in time; AAC opens in ffprobe; JPEG size |
-| 17 **H** | video: frame source and snapshots (120 Hz, suspend and warm encoder were done before) | `video` | none | none | a fed NV12 picture arrives; no CPU use after suspend |
-| 18 **H** | rtc: `PcmSource`, `LocalMute` | `rtc` | none | none | a file tone through Opus, at amplitude 0.001; mute logic with a **fake** device: marker before the mute, crash, device gone |
+| 13 | streams. **Done**; open: AAC rate (5.1), stalled live sockets (4.2); fMP4 has no goldens (the TypeScript has no fMP4 writer) and is checked by parsing back and by ffmpeg | `streams` | 0 | `streams/*` | golden boxes and packets; output of each format opens in ffprobe; slow client dropped; playlist waits; `mime` follows a picture that goes |
+| 14 | media: parsers, queue, subtitles. **Done**; open: real media files, a `media.queue` written by Electron, the restore of 5000 paths. Paths that are not UTF-8 are now refused | `media` without `convert*`, `tools`, `prepare` | 0 | `media/{probe,subtitles-queue}`, queue part of `media/library` | all cases |
+| 15 | media: ffmpeg, conversion, prepare, decoding for engine (5.2) | `media/src/{convert*,tools,prepare}`, and the three seams in `media/src/library.rs` (5.3) | 14 | the rest of `media/*`, including cases 3 to 14 of `media/library` | children end with us |
+| 16 **H** | codec. **Done**; open: Windows without the Store extensions | `codec` | 0 | none | the files of 5.2 decode to the right length and end in time; AAC opens in ffprobe; JPEG size |
+| 17 **H** | video: frame source and snapshots (120 Hz, suspend and warm encoder were done before). **Done**; open: real device removal, real standby, NVIDIA, several monitors, HDR, Windows 10 | `video` | none | none | a fed NV12 picture arrives; no CPU use after suspend |
+| 18 **H** | rtc: `PcmSource`, `LocalMute`. **Done**; open: the real `SetMute` was never called, a person must try it once. Sound delay of the sender measured at 36 ms over 10 min; the earlier 460 ms was not reproduced | `rtc` | none | none | a file tone through Opus, at amplitude 0.001; mute logic with a **fake** device: marker before the mute, crash, device gone |
 | 19 **H** | engine | `engine` | 16, 17, 18 | `engine/{capture-logic,capture-player,display-map}`, what still applies of `engine/client` | each output runs 60 s; two WebRTC viewers have one capture and two encoders, and pausing one leaves the other running; two equal `Packets` share an encoder; **dropping 20 pipelines, some while they start, never holds the core thread more than 5 ms**; a hung window costs one thumbnail and nothing else; a late start after `stop_all` is closed; 20 restarts do not grow memory; own windows not listed |
-| 20 | sessions | `sessions` | 0 | `sessions/*` | all cases with paused time, and new ones: the source changes while a PIN is asked for; volume during a 30 s `prepare`; a pause is not lost by a new source; a viewer that joins a finished shared stream hears of its end; `live_formats` without mirroring falls back to HLS |
-| 21 | platform | `platform` | 0 | `platform/*`, "switching the virtual display runs inside the hold" | driver pipe against a fake pipe; nothing that changes the PC is run |
+| 20 | sessions. **Done**; open: what the fakes cannot show (PIN cancel, disposal of a recapture, flush counts); `FakeMedia` does not wrap around under `RepeatMode::All` | `sessions` | 0 | `sessions/*` | all cases with paused time, and new ones: the source changes while a PIN is asked for; volume during a 30 s `prepare`; a pause is not lost by a new source; a viewer that joins a finished shared stream hears of its end; `live_formats` without mirroring falls back to HLS |
+| 21 | platform. **Done**; open: nothing that changes the PC ran for real (`SendInput`, file dialog, UAC, power requests, `Run` key, the real driver pipe and scripts); a button held when the input thread panics stays down | `platform` | 0 | `platform/*`, "switching the virtual display runs inside the hold" | driver pipe against a fake pipe; nothing that changes the PC is run |
 | 22 | update | `update` | 0, 1 | `shell/updater` | a feed fixture for **every row of the channel table** in 7.1, a missing `latest.yml`, wrong hash, size, host and lower version refused; arguments compared, installer never started |
-| 23 **H** | shell: balloon (hotkeys and power notices were done before) | `shell` | none | placement, tray menu and tooltip cases of `shell/helpers` | balloon with a test icon; **a click on it opens the panel** |
+| 23 **H** | shell: balloon (hotkeys and power notices were done before). **Done**; open: bringing the panel to the front after a queued tray or balloon click is untested; `ToastFeed` and `showNotifications` are app's; `ShellEvent::PanelVisible` comes only on a change | `shell` | none | placement, tray menu and tooltip cases of `shell/helpers` | balloon with a test icon; **a click on it opens the panel** |
 | 24 **H** | app | `app` | all; starts with fakes after 0 and 4 | the rest of `shell/helpers` | `--headless --stdio`: start, command, shutdown within limits; **no `start` after Suspend until Resume**; end-session with a slow core; `WM_CLOSE` from outside still runs the shutdown; crash count of 7.2; `unhandled()` is empty |
 | 25 **H** | End to end | `app/tests`, `peers` | 24 | none | each peer plays a screen test window and a file; mirroring refused, then HLS; memory table |
 | 26 | Release | `scripts/release-rust.mjs`, `rust/installer`, `.github/workflows`, `THIRD_PARTY_NOTICES.md` | 24 | none | dry run gives three files; hash in `latest.yml` right; DLL check; checks of 7.3 |
@@ -588,13 +614,13 @@ Thumbnails are freed when nobody watches. Closing a pipeline returns its memory 
 
 | Wave | Light | Heavy |
 |---|---|---|
-| A | 0 (done), then the commit of 11.1 | none |
-| B | 1, 2, 3, 4, 6, 9, 13, 14, 20, 21 | 16, 17, 18, 23 |
+| A (done) | 0, and a commit of the earlier work of video, rtc, shell and model | none |
+| B (done) | 1, 2, 3, 4, 6, 9, 13, 14, 20, 21 | 16, 17, 18, 23 |
 | C | 5, 7, 8, 10, 11, 15, 22 | 19, 24 with fakes |
 | D | 26 | 12, 24 |
 | E | 27 | 25 |
 
-Critical path: 16 with 17 and 18, 19, 24, 25. Packages 4 and 5 share a crate, as do 11 and 12, and 14 and 15: their module files exist, and the first package of the pair owns `lib.rs`.
+Critical path now: 19, 24, 25. Packages 4 and 5 share a crate, as do 11 and 12, and 14 and 15: their module files exist, and the first package of the pair owns `lib.rs` (for 15 see its Edits column).
 
 ## 12. Third-party crates
 
@@ -627,12 +653,13 @@ Versions were looked up in the registry. Every licence is compatible with GPL-3.
 
 - The update from alpha.2 itself and the new installer. `release.yml` publishes a tag as a full release; whether alpha.2 went out that way or by hand is not known (`package.json` says `release`, the last local build says `prerelease`). Look at the release on GitHub before the first Rust one.
 - How many entries `releases.atom` has.
-- Any real receiver. Cast TLS with rustls ran against nothing yet; the mock uses a P-256 certificate.
-- VP9 pictures through Media Foundation gave nothing; the reason is unknown. Windows without Store extensions was not tested.
+- Any real receiver or real network: every wave B test stayed on 127.0.0.1 or fakes. Cast TLS with rustls ran against nothing yet; the mock uses a P-256 certificate.
+- Windows without the Store extensions (5.2, item 2).
 - Pictures from ffmpeg through a named pipe. Conversions without ffmpeg are not planned.
 - Whether a DLNA TV or Cast device minds the new server in any other way than the encoding of 4.2.
 - The estimates in section 10, and whether the 127 to 142 MB of the spike contain things the app will not have.
-- The rules of 2.5, 2.6, 3.2 and 7.2 are designed and covered by acceptance tests, not yet by running code. Of them, core has: refusing commands, refusing starts (in the fake engine), queue limits, writers taken once.
+- The rules of 2.6, 3.2 and 7.2 are designed and covered by acceptance tests, not yet by running code. Of them, core has: refusing commands, refusing starts (in the fake engine), queue limits, writers taken once. The session task of 2.5 runs in sessions, against fakes with paused time.
+- Header names in title case from net's client (4.3) and the DLNA headers on the wire against real TVs. Phone commands with numbers beyond a double get no answer (documented in model's `json.rs`).
 - Windows on ARM and Windows 10.
 
 ## 14. Open questions for the user

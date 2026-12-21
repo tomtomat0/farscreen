@@ -42,17 +42,23 @@ const PING: &str = r#"{"t":"ping"}"#;
 pub struct HubLimits {
     /// A client that does not say hello in time is dropped.
     pub hello: Duration,
+    /// Interval of the pings sent to pages that said hello.
     pub ping: Duration,
+    /// Pings without any message in between after which a page is cut.
     pub max_missed_pings: u32,
     /// Largest accepted message (an SDP offer is at most a few tens of kB).
     pub max_payload: usize,
+    /// Open pages in total, also before their hello.
     pub max_clients: usize,
+    /// Open pages of one address.
     pub max_per_address: usize,
     /// Sustained and burst message rate of one client.
     pub messages_per_sec: f64,
+    /// Messages a page may send at once before the sustained rate applies.
     pub message_burst: f64,
     /// Unsent data at which a stalled client is dropped.
     pub max_buffered: usize,
+    /// Invalid messages after which a page is sent away.
     pub max_invalid: u32,
 }
 
@@ -598,20 +604,15 @@ impl Client {
         }
     }
 
-    /// The hub answers pings itself, so a pong goes no further.
+    /// Every checked message goes on, pongs included: the browser driver takes any message as a
+    /// sign of life when a page's id shows up twice, as the TypeScript hub allowed.
     fn deliver_receiver(&self, message: ReceiverToServer) {
-        if message == ReceiverToServer::Pong {
-            return;
-        }
         if let Some(Inbox::Receiver(incoming)) = &*self.shared.incoming.borrow() {
             incoming.send(message);
         }
     }
 
     fn deliver_remote(&self, message: RemoteToServer) {
-        if message == RemoteToServer::Pong {
-            return;
-        }
         if let Some(Inbox::Remote(incoming)) = &*self.shared.incoming.borrow() {
             incoming.send(message);
         }

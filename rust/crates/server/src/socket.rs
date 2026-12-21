@@ -8,6 +8,10 @@
 //!
 //! hyper wants the socket of a connection with upgrades to be `Send`, so the state shared with the
 //! request handler is in `Arc` atomics, the one exception to the `Rc` rule.
+//!
+//! Vectored writes stay on (hyper's default): the head is the first slice of such a write, and
+//! the correction is written by itself before it. A 512 MB file went at 540 to 700 MB/s this way
+//! against 250 to 280 MB/s from the TypeScript server, both to Windows' curl over loopback.
 
 use futures_util::task::AtomicWaker;
 use std::future::poll_fn;
@@ -34,12 +38,13 @@ pub struct Shared {
 impl Shared {
     /// Waits until hyper has written everything it holds, so that the next head starts a write
     /// and nothing of an earlier answer comes before it. Then the next head gets `HTTP/1.1`.
+    ///
+    /// hyper 1.13 reads a pipelined request only after the answer before it was flushed (read in
+    /// `src/proto/h1/conn.rs`: `poll_flush` finishes the socket's flush before `try_keep_alive`
+    /// lets reading start again), so this is a guard against a later hyper: the pipelined test
+    /// passed without it too. It costs one turn of hyper's loop.
     pub async fn patch_next_head(&self) {
         let start = self.flushes.load(Ordering::Acquire);
-        if std::env::var("NO_WAIT").is_ok() {
-            self.patch.store(true, Ordering::Release);
-            return;
-        }
         poll_fn(|cx| {
             self.flushed.register(cx.waker());
             if self.flushes.load(Ordering::Acquire) > start {
@@ -184,7 +189,7 @@ impl AsyncWrite for Socket {
     }
 
     fn is_write_vectored(&self) -> bool {
-        std::env::var("FLAT").is_err()
+        self.stream.is_write_vectored()
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -121,7 +121,7 @@ fn stamp(b: &[u8]) -> i64 {
 
 /// The reader of `synth.ts`.
 pub fn read_ts(ts: &[u8]) -> Result<TsRead, String> {
-    if ts.len() % 188 != 0 {
+    if !ts.len().is_multiple_of(188) {
         return Err("not a whole number of packets".into());
     }
     let mut out = TsRead::default();
