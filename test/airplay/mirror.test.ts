@@ -12,7 +12,7 @@ import type { EncodedChunkMeta } from '../../src/shared/engine.ts'
 import { errorCode } from '../../src/shared/model.ts'
 import { encryptControl } from '../../src/main/receivers/airplay/pairing.ts'
 import { Wire } from '../../src/main/receivers/airplay/wire.ts'
-import { MirrorSession, PtpUnavailable, displayOf, mirrorFormat, mirrorPolicy } from '../../src/main/receivers/airplay/mirror/session.ts'
+import { MirrorSession, PtpUnavailable, displayOf, displayRate, mirrorFormat, mirrorPolicy } from '../../src/main/receivers/airplay/mirror/session.ts'
 import type { MirrorOptions } from '../../src/main/receivers/airplay/mirror/session.ts'
 import { codecPayload, parseAvcc, toFourByteLengths } from '../../src/main/receivers/airplay/mirror/stream.ts'
 import { compactTimestamp, timestampMs } from '../../src/main/receivers/airplay/mirror/clock.ts'
@@ -106,6 +106,16 @@ test('policy and format negotiation', () => {
   assert.deepEqual(display, { width: 1280, height: 720, fps: 30 })
   assert.deepEqual(mirrorFormat(WANT, display), { width: 1280, height: 720, fps: 30, maxVideoKbps: 6000 })
   assert.deepEqual(mirrorFormat({ ...WANT, width: 1280, height: 1024 }, { width: 1920, height: 1080, fps: 60 }), { width: 1280, height: 1024, fps: 30, maxVideoKbps: 6000 })
+  // Apple TV 3 (AppleTV3,2, 220.68) gives only refreshRate, the time of one frame: 60 Hz, not 1 frame per second.
+  const atv3 = displayOf({ displays: [{ widthPixels: 1280, heightPixels: 720, refreshRate: 0.016666666666666666 }] })
+  assert.deepEqual(atv3, { width: 1280, height: 720, fps: 60 })
+  assert.equal(mirrorFormat(WANT, atv3).fps, 30)
+  assert.equal(displayRate(0, 1 / 50), 50)
+  assert.equal(displayRate(0, 60), 60, 'a refreshRate in Hz')
+  assert.equal(displayRate(60, 0.0333), 60, 'maxFPS wins')
+  assert.equal(displayRate(0, 0), 30, 'unknown')
+  assert.equal(displayRate(1, 2), 30, 'implausible rates are not believed')
+  assert.equal(mirrorFormat(WANT, { width: 1280, height: 720, fps: 1 }).fps, 10, 'never a near-still stream')
   // Unknown display: the 720p configuration known to work.
   assert.deepEqual(mirrorFormat(WANT, null), { width: 1280, height: 720, fps: 30, maxVideoKbps: 6000 })
 })
