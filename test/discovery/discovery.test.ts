@@ -6,8 +6,8 @@ import { AppCommandBus } from '../../src/main/core/command-bus.ts'
 import { Emitter } from '../../src/main/core/emitter.ts'
 import { nullLogger } from '../../src/main/core/log.ts'
 import { capabilities } from '../../src/main/core/types.ts'
-import type { PinnedReceiver, ReceiverDraft, ReceiverDriver, StoreEvents, StoredCredential } from '../../src/main/core/types.ts'
-import { Discovery, parseAddress } from '../../src/main/discovery/index.ts'
+import type { LanAddress, PinnedReceiver, ReceiverDraft, ReceiverDriver, StoreEvents, StoredCredential } from '../../src/main/core/types.ts'
+import { Discovery, otherNetworkHint, parseAddress } from '../../src/main/discovery/index.ts'
 import type { DiscoveryOptions } from '../../src/main/discovery/index.ts'
 import { DROP_AFTER_MS, Registry, WEB_DROP_AFTER_MS } from '../../src/main/discovery/registry.ts'
 
@@ -30,13 +30,13 @@ class FakeStore extends Emitter<StoreEvents> {
   }
 }
 
-function setup(drivers: Array<Partial<ReceiverDriver>>, options: Partial<DiscoveryOptions> = {}, store = new FakeStore()) {
+function setup(drivers: Array<Partial<ReceiverDriver>>, options: Partial<DiscoveryOptions> = {}, store = new FakeStore(), lan: LanAddress[] = []) {
   const bus = new AppCommandBus(nullLogger, () => store.settings)
   let invalidations = 0
   const discovery = new Discovery({
     log: nullLogger, store, bus,
     state: { provide() {}, invalidate: () => void invalidations++ },
-    net: { on: () => () => {}, addresses: () => [] }, // no interfaces: no sockets in unit tests
+    net: { on: () => () => {}, addresses: () => lan }, // none by default: no sockets in unit tests
     drivers: { all: () => drivers },
   } as never, { sweepMs: 10, probeTimeoutMs: 40, dropAfterMs: 20, resolveHost: async () => ['10.0.0.2'], ...options })
   return { discovery, registry: discovery.registry, store, bus, invalidations: () => invalidations }
@@ -189,6 +189,22 @@ test('connect by address: helpful errors', async () => {
   assert.equal(parseAddress('http://192.168.1.4:8008/path'), '192.168.1.4')
   assert.equal(parseAddress('[fe80::1]:80'), 'fe80::1')
   assert.equal(parseAddress('Living-Room.local.'), 'living-room.local')
+})
+
+test('connect by address: says when the address is on none of our networks', async () => {
+  const wifi = { address: '172.16.30.105', netmask: '255.255.240.0', iface: 'Wi-Fi', virtual: false }
+  const vm = { address: '192.168.69.1', netmask: '255.255.255.0', iface: 'VMnet8', virtual: true }
+  const hint = otherNetworkHint('192.168.7.228', [wifi, vm])
+  assert.match(hint ?? '', /at 192\.168\.7\.228\. That address is not on the network this PC is connected to \(Wi-Fi, 172\.16\.16\.0\/20\)/)
+  // On one of our networks (virtual ones too), or no network known: the usual message.
+  assert.equal(otherNetworkHint('172.16.20.9', [wifi, vm]), null)
+  assert.equal(otherNetworkHint('192.168.69.7', [wifi, vm]), null)
+  assert.equal(otherNetworkHint('192.168.7.228', [vm]), null)
+  assert.equal(otherNetworkHint('192.168.7.228', []), null)
+
+  const { discovery } = setup([{ family: 'cast', probe: async () => [] }], {}, undefined, [wifi])
+  await assert.rejects(discovery.addByAddress('192.168.7.228'), (e: FarscreenError) => e.code === 'unreachable' && /another network/.test(e.message))
+  await assert.rejects(discovery.addByAddress('172.16.20.9'), (e: FarscreenError) => /No supported receiver answered at 172\.16\.20\.9/.test(e.message))
 })
 
 test('stop during a sweep ends it at once; late description fetches are ignored', async () => {
