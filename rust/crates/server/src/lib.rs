@@ -27,4 +27,5 @@ mod tests;
 
 pub use hub::{HubLimits, SocketHub};
 pub use pages::{Asset, Assets, FolderAssets, StaticAssets, etag_of};
+pub use remote::{PairingInfo, RemoteDeps, RemoteService};
 pub use server::{FIRST_PORT, HttpLimits, HttpServer, PORT_ATTEMPTS, ServerDeps, ServerOptions};
