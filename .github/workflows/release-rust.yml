@@ -1,0 +1,191 @@
+# Builds the Rust version and its installer (ARCHITECTURE.md section 7.3). Pushing a tag such as
+# v0.2.0-alpha.1 publishes it: a draft gets the installer, its blockmap and latest.yml, and only
+# then is published, so a release is never visible without its latest.yml.
+# Opt-in builds (v0.1.0-rust.N) become pre-releases that are never "Latest"; every other tag is a
+# full release shown as Latest, as release.yml did for the Electron version.
+# Run it by hand (Actions, Release (Rust), Run workflow) to build without publishing.
+name: Release (Rust)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-gnu
+  CARGO_TERM_COLOR: never
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # release.yml (Electron) also runs on v* tags and would put its own installer and latest.yml
+      # into the same release. Only one of the two may publish a tag.
+      - name: Check that release.yml no longer publishes tags
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if grep -Eq '^\s*tags:' .github/workflows/release.yml 2>/dev/null; then
+            echo "release.yml still runs on tags: remove its tag trigger (or the file) before a Rust release" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Versions
+        id: version
+        run: |
+          node scripts/release-rust.mjs version | tee versions.txt
+          version=$(sed -n 's/^version=//p' versions.txt)
+          channel=$(sed -n 's/^channel=//p' versions.txt)
+          pkg=$(sed -n 's/^package=//p' versions.txt)
+          if [ "$pkg" != "$version" ]; then
+            echo "package.json ($pkg) and rust/Cargo.toml ($version) differ" >&2
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then exit 1; fi
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: TypeScript tests
+        run: npm test
+
+      # The pages of the panel and the phone remote, which the Rust release build embeds.
+      - name: Build pages
+        run: npm run build
+
+      - name: Rust toolchain, MinGW and cmake
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
+          if [ -d /c/mingw64/bin ]; then echo "C:\\mingw64\\bin" >> "$GITHUB_PATH"; export PATH="/c/mingw64/bin:$PATH"; fi
+          rustc --version
+          cargo --version
+          gcc --version | head -n 1
+          cmake --version | head -n 1
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: rust-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: cargo fmt
+        working-directory: rust
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+      - name: Release build
+        working-directory: rust
+        env:
+          FARSCREEN_RELEASE: '1'
+        run: cargo build --release --locked -p farscreen-app
+
+      - name: Release script tests
+        run: node --test rust/installer/tests
+
+      - name: Third-party notices are up to date
+        run: node scripts/release-rust.mjs notices --check
+
+      # Stages the exe, checks its DLL imports, builds the installer with electron-builder and
+      # checks installer, blockmap, latest.yml and the NSIS defines. Hand-started runs are dry runs.
+      - name: Installer
+        run: |
+          dry=""
+          [ "${GITHUB_REF_TYPE}" = "tag" ] || dry="--dry-run"
+          node scripts/release-rust.mjs build --exe rust/target/release/Farscreen.exe \
+            --out out/release-rust --logs out/release-rust-logs --publish never $dry
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-rust
+          path: |
+            out/release-rust/*
+            out/release-rust-logs/*
+          if-no-files-found: error
+
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CHANNEL: ${{ steps.version.outputs.channel }}
+        run: |
+          tag="v$VERSION"
+          if [ "$CHANNEL" = "rust" ]; then flags="--prerelease --latest=false"; else flags="--latest"; fi
+          gh release create "$tag" --draft --verify-tag --title "Farscreen $VERSION" --generate-notes $flags
+          gh release upload "$tag" out/release-rust/Farscreen-Setup-$VERSION.exe \
+            out/release-rust/Farscreen-Setup-$VERSION.exe.blockmap out/release-rust/latest.yml
+          gh release edit "$tag" --draft=false $flags
+
+      # Ask GitHub what was published: not a draft, pre-release only for opt-in builds, "Latest"
+      # exactly when wanted, and the three files with the sizes built here.
+      - name: Check what was published
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          CHANNEL: ${{ steps.version.outputs.channel }}
+        run: |
+          tag="v$VERSION"
+          gh release view "$tag" --json isDraft,isPrerelease,assets > release.json
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          node -e '
+            const fs = require("fs")
+            const r = JSON.parse(fs.readFileSync("release.json", "utf8"))
+            const [tag, channel, latest] = process.argv.slice(1)
+            const optIn = channel === "rust"
+            const problems = []
+            if (r.isDraft) problems.push("still a draft")
+            if (r.isPrerelease !== optIn) problems.push(`pre-release is ${r.isPrerelease}`)
+            if ((latest === tag) === optIn) problems.push(`Latest is ${latest}`)
+            const v = tag.slice(1)
+            for (const name of [`Farscreen-Setup-${v}.exe`, `Farscreen-Setup-${v}.exe.blockmap`, "latest.yml"]) {
+              const asset = r.assets.find(a => a.name === name)
+              const local = fs.statSync(`out/release-rust/${name}`).size
+              if (!asset) problems.push(`${name} missing`)
+              else if (asset.size !== local) problems.push(`${name} has ${asset.size} bytes, built ${local}`)
+            }
+            if (r.assets.length !== 3) problems.push(`${r.assets.length} files instead of 3`)
+            if (problems.length) { console.error(problems.join("\n")); process.exit(1) }
+            console.log(`${tag}: published, pre-release ${r.isPrerelease}, Latest ${latest}`)
+          ' "$tag" "$CHANNEL" "$latest"
+
+      # Section 7.1: the Electron versions read only the newest entries of releases.atom; when
+      # opt-in builds push the last alpha out, they report "No published versions on GitHub".
+      - name: Electron versions still find a release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: node scripts/release-rust.mjs check-feed "https://github.com/$GITHUB_REPOSITORY/releases.atom"

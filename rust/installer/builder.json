@@ -1,0 +1,41 @@
+{
+  "appId": "app.farscreen.desktop",
+  "productName": "Farscreen",
+  "copyright": "Farscreen contributors, GPL-3.0-or-later",
+  "electronVersion": "45.8.1",
+  "npmRebuild": false,
+  "nodeGypRebuild": false,
+  "directories": {
+    "output": "out"
+  },
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "icon": "icon.ico",
+    "executableName": "Farscreen",
+    "signAndEditExecutable": false
+  },
+  "nsis": {
+    "oneClick": true,
+    "perMachine": false,
+    "artifactName": "Farscreen-Setup-${version}.exe",
+    "shortcutName": "Farscreen",
+    "uninstallDisplayName": "Farscreen",
+    "deleteAppDataOnUninstall": false,
+    "packElevateHelper": false
+  },
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "tomtomat0",
+      "repo": "farscreen",
+      "releaseType": "release"
+    }
+  ]
+}
