@@ -1,3 +1,129 @@
 //! Pipelines, sources, thumbnails and previews.
+//!
+//! [`Engine`] is the [`EngineClient`] of the app: every pipeline is a handle on the core thread
+//! that sends messages to one control thread, which owns everything of video, rtc and codec and
+//! is the only place where they are opened, changed and dropped. Pictures and sound go from the
+//! media threads to their writers without touching the core thread. [`Sources`] lists screens
+//! and windows with thumbnails.
 
 #![deny(clippy::await_holding_refcell_ref)]
+
+mod backend;
+mod client;
+mod clock;
+mod control;
+mod convert;
+mod player;
+mod sources;
+mod thumbs;
+
+#[cfg(test)]
+mod tests;
+
+use std::ops::RangeInclusive;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use farscreen_core::{
+    EngineCapabilities, EngineClient, Events, Opened, Pipeline, PipelineEvent, PipelineSpec,
+    PreviewReady, Result, Task,
+};
+
+pub use sources::{List, Sources};
+pub use thumbs::{Grab, grab};
+
+use backend::RealBackend;
+use client::Client;
+
+/// How the engine is set up.
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    /// Where rtc's `LocalMute` keeps its marker (3.2, rule 10). Without it, `mute_local` is
+    /// ignored. Tests pass None: the real switch belongs to whoever sits at the computer.
+    pub mute_marker: Option<PathBuf>,
+    /// Offer the addresses of this computer's networks to WebRTC viewers, besides 127.0.0.1.
+    /// Tests turn it off, because Windows asks about the firewall otherwise.
+    pub rtc_network: bool,
+    /// Local ports for WebRTC; None lets Windows choose.
+    pub rtc_ports: Option<RangeInclusive<u16>>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            mute_marker: None,
+            rtc_network: true,
+            rtc_ports: None,
+        }
+    }
+}
+
+/// The engine of the app. Starts its control thread on first use; dropping it ends that thread
+/// without waiting.
+pub struct Engine {
+    client: Client<RealBackend>,
+}
+
+impl Engine {
+    /// Must be called on the core thread, inside its runtime.
+    pub fn new(options: EngineOptions) -> Rc<Self> {
+        let options = Arc::new(options);
+        let probe = Arc::new(probe);
+        let client = Client::new(move |post| RealBackend::new(post, options), probe);
+        Rc::new(Self { client })
+    }
+}
+
+/// What this computer can do: looking for encoders takes about a second the first time.
+fn probe() -> EngineCapabilities {
+    let video = match farscreen_video::VideoEngine::encoders(None) {
+        Ok(encoders) => !encoders.is_empty(),
+        Err(err) => {
+            tracing::warn!(%err, "no H.264 encoder was found");
+            false
+        }
+    };
+    // Process loopback exists from Windows 10 2004 on, the device's loopback always: sound can
+    // be taken wherever there is a sound device, and its absence shows when a pipeline starts.
+    EngineCapabilities {
+        video,
+        system_audio: true,
+    }
+}
+
+impl EngineClient for Engine {
+    fn capabilities(&self) -> Task<EngineCapabilities> {
+        self.client.capabilities()
+    }
+
+    fn known_capabilities(&self) -> Option<EngineCapabilities> {
+        self.client.known_capabilities()
+    }
+
+    fn start(&self, spec: PipelineSpec) -> Task<Result<Opened<dyn Pipeline, PipelineEvent>>> {
+        self.client.start(spec)
+    }
+
+    fn set_preview_sources(&self, sources: &[String], every: Duration, max_width: u32) {
+        self.client.set_preview_sources(sources, every, max_width);
+    }
+
+    fn preview(&self, source_id: &str) -> Option<(Bytes, u64)> {
+        self.client.preview(source_id)
+    }
+
+    fn previews(&self) -> &Events<PreviewReady> {
+        self.client.previews()
+    }
+
+    fn stop_all(&self) -> Task<()> {
+        self.client.stop_all()
+    }
+
+    fn allow_start(&self) {
+        self.client.allow_start();
+    }
+}
