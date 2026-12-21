@@ -8,7 +8,7 @@ import { isValidShortcut } from '../../src/main/shell/settings.ts'
 import { DEFAULT_SETTINGS } from '../../src/shared/model.ts'
 import type { AppState, MediaItem, PlaybackStatus, Receiver, Session } from '../../src/shared/model.ts'
 import {
-  acceleratorFrom, addressParts, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, fitFor, formatSize,
+  acceleratorFrom, addressParts, bluetoothNote, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, fitFor, formatSize,
   formatTime, groupReceivers, playOnDrop, positionAt, shortcutLabel, showReachable, sourcePhrase, specOf, targetPhrase,
 } from '../../src/ui/logic.ts'
 import { specOf as remoteSpecOf } from '../../src/web/remote/logic.ts'
@@ -104,6 +104,19 @@ test('what a receiver can take', () => {
   assert.deepEqual(fitFor(locked, { kind: 'audio' }, queue), { ok: false, note: 'Only accepts Apple devices' })
   assert.equal(describeReceiver(locked, fitFor(locked, null, queue), null), 'Google Cast · Only accepts Apple devices')
   assert.match(describeReceiver(receiver('p', { auth: 'pin' }), { ok: true }, { kind: 'audio' }), /Asks for a code$/)
+})
+
+test('receivers only Bluetooth heard of say so, and Bluetooth being off is mentioned while AirPlay is on', () => {
+  const atv = receiver('ATV228-01', { family: 'airplay', model: 'AppleTV3,2', source: 'bluetooth' })
+  assert.equal(describeReceiver(atv, { ok: true }, { kind: 'audio' }), 'AppleTV3,2 · Found over Bluetooth')
+  assert.equal(describeReceiver({ ...atv, auth: 'pin' }, { ok: true }, null), 'AppleTV3,2 · Asks for a code · Found over Bluetooth')
+  // Found by mDNS or added by address as well: the label goes.
+  for (const source of ['mdns', 'manual'] as const) assert.doesNotMatch(describeReceiver({ ...atv, source }, { ok: true }, null), /Bluetooth/)
+  assert.equal(describeReceiver({ ...atv, online: false }, { ok: true }, null), 'Not reachable right now')
+  const base = emptyAppState()
+  assert.match(bluetoothNote({ ...base, bluetooth: 'off' }) ?? '', /^Bluetooth is off, so Apple TVs on other networks nearby can't be found\.$/)
+  assert.equal(bluetoothNote({ ...base, bluetooth: 'off', settings: { ...base.settings, enableAirplay: false } }), null)
+  for (const bluetooth of ['on', 'none', undefined] as const) assert.equal(bluetoothNote({ ...base, bluetooth }), null)
 })
 
 test('receivers are grouped and connected ones listed first', () => {

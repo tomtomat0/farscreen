@@ -1,6 +1,6 @@
 [package]
 name = "farscreen-discovery"
-description = "mDNS, SSDP, the receiver registry and pinned receivers"
+description = "mDNS, SSDP, Bluetooth LE, the receiver registry and pinned receivers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,17 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
+
+# Listen-only Bluetooth LE (passive advertisement watcher) and the radio's state, read-only.
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Devices_Bluetooth",
+  "Devices_Bluetooth_Advertisement",
+  "Devices_Radios",
+  "Foundation",
+  "Foundation_Collections",
+  "Storage_Streams",
+] }
 
 [dev-dependencies]
 farscreen-core = { workspace = true, features = ["testing"] }

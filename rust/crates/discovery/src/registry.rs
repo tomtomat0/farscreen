@@ -236,6 +236,14 @@ impl ReceiverRegistry for Registry {
         let now = self.deps.clock.now_ms();
         let mut entries = self.entries.borrow_mut();
         let pinned = entries.pinned.contains(&draft.id).then_some(true);
+        // Bluetooth is the weakest witness: it never replaces a source that keeps the receiver
+        // online, and a receiver added by address stays one.
+        let source = match entries.receivers.get(&draft.id) {
+            _ if source != DiscoverySource::Bluetooth => source,
+            _ if pinned.is_some() => DiscoverySource::Manual,
+            Some(old) if old.online => old.source,
+            _ => source,
+        };
         let next = Receiver {
             id: draft.id,
             family: draft.family,
@@ -449,6 +457,36 @@ mod tests {
         reg.dispose();
         sleep(30).await;
         assert!(reg.get("a").is_some());
+    }
+
+    #[tokio::test(flavor = "local", start_paused = true)]
+    async fn bluetooth_never_downgrades_a_receiver_and_every_other_source_upgrades_it() {
+        let (reg, _store) = registry(DROP_AFTER);
+        let source = |id: &str| reg.get(id).map(|r| r.source);
+        reg.upsert(draft("a"), DiscoverySource::Mdns);
+        reg.upsert(draft("a"), DiscoverySource::Bluetooth);
+        assert_eq!(source("a"), Some(DiscoverySource::Mdns));
+        // Gone from mDNS but still heard over Bluetooth.
+        reg.mark_offline("a");
+        reg.upsert(draft("a"), DiscoverySource::Bluetooth);
+        assert_eq!(source("a"), Some(DiscoverySource::Bluetooth));
+        for other in [
+            DiscoverySource::Ssdp,
+            DiscoverySource::Mdns,
+            DiscoverySource::Manual,
+        ] {
+            reg.upsert(draft("a"), other);
+            assert_eq!(source("a"), Some(other));
+            reg.upsert(draft("a"), DiscoverySource::Bluetooth);
+            assert_eq!(source("a"), Some(other));
+        }
+        // Added by address: stays so, also while offline.
+        reg.upsert(draft("p"), DiscoverySource::Bluetooth);
+        reg.set_pinned("p", true);
+        reg.mark_offline("p");
+        reg.upsert(draft("p"), DiscoverySource::Bluetooth);
+        assert_eq!(source("p"), Some(DiscoverySource::Manual));
+        reg.dispose();
     }
 
     #[tokio::test(flavor = "local", start_paused = true)]

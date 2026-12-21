@@ -1,23 +1,28 @@
-//! Finds receivers: wires mDNS, SSDP, typed addresses and the family settings to the registry.
+//! Finds receivers: wires mDNS, SSDP, Bluetooth, typed addresses and the family settings to the
+//! registry.
 //!
 //! Everything with a life (sockets, record cache, SSDP devices, sweeps) belongs to one task with a
 //! mailbox. The registry and the store are services of their own; pins and typed addresses are
 //! applied to them directly, without an `await` between reading and writing.
 
 use crate::address::parse_address;
+use crate::bluetooth::{
+    BleEvent, BleSink, BluetoothSource, MAX_PROBES, Next, RadioSink, Targets, default_source,
+    may_probe,
+};
 use crate::dns::{DnsQuestion, kind, split_name};
 use crate::mdns_cache::{CacheEvent, MdnsCache};
 use crate::registry::{Registry, family_enabled};
 use crate::sockets::{Deliver, Packet, SocketOptions, Sockets};
 use crate::ssdp::{SsdpKind, SsdpMessage, usn_device};
 use farscreen_core::{
-    BaseDeps, Drivers, Event, EventSender, EventStream, LanAddress, MdnsService, NetworkInfo,
-    ReceiverDraft, ReceiverDriver, ReceiverRegistry, Result, SettingsChanged, SsdpDevice, Task,
-    events, spawn_logged, within,
+    BaseDeps, Drivers, Event, EventSender, EventStream, LanAddress, Lease, MdnsService,
+    NetworkInfo, ReceiverDraft, ReceiverDriver, ReceiverRegistry, Result, SettingsChanged,
+    SsdpDevice, Task, events, spawn_logged, within,
 };
 use farscreen_model::{
-    Command, CommandType, DiscoverySource, ErrorCode, FarscreenError, Receiver, ReceiverFamily,
-    SettingsKey,
+    BluetoothState, Command, CommandType, DiscoverySource, ErrorCode, FarscreenError, Receiver,
+    ReceiverFamily, SettingsKey,
 };
 use farscreen_net::address::same_subnet;
 use futures_util::stream::FuturesUnordered;
@@ -29,7 +34,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
@@ -49,6 +54,9 @@ pub struct DiscoveryOptions {
     pub sockets: SocketOptions,
     /// Host names of typed addresses. Called with a limit of `probe_timeout`.
     pub resolve_host: ResolveHost,
+    /// Listens for AirPlay receivers over Bluetooth LE while AirPlay is enabled and the radio is
+    /// on. `None` turns that off (tests, development copies); the release profile has it on.
+    pub bluetooth: Option<Rc<dyn BluetoothSource>>,
 }
 
 impl Default for DiscoveryOptions {
@@ -59,6 +67,7 @@ impl Default for DiscoveryOptions {
             interval: Duration::from_secs(60),
             sockets: SocketOptions::default(),
             resolve_host: Rc::new(|host| Box::pin(lookup(host))),
+            bluetooth: default_source(),
         }
     }
 }
@@ -99,6 +108,15 @@ const MAX_SSDP_DEVICES: usize = 300;
 const MAX_SSDP_FETCHES: usize = 6;
 /// Adapters come and go in bursts (docking, VPN, resume from sleep).
 const NET_SETTLE: Duration = Duration::from_millis(500);
+/// Bluetooth listens in windows, not all the time. An Apple TV announces itself about 0.7 times a
+/// second (measured: 20 of them for 45 s), so a window of t seconds misses one with a chance of
+/// e^(-0.7 t): 10 s, 0.1 %; 6 s, 1.5 %. A sweep (start, rescan, network change) listens 10 s, and
+/// every background interval 6 s, a tenth of the time, so the tray costs little battery. A
+/// receiver goes offline only when several background windows in a row missed it.
+pub(crate) const BT_SWEEP_WINDOW: Duration = Duration::from_secs(10);
+pub(crate) const BT_BACKGROUND_WINDOW: Duration = Duration::from_secs(6);
+/// Adverts waiting for the owner task; more are dropped by the callback.
+const BT_QUEUE: usize = 64;
 const FAMILY_KEYS: [SettingsKey; 3] = [
     SettingsKey::EnableCast,
     SettingsKey::EnableDlna,
@@ -109,6 +127,8 @@ struct Ctx {
     deps: DiscoveryDeps,
     options: DiscoveryOptions,
     scanning: Cell<bool>,
+    /// The radio, while discovery runs with a Bluetooth source and has heard of it.
+    bluetooth: Cell<Option<BluetoothState>>,
 }
 
 impl Ctx {
@@ -133,6 +153,15 @@ impl Ctx {
         if self.scanning.replace(scanning) != scanning {
             self.deps.base.state.invalidate();
         }
+    }
+
+    /// True when it changed.
+    fn set_bluetooth(&self, state: Option<BluetoothState>) -> bool {
+        let changed = self.bluetooth.replace(state) != state;
+        if changed {
+            self.deps.base.state.invalidate();
+        }
+        changed
     }
 
     fn restore_pins(&self) {
@@ -308,6 +337,7 @@ impl Discovery {
             deps,
             options,
             scanning: Cell::new(false),
+            bluetooth: Cell::new(None),
         });
         let me = Rc::new(Self {
             ctx: ctx.clone(),
@@ -325,6 +355,10 @@ impl Discovery {
         base.state.provide("scanning", {
             let ctx = Rc::downgrade(&ctx);
             move |state| state.scanning = ctx.upgrade().is_some_and(|c| c.scanning.get())
+        });
+        base.state.provide("bluetooth", {
+            let ctx = Rc::downgrade(&ctx);
+            move |state| state.bluetooth = ctx.upgrade().and_then(|c| c.bluetooth.get())
         });
         let weak = Rc::downgrade(&me);
         let types = [
@@ -406,6 +440,8 @@ impl Discovery {
         };
         running.stop.cancel();
         self.ctx.set_scanning(false);
+        // Nobody watches the radio any more.
+        self.ctx.set_bluetooth(None);
         let ctx = self.ctx.clone();
         Box::pin(async move {
             let _ = running.ended.await;
@@ -446,8 +482,10 @@ impl Discovery {
             let registry = ctx.registry();
             let mut receivers = Vec::new();
             for draft in drafts {
-                // Keep the live source when discovery already tracks this receiver.
-                let known = registry.get(&draft.id).filter(|r| r.online);
+                // Keep the live source when discovery already tracks this receiver. Bluetooth
+                // alone does not count: the receiver was added by address now.
+                let known = (registry.get(&draft.id))
+                    .filter(|r| r.online && r.source != DiscoverySource::Bluetooth);
                 let source = known.map_or(DiscoverySource::Manual, |r| r.source);
                 let id = draft.id.clone();
                 registry.upsert(draft, source);
@@ -491,6 +529,15 @@ impl Discovery {
     #[cfg(test)]
     pub(crate) fn inject(&self, message: Msg) -> bool {
         self.send(message)
+    }
+}
+
+impl Drop for Discovery {
+    /// Dropped without [`stop`](Discovery::stop): the task ends anyway, so no scanner, radio
+    /// watch or probe outlives the handle.
+    fn drop(&mut self) {
+        // Dropping the stop task cancels at once; nobody is left to await it.
+        drop(self.stop());
     }
 }
 
@@ -545,6 +592,41 @@ struct Sweep {
     waiters: Vec<oneshot::Sender<()>>,
 }
 
+/// The radio's state, as the Bluetooth source reports it.
+struct RadioWatch {
+    _lease: Lease,
+    states: watch::Receiver<Option<BluetoothState>>,
+}
+
+/// A Bluetooth scan window. Dropping it stops and drops the scanner first, then the queue.
+struct Scan {
+    _lease: Lease,
+    events: mpsc::Receiver<BleEvent>,
+    until: Instant,
+}
+
+struct BtProbed {
+    address: Ipv4Addr,
+    drafts: Vec<ReceiverDraft>,
+}
+
+/// The next advert of the open window; `None` when the source ended the scan.
+async fn next_advert(scan: &mut Option<Scan>) -> Option<BleEvent> {
+    match scan {
+        Some(scan) => scan.events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The radio's new state; `None` when the source let go of the radio.
+async fn next_radio(radio: &mut Option<RadioWatch>) -> Option<Option<BluetoothState>> {
+    let Some(radio) = radio else {
+        return std::future::pending().await;
+    };
+    radio.states.changed().await.ok()?;
+    Some(*radio.states.borrow_and_update())
+}
+
 struct Owner {
     ctx: Rc<Ctx>,
     deliver: Deliver,
@@ -569,6 +651,16 @@ struct Owner {
     sweep: Option<Sweep>,
     /// Checks of pinned addresses, with the serial of their sweep.
     checks: FuturesUnordered<Task<Option<u64>>>,
+    radio: Option<RadioWatch>,
+    scan: Option<Scan>,
+    /// Addresses heard over Bluetooth, and the limits on probing them.
+    targets: Targets,
+    bt_queue: VecDeque<Ipv4Addr>,
+    bt_probes: FuturesUnordered<Task<BtProbed>>,
+    /// The local addresses that Bluetooth's probe results hold for, sorted.
+    bt_net: Vec<Ipv4Addr>,
+    /// "Bluetooth is unavailable" was logged since it last worked.
+    bt_quiet: bool,
 }
 
 impl Owner {
@@ -597,6 +689,13 @@ impl Owner {
             fetches: FuturesUnordered::new(),
             sweep: None,
             checks: FuturesUnordered::new(),
+            radio: None,
+            scan: None,
+            targets: Targets::default(),
+            bt_queue: VecDeque::new(),
+            bt_probes: FuturesUnordered::new(),
+            bt_net: Vec::new(),
+            bt_quiet: false,
         }
     }
 
@@ -612,6 +711,8 @@ impl Owner {
         if stop.is_cancelled() {
             return;
         }
+        self.watch_radio();
+        self.bt_net_changed();
         self.apply_types();
         self.open_sockets(true);
         self.start_sweep(None);
@@ -629,7 +730,15 @@ impl Owner {
                 Some(_) = net.recv() => self.net_settle = Some(Instant::now() + NET_SETTLE),
                 Some(done) = self.fetches.next(), if !self.fetches.is_empty() => self.fetched(done),
                 Some(sweep) = self.checks.next(), if !self.checks.is_empty() => self.checked(sweep),
+                // Before adverts, so that a flood of them cannot hold the end of a window, a
+                // radio change or a finished probe back. Those are few: at most MAX_PROBES
+                // probes run, and radio states are coalesced.
                 () = sleep_until(wake) => self.on_timers(),
+                state = next_radio(&mut self.radio) => self.on_radio(state),
+                Some(done) = self.bt_probes.next(), if !self.bt_probes.is_empty() => {
+                    self.bt_probed(done);
+                }
+                event = next_advert(&mut self.scan) => self.on_advert(event),
             }
         }
     }
@@ -650,6 +759,7 @@ impl Owner {
             self.search_again_at,
             self.net_settle,
             sweep.map(|s| s.until),
+            self.scan.as_ref().map(|s| s.until),
         ]
         .into_iter()
         .flatten()
@@ -703,6 +813,10 @@ impl Owner {
             if self.open_sockets(false) {
                 self.start_sweep(None);
             }
+            self.bt_net_changed();
+        }
+        if self.scan.as_ref().is_some_and(|s| s.until <= now) {
+            self.end_scan();
         }
         if self.background_at <= now {
             self.background_at = now + self.ctx.options.interval;
@@ -797,6 +911,9 @@ impl Owner {
 
     fn apply_families(&mut self) {
         let ctx = self.ctx.clone();
+        if !ctx.enabled(ReceiverFamily::Airplay) {
+            self.bt_clear();
+        }
         // Owners first: withdrawn services must not mark receivers offline that a session uses.
         self.mdns_owners
             .retain(|_, (_, family)| ctx.enabled(*family));
@@ -815,6 +932,8 @@ impl Owner {
     // ---- sweeps ---------------------------------------------------------------------------------
 
     fn start_sweep(&mut self, waiter: Option<oneshot::Sender<()>>) {
+        // Also when a sweep runs already: AirPlay may just have been switched on.
+        self.bt_window(BT_SWEEP_WINDOW);
         if let Some(sweep) = &mut self.sweep {
             sweep.waiters.extend(waiter);
             return;
@@ -872,6 +991,13 @@ impl Owner {
         self.search();
         let check = check_pinned(self.ctx.clone());
         self.checks.push(Box::pin(check.map(|()| None)));
+        // A radio that was missing or could not be read may be there now (a dongle, a late
+        // driver, resume from sleep).
+        if self.radio.is_none() {
+            self.watch_radio();
+        }
+        self.bt_age();
+        self.bt_window(BT_BACKGROUND_WINDOW);
     }
 
     // ---- mDNS -----------------------------------------------------------------------------------
@@ -1118,5 +1244,255 @@ impl Owner {
         if let Some(draft) = &entry.draft {
             self.ctx.registry().mark_offline(&draft.id);
         }
+    }
+
+    // ---- Bluetooth ------------------------------------------------------------------------------
+
+    fn watch_radio(&mut self) {
+        let Some(source) = self.ctx.options.bluetooth.clone() else {
+            return;
+        };
+        let (sink, states) = RadioSink::channel();
+        let lease = source.watch_radio(sink);
+        self.radio = Some(RadioWatch {
+            _lease: lease,
+            states,
+        });
+    }
+
+    fn on_radio(&mut self, state: Option<Option<BluetoothState>>) {
+        let Some(state) = state else {
+            // The source let go of the radio: keep the last state until the next background
+            // round looks again.
+            self.radio = None;
+            return;
+        };
+        if !self.ctx.set_bluetooth(state) {
+            return;
+        }
+        if state == Some(BluetoothState::On) {
+            self.bt_quiet = false;
+            self.bt_window(BT_SWEEP_WINDOW);
+        } else {
+            self.end_scan();
+        }
+    }
+
+    /// Listens over Bluetooth for `length`, or keeps an open window open that long. Only with a
+    /// source, with AirPlay enabled and the radio on.
+    fn bt_window(&mut self, length: Duration) {
+        let Some(source) = self.ctx.options.bluetooth.clone() else {
+            return;
+        };
+        let on = self.ctx.bluetooth.get() == Some(BluetoothState::On);
+        if !on || !self.ctx.enabled(ReceiverFamily::Airplay) {
+            return;
+        }
+        let until = Instant::now() + length;
+        if let Some(scan) = &mut self.scan {
+            scan.until = scan.until.max(until);
+            return;
+        }
+        let (sink, events) = BleSink::channel(BT_QUEUE);
+        let lease = source.scan(sink);
+        self.targets.new_window();
+        self.scan = Some(Scan {
+            _lease: lease,
+            events,
+            until,
+        });
+    }
+
+    /// Stops and drops the scanner; adverts still queued are dropped with it.
+    fn end_scan(&mut self) {
+        self.scan = None;
+    }
+
+    /// Forgets everything heard over Bluetooth and cancels its probes.
+    fn bt_clear(&mut self) {
+        self.end_scan();
+        self.targets = Targets::default();
+        self.bt_queue.clear();
+        self.bt_probes = FuturesUnordered::new();
+    }
+
+    fn on_advert(&mut self, event: Option<BleEvent>) {
+        let (address, _rssi) = match event {
+            Some(BleEvent::Target { address, rssi }) => (address, rssi),
+            Some(BleEvent::Unavailable) => {
+                // Bluetooth is off, missing or busy: nothing for the user to see.
+                if !self.bt_quiet {
+                    tracing::debug!(
+                        "bluetooth: cannot listen now; trying again at the next window"
+                    );
+                    self.bt_quiet = true;
+                }
+                self.end_scan();
+                return;
+            }
+            // The source ended the scan by itself.
+            None => {
+                self.end_scan();
+                return;
+            }
+        };
+        self.bt_quiet = false;
+        // Anyone nearby can announce any address.
+        if !may_probe(address, &self.ctx.deps.net.addresses()) {
+            return;
+        }
+        let now = Instant::now();
+        match self.targets.heard(address, now) {
+            // Checked here too, so that the window gets the probe back at once.
+            Next::Probe if self.known_elsewhere(address) => self.targets.skipped(address, now),
+            Next::Probe => {
+                self.bt_queue.push_back(address);
+                self.bt_pump();
+            }
+            Next::Seen(draft) => self.bt_found(&draft, false),
+            Next::Nothing => {}
+        }
+    }
+
+    /// Whether an AirPlay receiver at the address is online through another source already.
+    fn known_elsewhere(&self, address: Ipv4Addr) -> bool {
+        let host = address.to_string();
+        self.ctx.registry().list().iter().any(|r| {
+            r.online
+                && r.family == ReceiverFamily::Airplay
+                && r.host == host
+                && r.source != DiscoverySource::Bluetooth
+        })
+    }
+
+    /// Probes queued addresses with the AirPlay driver only: a read-only look that shows nothing
+    /// on the TV.
+    fn bt_pump(&mut self) {
+        while self.bt_probes.len() < MAX_PROBES {
+            let Some(address) = self.bt_queue.pop_front() else {
+                return;
+            };
+            if self.known_elsewhere(address) {
+                self.targets.skipped(address, Instant::now());
+                continue;
+            }
+            let driver = self.ctx.deps.drivers.airplay.clone();
+            let limit = self.ctx.options.probe_timeout;
+            let task = catch_unwind(AssertUnwindSafe(|| driver.probe(address.to_string())));
+            self.bt_probes.push(Box::pin(async move {
+                let broke =
+                    || tracing::error!("airplay: the driver broke while it looked at {address}");
+                let drafts = match task {
+                    Ok(task) => {
+                        let caught = AssertUnwindSafe(task).catch_unwind();
+                        // Dropping a probe that takes too long cancels it.
+                        match tokio::time::timeout(limit, caught).await {
+                            Ok(Ok(Ok(drafts))) => drafts,
+                            Ok(Ok(Err(error))) => {
+                                tracing::debug!("airplay: nothing at {address}: {error}");
+                                Vec::new()
+                            }
+                            Ok(Err(_)) => {
+                                broke();
+                                Vec::new()
+                            }
+                            Err(_) => Vec::new(),
+                        }
+                    }
+                    Err(_) => {
+                        broke();
+                        Vec::new()
+                    }
+                };
+                BtProbed { address, drafts }
+            }));
+        }
+    }
+
+    fn bt_probed(&mut self, done: BtProbed) {
+        let quiet = self.bt_quiet_after();
+        let (found, lost) = (self.targets).probed(done.address, done.drafts, Instant::now(), quiet);
+        if let Some(id) = lost {
+            // Still heard, but no longer reachable from here (another network, say).
+            self.bt_offline(&id);
+        }
+        if let Some(draft) = found {
+            self.bt_found(&draft, true);
+        }
+        self.bt_pump();
+    }
+
+    /// Marks a receiver offline that only Bluetooth keeps online. False when it is not ours.
+    fn bt_offline(&self, id: &str) -> bool {
+        let registry = self.ctx.registry();
+        let ours = registry.get(id);
+        if !ours.is_some_and(|r| r.online && r.source == DiscoverySource::Bluetooth) {
+            return false;
+        }
+        // While a session runs, its own connection is the better witness.
+        if !registry.is_in_use(id) {
+            registry.mark_offline(id);
+        }
+        true
+    }
+
+    /// Receivers on routed networks become reachable or not with the local addresses, which
+    /// the socket code may not look at (it can be off).
+    fn bt_net_changed(&mut self) {
+        let mut key: Vec<Ipv4Addr> = self
+            .ctx
+            .deps
+            .net
+            .addresses()
+            .iter()
+            .map(|a| a.address)
+            .collect();
+        key.sort();
+        if self.bt_net == key {
+            return;
+        }
+        self.bt_net = key;
+        self.targets.network_changed(Instant::now());
+        self.bt_window(BT_SWEEP_WINDOW);
+    }
+
+    /// How long a receiver known only over Bluetooth may stay silent before it goes offline.
+    fn bt_quiet_after(&self) -> Duration {
+        self.ctx.options.interval.mul_f64(MISSED_INTERVALS)
+    }
+
+    /// A receiver heard over Bluetooth is there. `fresh`: straight from a probe, with any news.
+    fn bt_found(&self, draft: &ReceiverDraft, fresh: bool) {
+        let registry = self.ctx.registry();
+        let (now, quiet) = (Instant::now(), self.bt_quiet_after());
+        // The address it is listed at keeps it while that address is heard and answers, so a
+        // machine that answers as this receiver cannot take it over. Otherwise it moved.
+        let held = |host: &str| {
+            let address = host.parse::<Ipv4Addr>().ok();
+            address.is_some_and(|a| self.targets.holds(a, &draft.id, now, quiet))
+        };
+        match registry.get(&draft.id).filter(|r| r.online) {
+            // Another source keeps it online and knows more (mDNS merges several services).
+            Some(r) if r.source != DiscoverySource::Bluetooth => registry.touch(&r.id),
+            Some(r) if r.host != draft.host && held(&r.host) => registry.touch(&r.id),
+            // Only an advert came: say it is still there.
+            Some(r) if r.host == draft.host && !fresh => registry.touch(&r.id),
+            _ => {
+                registry.upsert(draft.clone(), DiscoverySource::Bluetooth);
+                self.ctx.save_pinned(&draft.id);
+            }
+        }
+    }
+
+    /// Receivers known only over Bluetooth go offline when their adverts stop, like silent SSDP
+    /// devices; the registry drops them a little later.
+    fn bt_age(&mut self) {
+        let quiet = self.bt_quiet_after();
+        let mut targets = std::mem::take(&mut self.targets);
+        // A receiver in use stays online, and so does its address.
+        targets.age(Instant::now(), quiet, |id| {
+            self.bt_offline(id) && self.ctx.registry().is_in_use(id)
+        });
+        self.targets = targets;
     }
 }

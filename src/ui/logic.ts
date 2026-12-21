@@ -140,10 +140,17 @@ export function describeReceiver(receiver: Receiver, fit: Fit, source: SourceSpe
   // Needing a code matters more than the delay, and the line is short.
   if (!receiver.paired && receiver.auth === 'pin') parts.push('Asks for a code')
   else if (!receiver.paired && receiver.auth === 'password') parts.push('Asks for a password')
-  else if (parts.length === 1 && fit.ok && source?.kind !== 'media') {
+  else if (parts.length === 1 && fit.ok && source?.kind !== 'media' && receiver.source !== 'bluetooth') {
     parts.push(receiver.capabilities.liveLatency === 'realtime' ? 'No noticeable delay' : 'A few seconds behind')
   }
+  // Only Bluetooth knows it, so it may vanish when this computer moves away; mDNS or an address replaces the label.
+  if (receiver.source === 'bluetooth') parts.push('Found over Bluetooth')
   return parts.join(' · ')
+}
+
+/** Said under the device list while Bluetooth, which finds Apple TVs on other networks, is off. */
+export function bluetoothNote(state: Pick<AppState, 'bluetooth' | 'settings'>): string | null {
+  return state.bluetooth === 'off' && state.settings.enableAirplay ? "Bluetooth is off, so Apple TVs on other networks nearby can't be found." : null
 }
 
 export interface ReceiverGroup {

@@ -1,7 +1,7 @@
 /**
  * Stand-in for the main process, so the windows can be opened in an ordinary browser:
  *   node scripts/build.mjs --dev, serve dist/ui, open index.html?window=panel&scene=sending
- * Scenes: idle, sending, media, files, empty, prompt, trouble. Add theme=dark or window=settings.
+ * Scenes: idle, sending, media, files, empty, prompt, trouble (also: Bluetooth is off). Add theme=dark or window=settings.
  * Only functions are exported and nothing runs on import, so production builds drop this file.
  */
 import type { Command, CommandResult } from '../shared/commands.ts'
@@ -28,6 +28,11 @@ function receivers(): Receiver[] {
     receiver({ id: 'cast:nest', family: 'cast', name: 'Kitchen speaker', kind: 'speaker', model: 'Google Nest Mini', capabilities: caps(audioOnly) }),
     receiver({ id: 'airplay:pod', family: 'airplay', name: 'HomePod', kind: 'speaker', auth: 'unsupported', note: 'Only accepts Apple devices', capabilities: caps(audioOnly) }),
     receiver({ id: 'dlna:office', family: 'dlna', name: 'Office projector', kind: 'tv', host: '192.168.1.77', online: false, pinned: true, source: 'manual', capabilities: caps(everything) }),
+    // An Apple TV on a routed network that only Bluetooth heard of.
+    receiver({
+      id: 'airplay:atv228', family: 'airplay', name: 'ATV228-01', kind: 'tv', host: '192.168.7.228', port: 7000, model: 'AppleTV3,2', source: 'bluetooth',
+      capabilities: caps({ ...everything, liveLatency: 'realtime' }),
+    }),
   ]
 }
 
@@ -85,6 +90,7 @@ function initialState(scene: string, theme: string | null): AppState {
     authPrompt: null,
     remotes: 0,
     scanning: false,
+    bluetooth: 'on',
     panelPinned: false,
     update: { status: 'idle', checkedAt: Date.now() },
   }
@@ -110,6 +116,7 @@ function initialState(scene: string, theme: string | null): AppState {
       state.sessions = [session('airplay:atv', { state: 'connecting' })]
       break
     case 'trouble':
+      state.bluetooth = 'off'
       state.server.firewallBlocked = true
       state.tools = { ffmpegPath: null, ffmpegVersion: null, ffprobePath: null }
       state.notices = [{ id: 'n1', level: 'warning', text: 'Another app already uses Ctrl+Shift+F. Pick a different shortcut to open Farscreen in Settings.', at: now }]

@@ -53,7 +53,8 @@ export interface ReceiverCapabilities {
  */
 export type ReceiverAuth = 'none' | 'password' | 'pin' | 'unsupported'
 
-export type DiscoverySource = 'mdns' | 'ssdp' | 'manual' | 'web'
+/** bluetooth: heard only over Bluetooth LE (an Apple TV that announces its address there). */
+export type DiscoverySource = 'mdns' | 'ssdp' | 'manual' | 'web' | 'bluetooth'
 
 export interface Receiver {
   /** Stable id: `${family}:${device unique id}`. */
@@ -401,6 +402,9 @@ export interface AuthPrompt {
   error?: string
 }
 
+/** The Bluetooth radio of this computer. none: there is no Bluetooth radio. */
+export type BluetoothState = 'on' | 'off' | 'none'
+
 export interface AppState {
   appVersion: string
   platform: 'win32' | 'darwin' | 'linux'
@@ -420,6 +424,8 @@ export interface AppState {
   remotes: number
   /** True while a discovery sweep is running. */
   scanning: boolean
+  /** The Bluetooth radio, which finds Apple TVs on other networks nearby. Absent when not watched. */
+  bluetooth?: BluetoothState
   /** The tray panel stays open when it loses focus. */
   panelPinned?: boolean
   /** Updates from GitHub releases. Absent in older states and test fixtures. */

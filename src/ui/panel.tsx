@@ -6,7 +6,8 @@ import type { JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import type { Receiver, Session } from '../shared/model.ts'
 import {
-  describeReceiver, describeSession, effectiveSource, findCapture, fitFor, groupReceivers, isSending, playOnDrop, sourcePhrase, targetPhrase,
+  bluetoothNote, describeReceiver, describeSession, effectiveSource, findCapture, fitFor, groupReceivers, isSending, playOnDrop, sourcePhrase,
+  targetPhrase,
 } from './logic.ts'
 import { Player, QueueSheet } from './media.tsx'
 import { FirewallWarning, UpdateReady, Icon, IconButton, Mark, receiverIcon, Slider, Thumb, useApp } from './parts.tsx'
@@ -23,6 +24,7 @@ export function Panel(): JSX.Element {
   const sending = isSending(state.sessions)
   const source = effectiveSource(state)
   const target = targetPhrase(lists)
+  const bluetooth = bluetoothNote(state)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -92,6 +94,7 @@ export function Panel(): JSX.Element {
                 </p>
               </div>
             )}
+            {bluetooth && <p class="muted list-note">{bluetooth}</p>}
           </main>
 
           <footer class="foot">

@@ -91,6 +91,7 @@ fn string_unions_have_the_same_values() {
             };
         }
         let rust = values! {
+            "BluetoothState": BluetoothState,
             "CommandOrigin": CommandOrigin,
             "CommandType": CommandType,
             "DiscoverySource": DiscoverySource,

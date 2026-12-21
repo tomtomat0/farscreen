@@ -60,6 +60,7 @@ pub fn empty_state(version: &str) -> AppState {
         auth_prompt: None,
         remotes: 0,
         scanning: false,
+        bluetooth: None,
         panel_pinned: None,
         update: None,
     }

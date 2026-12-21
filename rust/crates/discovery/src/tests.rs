@@ -124,6 +124,8 @@ fn quick_options() -> DiscoveryOptions {
             ..SocketOptions::default()
         },
         resolve_host: Rc::new(|_| Box::pin(ready(Ok(vec![IpAddr::from([10, 0, 0, 2])])))),
+        // Tests never touch the real radio.
+        bluetooth: None,
         ..DiscoveryOptions::default()
     }
 }
@@ -786,4 +788,649 @@ async fn finds_receivers_with_mdns_and_ssdp_on_loopback_sockets_only() {
     t.discovery.stop().await;
     mdns_task.abort();
     ssdp_task.abort();
+}
+
+// ---- Bluetooth --------------------------------------------------------------------------------------
+
+use crate::bluetooth::fake::FakeBluetooth;
+use crate::bluetooth::{BleEvent, MAX_PROBES, MAX_PROBES_PER_WINDOW, PROBE_GAP};
+use crate::discovery::{BT_BACKGROUND_WINDOW, BT_SWEEP_WINDOW};
+use farscreen_model::{BluetoothState, DiscoverySource};
+
+const ATV: [u8; 4] = [192, 168, 7, 228];
+const ATV_ID: &str = "airplay:192.168.7.228";
+const INTERVAL: Duration = Duration::from_secs(60);
+
+/// What the drivers were asked.
+#[derive(Default)]
+struct Probes {
+    airplay: RefCell<Vec<String>>,
+    others: Cell<usize>,
+    busy: Cell<usize>,
+    most: Cell<usize>,
+}
+
+/// Counts a probe while it runs, also when it is dropped.
+struct Busy(Rc<Probes>);
+
+impl Busy {
+    fn new(probes: &Rc<Probes>) -> Self {
+        probes.busy.set(probes.busy.get() + 1);
+        probes.most.set(probes.most.get().max(probes.busy.get()));
+        Self(probes.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.set(self.0.busy.get() - 1);
+    }
+}
+
+/// An AirPlay driver that finds a TV named after the address it is asked about, after `wait`,
+/// and Cast and DLNA drivers that only count.
+fn bt_drivers(wait: Duration) -> (Vec<TestDriver>, Rc<Probes>) {
+    let probes = Rc::new(Probes::default());
+    let mut airplay = TestDriver::new(ReceiverFamily::Airplay);
+    airplay.probe = Some(Box::new({
+        let probes = probes.clone();
+        move |host| {
+            probes.airplay.borrow_mut().push(host.clone());
+            let busy = Busy::new(&probes);
+            let found = ReceiverDraft {
+                name: format!("ATV {host}"),
+                host: host.clone(),
+                ..receiver_draft(&format!("airplay:{host}"), ReceiverFamily::Airplay)
+            };
+            Box::pin(async move {
+                tokio::time::sleep(wait).await;
+                drop(busy);
+                Ok(vec![found])
+            })
+        }
+    }));
+    let mut drivers = vec![airplay];
+    for family in [ReceiverFamily::Cast, ReceiverFamily::Dlna] {
+        let mut driver = TestDriver::new(family);
+        let probes = probes.clone();
+        driver.probe = Some(Box::new(move |_| {
+            probes.others.set(probes.others.get() + 1);
+            Box::pin(ready(Ok(Vec::new())))
+        }));
+        drivers.push(driver);
+    }
+    (drivers, probes)
+}
+
+fn bt_setup(drivers: Vec<TestDriver>, net: Rc<FakeNet>) -> (Setup, Rc<FakeBluetooth>) {
+    let bluetooth = FakeBluetooth::new();
+    let options = DiscoveryOptions {
+        interval: INTERVAL,
+        bluetooth: Some(bluetooth.clone()),
+        ..quick_options()
+    };
+    (setup_with(drivers, options, None, net), bluetooth)
+}
+
+fn source(registry: &Registry, id: &str) -> Option<DiscoverySource> {
+    registry.get(id).map(|r| r.source)
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn apple_tvs_heard_over_bluetooth_are_probed_by_airplay_listed_and_aged() {
+    let (drivers, probes) = bt_drivers(Duration::ZERO);
+    let (t, bt) = bt_setup(drivers, FakeNet::new());
+    let state = t.deps.state.clone();
+    let t0 = Instant::now();
+    t.discovery.start();
+    settle().await;
+    assert_eq!(bt.watching.get(), 1);
+    assert_eq!(bt.started(), 0, "no scan before the radio is known");
+    assert_eq!(state.snapshot().bluetooth, None);
+    bt.set_radio(BluetoothState::On);
+    settle().await;
+    assert_eq!(state.snapshot().bluetooth, Some(BluetoothState::On));
+    assert_eq!(bt.active.get(), 1, "a window opens at once");
+    for _ in 0..5 {
+        assert!(bt.hear(ATV));
+    }
+    settle().await;
+    let tv = t.registry.get(ATV_ID).unwrap();
+    assert!(tv.online);
+    assert_eq!(tv.source, DiscoverySource::Bluetooth);
+    assert_eq!(*probes.airplay.borrow(), ["192.168.7.228"]);
+    assert_eq!(probes.others.get(), 0, "only the AirPlay driver probes");
+    assert_eq!(state.snapshot().receivers.len(), 1);
+    assert_eq!(tv.pinned, None, "nothing is pinned");
+
+    // The window ends; the background opens a short one every interval.
+    tokio::time::sleep(BT_SWEEP_WINDOW).await;
+    assert_eq!(bt.active.get(), 0, "the scanner is dropped between windows");
+    for k in 1..=6 {
+        tokio::time::sleep_until(t0 + INTERVAL * k + Duration::from_millis(5)).await;
+        assert_eq!(bt.active.get(), 1, "window {k}");
+        assert!(bt.hear(ATV));
+        settle().await;
+        tokio::time::sleep(BT_BACKGROUND_WINDOW).await;
+        assert_eq!(bt.active.get(), 0);
+        assert_eq!(online(&t.registry, ATV_ID), Some(true));
+    }
+    assert_eq!(bt.started(), 7);
+    let later = t.registry.get(ATV_ID).unwrap();
+    assert!(later.last_seen > tv.last_seen, "adverts keep it fresh");
+    // Six minutes of adverts: probed again once the gap was over, never more often.
+    assert!(PROBE_GAP < INTERVAL * 6);
+    assert_eq!(probes.airplay.borrow().len(), 2);
+
+    // Silence: offline after a few intervals, then gone like any other receiver.
+    tokio::time::sleep(INTERVAL * 3).await;
+    assert_eq!(
+        online(&t.registry, ATV_ID),
+        Some(true),
+        "a few missed windows are fine"
+    );
+    tokio::time::sleep(INTERVAL * 2).await;
+    assert_eq!(t.registry.get(ATV_ID), None);
+    t.discovery.stop().await;
+}
+
+/// Hundreds of addresses, good and bad, given time to pass the queue of 64.
+async fn flood(bt: &FakeBluetooth) {
+    let bad = [
+        [172, 16, 30, 105],
+        [224, 0, 0, 251],
+        [100, 64, 0, 1],
+        [169, 254, 0, 9],
+    ];
+    for n in 0..=255u8 {
+        for address in [[10, 1, n / 16, n % 16 + 1], [8, 8, 8, n], [127, 0, 0, n]] {
+            assert!(bt.hear(address));
+        }
+        assert!(bt.hear(bad[usize::from(n % 4)]));
+        if n % 8 == 0 {
+            settle().await;
+        }
+    }
+    settle().await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_flood_of_fake_adverts_cannot_make_farscreen_spray_requests() {
+    let (drivers, probes) = bt_drivers(Duration::from_millis(20));
+    let net = FakeNet::new();
+    net.set(vec![farscreen_core::testing::lan_address(
+        [172, 16, 30, 105],
+        20,
+    )]);
+    let (t, bt) = bt_setup(drivers, net);
+    t.discovery.start();
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    for _ in 0..2 {
+        flood(&bt).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = probes.airplay.borrow().clone();
+    assert_eq!(asked.len(), MAX_PROBES_PER_WINDOW, "{asked:?}");
+    assert!(asked.iter().all(|a| a.starts_with("10.1.")), "{asked:?}");
+    assert_eq!(probes.most.get(), MAX_PROBES);
+    // The next window: the same addresses are not asked again, only those still in line.
+    tokio::time::sleep(INTERVAL).await;
+    for _ in 0..2 {
+        flood(&bt).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let asked = probes.airplay.borrow().clone();
+    assert_eq!(asked.len(), 2 * MAX_PROBES_PER_WINDOW);
+    let distinct: std::collections::BTreeSet<_> = asked.iter().collect();
+    assert_eq!(distinct.len(), asked.len(), "each address once per gap");
+    assert_eq!(probes.others.get(), 0);
+    t.discovery.stop().await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn bluetooth_finds_what_mdns_does_not_and_never_takes_the_label_from_other_sources() {
+    let (mut drivers, probes) = bt_drivers(Duration::ZERO);
+    let airplay = &mut drivers[0];
+    airplay.mdns = &["_airplay._tcp.local"];
+    airplay.from_mdns = Some(Box::new(|s, _| {
+        let host = s.addresses.first()?.to_string();
+        let id = format!("airplay:{host}");
+        Some(ReceiverDraft {
+            host,
+            ..receiver_draft(&id, ReceiverFamily::Airplay)
+        })
+    }));
+    let (t, bt) = bt_setup(drivers, FakeNet::new());
+    t.discovery.start();
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    let service = MdnsService {
+        kind: "_airplay._tcp.local".into(),
+        name: "ATV228-01".into(),
+        host: "atv.local".into(),
+        addresses: vec![IpAddr::from(ATV)],
+        port: 7000,
+        txt: BTreeMap::new(),
+    };
+    t.discovery.inject(Msg::Cache(CacheEvent::Up(service)));
+    settle().await;
+    bt.hear(ATV);
+    settle().await;
+    assert!(probes.airplay.borrow().is_empty(), "mDNS lists it already");
+    assert_eq!(source(&t.registry, ATV_ID), Some(DiscoverySource::Mdns));
+
+    // mDNS loses it; Bluetooth takes over in the next window.
+    let (kind, name) = ("_airplay._tcp.local".to_owned(), "ATV228-01".to_owned());
+    t.discovery
+        .inject(Msg::Cache(CacheEvent::Down { kind, name }));
+    settle().await;
+    assert_eq!(online(&t.registry, ATV_ID), Some(false));
+    tokio::time::sleep(INTERVAL).await;
+    bt.hear(ATV);
+    settle().await;
+    assert_eq!(probes.airplay.borrow().len(), 1);
+    assert_eq!(online(&t.registry, ATV_ID), Some(true));
+    assert_eq!(
+        source(&t.registry, ATV_ID),
+        Some(DiscoverySource::Bluetooth)
+    );
+
+    // Another source finds it: the Bluetooth label goes and stays gone.
+    let service = MdnsService {
+        kind: "_airplay._tcp.local".into(),
+        name: "ATV228-01".into(),
+        host: "atv.local".into(),
+        addresses: vec![IpAddr::from(ATV)],
+        port: 7000,
+        txt: BTreeMap::from([("x".to_owned(), "1".to_owned())]),
+    };
+    t.discovery.inject(Msg::Cache(CacheEvent::Up(service)));
+    settle().await;
+    assert_eq!(source(&t.registry, ATV_ID), Some(DiscoverySource::Mdns));
+    tokio::time::sleep(PROBE_GAP).await;
+    bt.hear(ATV);
+    settle().await;
+    assert_eq!(source(&t.registry, ATV_ID), Some(DiscoverySource::Mdns));
+
+    // Added by address: it is the user's now.
+    tokio::time::sleep(INTERVAL).await;
+    bt.hear([192, 168, 7, 229]);
+    settle().await;
+    let other = "airplay:192.168.7.229";
+    assert_eq!(source(&t.registry, other), Some(DiscoverySource::Bluetooth));
+    let added = t.discovery.add_by_address("192.168.7.229".into()).await;
+    assert_eq!(added.unwrap().len(), 1);
+    let pinned = t.registry.get(other).unwrap();
+    assert_eq!(pinned.source, DiscoverySource::Manual);
+    assert_eq!(pinned.pinned, Some(true));
+    t.discovery.stop().await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn no_scan_without_airplay_or_with_bluetooth_off_and_unavailable_is_quiet() {
+    let (drivers, _probes) = bt_drivers(Duration::ZERO);
+    let (t, bt) = bt_setup(drivers, FakeNet::new());
+    let state = t.deps.state.clone();
+    t.store.change(|s| s.enable_airplay = false);
+    t.discovery.start();
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    t.discovery.rescan().await;
+    assert_eq!(bt.started(), 0, "AirPlay is off");
+    t.store.change(|s| s.enable_airplay = true);
+    settle().await;
+    assert_eq!(bt.active.get(), 1, "switched on: a window opens");
+    bt.hear(ATV);
+    settle().await;
+    assert_eq!(online(&t.registry, ATV_ID), Some(true));
+    t.store.change(|s| s.enable_airplay = false);
+    settle().await;
+    assert_eq!(bt.active.get(), 0, "switched off mid-window");
+    assert_eq!(t.registry.get(ATV_ID), None);
+    assert!(!bt.hear(ATV), "the scan is gone");
+    t.store.change(|s| s.enable_airplay = true);
+    settle().await;
+    assert_eq!(bt.active.get(), 1);
+
+    // Unavailable: the window ends without a word to the user; the next one tries again.
+    let started = bt.started();
+    assert!(bt.send(BleEvent::Unavailable));
+    settle().await;
+    assert_eq!(bt.active.get(), 0);
+    assert!(t.deps.notices.list().is_empty());
+    tokio::time::sleep(INTERVAL).await;
+    assert_eq!(bt.started(), started + 1, "tried again");
+    tokio::time::sleep(BT_BACKGROUND_WINDOW).await;
+
+    // Off: shown in the state, no scans until it is on again, and then one at once.
+    bt.set_radio(BluetoothState::Off);
+    settle().await;
+    assert_eq!(state.snapshot().bluetooth, Some(BluetoothState::Off));
+    let started = bt.started();
+    t.discovery.rescan().await;
+    tokio::time::sleep(INTERVAL).await;
+    assert_eq!(bt.started(), started);
+    bt.set_radio(BluetoothState::On);
+    settle().await;
+    assert_eq!(bt.active.get(), 1);
+    bt.set_radio(BluetoothState::Off);
+    settle().await;
+    assert_eq!(bt.active.get(), 0, "turned off mid-window");
+    bt.set_radio(BluetoothState::None);
+    settle().await;
+    assert_eq!(state.snapshot().bluetooth, Some(BluetoothState::None));
+    t.discovery.rescan().await;
+    assert_eq!(bt.started(), started + 1);
+    assert!(t.deps.notices.list().is_empty());
+    t.discovery.stop().await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn stop_mid_scan_drops_the_scanner_and_the_radio_and_ignores_late_adverts() {
+    let answers = Answers::default();
+    let held = answers.hold();
+    let mut airplay = TestDriver::new(ReceiverFamily::Airplay);
+    airplay.probe = Some(Box::new(move |host| {
+        let answers = answers.clone();
+        Box::pin(async move {
+            answers.next().await?;
+            let id = format!("airplay:{host}");
+            Ok(vec![ReceiverDraft {
+                host,
+                ..receiver_draft(&id, ReceiverFamily::Airplay)
+            }])
+        })
+    }));
+    let options = DiscoveryOptions {
+        probe_timeout: Duration::from_secs(30),
+        ..quick_options()
+    };
+    let bt = FakeBluetooth::new();
+    let options = DiscoveryOptions {
+        bluetooth: Some(bt.clone()),
+        ..options
+    };
+    let t = setup_with(vec![airplay], options, None, FakeNet::new());
+    t.discovery.start();
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    bt.hear(ATV);
+    settle().await;
+    assert_eq!(bt.active.get(), 1);
+    t.discovery.stop().await;
+    assert_eq!(bt.active.get(), 0, "the scanner is dropped");
+    assert_eq!(bt.watching.get(), 0, "the radio is let go");
+    assert!(held.is_cancelled(), "the probe was dropped");
+    held.release();
+    assert!(!bt.hear(ATV), "late adverts reach nobody");
+    settle().await;
+    assert!(t.registry.list().is_empty());
+    assert_eq!(t.deps.state.snapshot().bluetooth, None);
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_tv_heard_but_out_of_reach_goes_offline_and_another_network_is_tried_at_once() {
+    let reachable = Rc::new(Cell::new(true));
+    let asked = Rc::new(Cell::new(0));
+    let mut airplay = TestDriver::new(ReceiverFamily::Airplay);
+    airplay.probe = Some(Box::new({
+        let (reachable, asked) = (reachable.clone(), asked.clone());
+        move |host| {
+            asked.set(asked.get() + 1);
+            let draft = ReceiverDraft {
+                host: host.clone(),
+                ..receiver_draft(&format!("airplay:{host}"), ReceiverFamily::Airplay)
+            };
+            let found = if reachable.get() {
+                vec![draft]
+            } else {
+                Vec::new()
+            };
+            Box::pin(ready(Ok(found)))
+        }
+    }));
+    let net = FakeNet::new();
+    let (t, bt) = bt_setup(vec![airplay], net.clone());
+    let t0 = Instant::now();
+    t.discovery.start();
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    bt.hear(ATV);
+    settle().await;
+    assert_eq!(online(&t.registry, ATV_ID), Some(true));
+
+    // Still heard, no longer answering: offline once the gap allows a new probe.
+    reachable.set(false);
+    for k in 1..=5 {
+        tokio::time::sleep_until(t0 + INTERVAL * k + Duration::from_millis(5)).await;
+        assert!(bt.hear(ATV));
+        settle().await;
+        let expected = if INTERVAL * k < PROBE_GAP {
+            Some(true)
+        } else {
+            Some(false)
+        };
+        assert_eq!(online(&t.registry, ATV_ID), expected, "window {k}");
+    }
+    assert_eq!(asked.get(), 2);
+    tokio::time::sleep(INTERVAL).await;
+    bt.hear(ATV);
+    settle().await;
+    assert_eq!(
+        t.registry.get(ATV_ID),
+        None,
+        "dropped like any offline receiver"
+    );
+
+    // This computer joins the network the TV is reachable from: asked again at the next advert.
+    // Between windows, so that only the network change can open one.
+    tokio::time::sleep(BT_BACKGROUND_WINDOW).await;
+    assert_eq!(bt.active.get(), 0, "between windows");
+    let started = bt.started();
+    reachable.set(true);
+    net.set(vec![farscreen_core::testing::lan_address(
+        [172, 16, 30, 105],
+        20,
+    )]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(bt.active.get(), 1, "a window opens for the new network");
+    assert_eq!(bt.started(), started + 1);
+    assert!(bt.hear(ATV));
+    settle().await;
+    assert_eq!(asked.get(), 3);
+    assert_eq!(online(&t.registry, ATV_ID), Some(true));
+    t.discovery.stop().await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn dropping_discovery_without_stop_ends_scanning_and_lets_go_of_the_radio() {
+    let (drivers, probes) = bt_drivers(Duration::ZERO);
+    let (t, bt) = bt_setup(drivers, FakeNet::new());
+    t.discovery.start();
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    assert_eq!((bt.active.get(), bt.watching.get()), (1, 1));
+    drop(t.discovery);
+    settle().await;
+    assert_eq!(bt.active.get(), 0, "the scanner is dropped");
+    assert_eq!(bt.watching.get(), 0, "the radio is let go");
+    tokio::time::sleep(INTERVAL * 2).await;
+    assert_eq!(bt.started(), 1, "no more windows");
+    assert!(probes.airplay.borrow().is_empty());
+}
+
+/// An AirPlay driver as in [`bt_drivers`] that also lists what mDNS announces, by address.
+fn bt_drivers_with_mdns() -> (Vec<TestDriver>, Rc<Probes>) {
+    let (mut drivers, probes) = bt_drivers(Duration::ZERO);
+    let airplay = &mut drivers[0];
+    airplay.mdns = &["_airplay._tcp.local"];
+    airplay.from_mdns = Some(Box::new(|s, _| {
+        let host = s.addresses.first()?.to_string();
+        let id = format!("airplay:{host}");
+        Some(ReceiverDraft {
+            host,
+            ..receiver_draft(&id, ReceiverFamily::Airplay)
+        })
+    }));
+    (drivers, probes)
+}
+
+fn airplay_service(name: &str, address: [u8; 4]) -> MdnsService {
+    MdnsService {
+        kind: "_airplay._tcp.local".into(),
+        name: name.into(),
+        host: format!("{name}.local"),
+        addresses: vec![IpAddr::from(address)],
+        port: 7000,
+        txt: BTreeMap::new(),
+    }
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn receivers_that_mdns_lists_do_not_use_up_the_probes_of_a_window() {
+    let (drivers, probes) = bt_drivers_with_mdns();
+    let (t, bt) = bt_setup(drivers, FakeNet::new());
+    t.discovery.start();
+    settle().await;
+    let busy = MAX_PROBES_PER_WINDOW as u8 + 8;
+    for n in 1..=busy {
+        let service = airplay_service(&format!("mac{n}"), [192, 168, 8, n]);
+        t.discovery.inject(Msg::Cache(CacheEvent::Up(service)));
+    }
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    // A busy network: every Mac that mDNS lists also announces itself over Bluetooth.
+    for n in 1..=busy {
+        assert!(bt.hear([192, 168, 8, n]));
+    }
+    assert!(bt.hear(ATV));
+    settle().await;
+    assert_eq!(*probes.airplay.borrow(), ["192.168.7.228"]);
+    assert_eq!(online(&t.registry, ATV_ID), Some(true));
+    t.discovery.stop().await;
+}
+
+/// An AirPlay driver where every address answers as the same Apple TV.
+fn one_tv_driver() -> (TestDriver, Rc<RefCell<Vec<String>>>) {
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let mut airplay = TestDriver::new(ReceiverFamily::Airplay);
+    airplay.probe = Some(Box::new({
+        let asked = asked.clone();
+        move |host| {
+            asked.borrow_mut().push(host.clone());
+            let draft = ReceiverDraft {
+                host,
+                ..receiver_draft("airplay:atv", ReceiverFamily::Airplay)
+            };
+            Box::pin(ready(Ok(vec![draft])))
+        }
+    }));
+    (airplay, asked)
+}
+
+fn host(registry: &Registry, id: &str) -> Option<String> {
+    registry.get(id).map(|r| r.host)
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_tv_that_moves_to_another_address_stays_online_and_follows_it() {
+    let (airplay, _asked) = one_tv_driver();
+    let (t, bt) = bt_setup(vec![airplay], FakeNet::new());
+    let t0 = Instant::now();
+    t.discovery.start();
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    assert!(bt.hear(ATV));
+    settle().await;
+    assert_eq!(
+        host(&t.registry, "airplay:atv").as_deref(),
+        Some("192.168.7.228")
+    );
+    // A new lease: only the new address is heard from now on.
+    let mut events = t.registry.events().subscribe();
+    for k in 1..=8 {
+        tokio::time::sleep_until(t0 + INTERVAL * k + Duration::from_millis(5)).await;
+        assert_eq!(online(&t.registry, "airplay:atv"), Some(true), "window {k}");
+        assert!(bt.hear([192, 168, 7, 230]));
+        settle().await;
+        assert_eq!(online(&t.registry, "airplay:atv"), Some(true), "window {k}");
+    }
+    assert_eq!(
+        host(&t.registry, "airplay:atv").as_deref(),
+        Some("192.168.7.230")
+    );
+    let mut offline = 0;
+    while let Some(event) = events.try_recv() {
+        offline += usize::from(matches!(event, farscreen_core::RegistryEvent::Offline(_)));
+    }
+    assert_eq!(offline, 0, "no flicker");
+    t.discovery.stop().await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn another_address_answering_as_a_tv_that_is_still_heard_does_not_take_it_over() {
+    let (airplay, asked) = one_tv_driver();
+    let (t, bt) = bt_setup(vec![airplay], FakeNet::new());
+    let t0 = Instant::now();
+    t.discovery.start();
+    settle().await;
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    assert!(bt.hear(ATV));
+    settle().await;
+    let laptop = [10, 20, 0, 5];
+    for k in 1..=7 {
+        tokio::time::sleep_until(t0 + INTERVAL * k + Duration::from_millis(5)).await;
+        assert!(bt.hear(laptop));
+        settle().await;
+        assert!(bt.hear(ATV));
+        settle().await;
+        let now = host(&t.registry, "airplay:atv");
+        assert_eq!(now.as_deref(), Some("192.168.7.228"), "window {k}");
+    }
+    assert!(
+        asked.borrow().iter().any(|a| a == "10.20.0.5"),
+        "it was asked"
+    );
+    t.discovery.stop().await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_radio_that_was_missing_or_unreadable_is_looked_for_again() {
+    let (drivers, _probes) = bt_drivers(Duration::ZERO);
+    let (t, bt) = bt_setup(drivers, FakeNet::new());
+    let state = t.deps.state.clone();
+    t.discovery.start();
+    settle().await;
+    // No radio at start: reported, and then the source lets go.
+    assert!(bt.set_radio(BluetoothState::None));
+    bt.release_radio();
+    settle().await;
+    assert_eq!(state.snapshot().bluetooth, Some(BluetoothState::None));
+    assert_eq!(bt.watching.get(), 0);
+    // A dongle is plugged in later: found at the next background round.
+    tokio::time::sleep(INTERVAL).await;
+    assert_eq!(bt.watching.get(), 1, "looked for again");
+    assert_eq!(
+        state.snapshot().bluetooth,
+        Some(BluetoothState::None),
+        "kept meanwhile"
+    );
+    assert!(bt.set_radio(BluetoothState::On));
+    settle().await;
+    assert_eq!(state.snapshot().bluetooth, Some(BluetoothState::On));
+    assert_eq!(bt.active.get(), 1, "a window opens at once");
+    // A radio that is watched is not looked for again.
+    tokio::time::sleep(INTERVAL * 2).await;
+    assert_eq!(bt.watching.get(), 1);
+    t.discovery.stop().await;
 }

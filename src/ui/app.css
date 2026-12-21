@@ -173,6 +173,7 @@ h1.phrase { margin-bottom: 8px; }
 
 .receiver-group h3, .sheet h3 { font-size: 12px; font-weight: 600; color: var(--muted); }
 .receiver-group h3 { padding: 6px 0 2px var(--rail); }
+.list-note { padding: 8px 0 2px var(--rail); font-size: 12px; text-wrap: pretty; }
 .receiver { display: flex; align-items: center; border-radius: 10px; }
 .receiver:hover { background: var(--hover); }
 .row { display: flex; align-items: center; flex: 1; min-width: 0; min-height: 46px; padding: 4px 12px 4px 0; border: 0; border-radius: 10px; background: none; }

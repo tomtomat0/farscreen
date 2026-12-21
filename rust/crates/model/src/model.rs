@@ -83,6 +83,8 @@ string_enum! {
         Ssdp = "ssdp",
         Manual = "manual",
         Web = "web",
+        /// Heard only over Bluetooth LE: an Apple TV that announces its address there.
+        Bluetooth = "bluetooth",
     }
 }
 
@@ -523,11 +525,25 @@ pub struct AppState {
     pub remotes: u32,
     /// A discovery sweep is running.
     pub scanning: bool,
+    /// The Bluetooth radio, which finds Apple TVs on other networks nearby. `None`: not watched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bluetooth: Option<BluetoothState>,
     /// The tray panel stays open when it loses focus.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub panel_pinned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateInfo>,
+}
+
+string_enum! {
+    /// The Bluetooth radio of this computer, as Windows reports it.
+    pub enum BluetoothState {
+        On = "on",
+        /// Switched off, also by flight mode.
+        Off = "off",
+        /// This computer has no Bluetooth radio.
+        None = "none",
+    }
 }
 
 string_enum! {
