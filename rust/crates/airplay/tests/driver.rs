@@ -1605,8 +1605,8 @@ async fn dropping_an_airplay2_connection_closes_its_session_and_sockets() {
 
 #[tokio::test(flavor = "local")]
 async fn a_failed_mirroring_attempt_offers_hls_for_a_while() {
-    // Package 12 fills in mirroring::open; the bookkeeping around it is here already. The stub
-    // refuses, which counts as a failure on that receiver.
+    // This mock has no mirroring data port: the attempt fails, which counts against the receiver.
+    // tests/mirror.rs covers a working session and a refusal by a mirroring receiver.
     let mock = Mock::start(MockOptions {
         variant: Variant::Atv,
         transient: true,
@@ -1635,7 +1635,7 @@ async fn a_failed_mirroring_attempt_offers_hls_for_a_while() {
         fps: 30,
         max_video_kbps: 8000,
     };
-    rejects(conn.open_mirror(want, true), ErrorCode::Unsupported).await;
+    rejects(conn.open_mirror(want, true), ErrorCode::Rejected).await;
     assert_eq!(
         driver.live_formats(&r, both)[0],
         hls(LiveContainer::MpegTs, true, true)
