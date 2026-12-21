@@ -9,19 +9,25 @@
 //! hyper wants the socket of a connection with upgrades to be `Send`, so the state shared with the
 //! request handler is in `Arc` atomics, the one exception to the `Rc` rule.
 //!
+//! A live answer ends with the connection, so a reader that stopped reading would keep it for ever:
+//! hyper polls the body, which streams ends for such a reader, only when it can write. Writes of a
+//! live connection that make no progress for a while therefore end it with an error.
+//!
 //! Vectored writes stay on (hyper's default): the head is the first slice of such a write, and
 //! the correction is written by itself before it. A 512 MB file went at 540 to 700 MB/s this way
 //! against 250 to 280 MB/s from the TypeScript server, both to Windows' curl over loopback.
 
 use futures_util::task::AtomicWaker;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::time::Sleep;
 
 const OLD: &[u8] = b"HTTP/1.0 ";
 
@@ -33,6 +39,8 @@ pub struct Shared {
     /// Flushes that hyper asked for. hyper only flushes the socket when its own buffer is empty.
     flushes: AtomicU64,
     flushed: AtomicWaker,
+    /// The connection carries a live answer, which ends with it.
+    live: AtomicBool,
 }
 
 impl Shared {
@@ -55,6 +63,11 @@ impl Shared {
         })
         .await;
         self.patch.store(true, Ordering::Release);
+    }
+
+    /// From now on writes that make no progress for the stall limit end the connection.
+    pub fn mark_live(&self) {
+        self.live.store(true, Ordering::Release);
     }
 }
 
@@ -110,18 +123,50 @@ pub struct Socket {
     shared: Arc<Shared>,
     /// Bytes of the corrected first line that are still to be written.
     head: Option<([u8; 8], usize)>,
+    /// How long a write of a live answer may wait for the reader.
+    stall_limit: Duration,
+    /// Runs while a write of a live answer waits.
+    stalled: Option<Pin<Box<Sleep>>>,
     _slot: Slot,
 }
 
 impl Socket {
-    /// Wraps an accepted stream that holds `slot`.
-    pub fn new(stream: TcpStream, shared: Arc<Shared>, slot: Slot) -> Self {
+    /// Wraps an accepted stream that holds `slot`. A write of a live answer that waits longer than
+    /// `stall_limit` fails.
+    pub fn new(stream: TcpStream, shared: Arc<Shared>, slot: Slot, stall_limit: Duration) -> Self {
         Self {
             stream,
             shared,
             head: None,
+            stall_limit,
+            stalled: None,
             _slot: slot,
         }
+    }
+
+    /// Passes the outcome of a write on, unless a live answer has waited too long for its reader.
+    fn watch(
+        &mut self,
+        cx: &mut Context<'_>,
+        polled: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if !polled.is_pending() {
+            self.stalled = None;
+            return polled;
+        }
+        if !self.shared.live.load(Ordering::Acquire) {
+            return polled;
+        }
+        let limit = self.stall_limit;
+        let timer = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        if timer.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.stalled = None;
+        let error = io::Error::new(io::ErrorKind::TimedOut, "the receiver stopped reading");
+        Poll::Ready(Err(error))
     }
 
     /// Whether the next bytes to write are the corrected first line, starting one when a correction
@@ -144,7 +189,8 @@ impl Socket {
         let Some((line, done)) = self.head else {
             return Poll::Ready(Ok(0));
         };
-        let n = ready!(Pin::new(&mut self.stream).poll_write(cx, &line[done..]))?;
+        let polled = Pin::new(&mut self.stream).poll_write(cx, &line[done..]);
+        let n = ready!(self.watch(cx, polled))?;
         self.head = (done + n < line.len()).then_some((line, done + n));
         Poll::Ready(Ok(n))
     }
@@ -170,7 +216,8 @@ impl AsyncWrite for Socket {
         if !data.is_empty() && this.begin_patch(data) {
             return this.poll_patched(cx);
         }
-        Pin::new(&mut this.stream).poll_write(cx, data)
+        let polled = Pin::new(&mut this.stream).poll_write(cx, data);
+        this.watch(cx, polled)
     }
 
     fn poll_write_vectored(
@@ -185,7 +232,8 @@ impl AsyncWrite for Socket {
         {
             return this.poll_patched(cx);
         }
-        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+        let polled = Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
+        this.watch(cx, polled)
     }
 
     fn is_write_vectored(&self) -> bool {

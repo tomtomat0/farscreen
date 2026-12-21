@@ -3,6 +3,7 @@
 
 use super::map::{Action, MAX_MOVE, MAX_WHEEL, Step, steps};
 use farscreen_model::{PointerAction, PointerButton};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -59,6 +60,16 @@ pub(crate) fn run(
         pending: Pending::default(),
         held: [false; 3],
     };
+    // Windows keeps a pressed button down until it hears otherwise, also after a panic here.
+    let served = std::panic::catch_unwind(AssertUnwindSafe(|| serve(&mut w, &inbox, timing)));
+    if served.is_err() {
+        tracing::error!("the input thread broke; letting go of held buttons");
+    }
+    w.release_held();
+}
+
+/// Sends what comes in until `Stop` or until the sender is gone.
+fn serve(w: &mut Worker, inbox: &Receiver<Msg>, timing: ThreadTiming) {
     let mut flush_at: Option<Instant> = None;
     let mut last = Instant::now();
     loop {
@@ -107,7 +118,6 @@ pub(crate) fn run(
             }
         }
     }
-    w.release_held();
 }
 
 impl Worker {

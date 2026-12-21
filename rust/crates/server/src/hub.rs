@@ -204,6 +204,22 @@ impl SocketHub {
         let config = WebSocketConfig::default()
             .max_message_size(Some(self.limits.max_payload))
             .max_frame_size(Some(self.limits.max_payload));
+        // Counted from now on, as `ws` did: the page is served only after this answer went out,
+        // and a burst of upgrades must not pass the limits in the meantime.
+        let shared = Rc::new(ClientShared {
+            address,
+            hub: self.me.clone(),
+            queue: RefCell::default(),
+            buffered: Cell::new(0),
+            max_buffered: self.limits.max_buffered,
+            ended: Cell::new(false),
+            terminated: Cell::new(false),
+            wake: Notify::new(),
+            kill: Notify::new(),
+            leaving: Notify::new(),
+            incoming: RefCell::new(None),
+        });
+        self.clients.borrow_mut().push(shared.clone());
         hub.running.set(hub.running.get() + 1);
         spawn_logged("web page", async move {
             let _running = Running(hub.clone());
@@ -211,9 +227,12 @@ impl SocketHub {
                 Ok(upgraded) => {
                     let io = TokioIo::new(upgraded);
                     let ws = WebSocketStream::from_raw_socket(io, Role::Server, Some(config)).await;
-                    hub.serve(ws, address, user_agent).await;
+                    hub.serve(ws, shared, user_agent).await;
                 }
-                Err(error) => tracing::debug!("an upgrade from {address} failed: {error}"),
+                Err(error) => {
+                    shared.finish();
+                    tracing::debug!("an upgrade from {address} failed: {error}");
+                }
             }
             Ok(())
         });
@@ -226,20 +245,7 @@ impl SocketHub {
         bare(StatusCode::SWITCHING_PROTOCOLS, headers, spellings)
     }
 
-    async fn serve(self: &Rc<Self>, ws: Socket, address: IpAddr, user_agent: String) {
-        let shared = Rc::new(ClientShared {
-            address,
-            hub: self.me.clone(),
-            queue: RefCell::default(),
-            buffered: Cell::new(0),
-            max_buffered: self.limits.max_buffered,
-            ended: Cell::new(false),
-            terminated: Cell::new(false),
-            wake: Notify::new(),
-            kill: Notify::new(),
-            incoming: RefCell::new(None),
-        });
-        self.clients.borrow_mut().push(shared.clone());
+    async fn serve(self: &Rc<Self>, ws: Socket, shared: Rc<ClientShared>, user_agent: String) {
         let (mut sink, mut stream) = ws.split();
         let writer = write_queue(shared.clone(), &mut sink);
         tokio::pin!(writer);
@@ -256,6 +262,10 @@ impl SocketHub {
         };
         let hello = tokio::time::sleep(self.limits.hello);
         tokio::pin!(hello);
+        // From the goodbye on, a page that does not read its last messages is cut after this.
+        let grace = tokio::time::sleep(CLOSE_GRACE);
+        tokio::pin!(grace);
+        let mut leaving = false;
         let start = Instant::now() + self.limits.ping;
         let mut ping = tokio::time::interval_at(start, self.limits.ping);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -280,6 +290,11 @@ impl SocketHub {
                     shared.close("No greeting received.");
                 }
                 _ = ping.tick(), if client.role.is_some() => client.ping(),
+                () = shared.leaving.notified(), if !leaving => {
+                    leaving = true;
+                    grace.as_mut().reset(Instant::now() + CLOSE_GRACE);
+                }
+                () = &mut grace, if leaving => break false,
             }
         };
         shared.finish();
@@ -418,6 +433,8 @@ struct ClientShared {
     wake: Notify,
     /// Wakes the page's task when the page is cut, also while a write waits for the peer.
     kill: Notify,
+    /// Wakes the page's task when the page is sent away, also while a write waits for the peer.
+    leaving: Notify,
     incoming: RefCell<Option<Inbox>>,
 }
 
@@ -449,6 +466,7 @@ impl ClientShared {
         self.queue.borrow_mut().push_back(Outgoing::Close);
         self.finish();
         self.wake.notify_one();
+        self.leaving.notify_one();
     }
 
     fn terminate(&self) {

@@ -463,3 +463,32 @@ async fn a_client_that_goes_away_drops_the_handler() {
     drop(stream);
     until(|| dropped.get()).await;
 }
+
+/// Review of wave B2: a connection that stays idle after an answer is closed like one that never
+/// sent anything, so idle sockets cannot hold the connection limits.
+#[tokio::test(flavor = "local")]
+async fn an_idle_connection_after_an_answer_is_closed() {
+    let rig = Rig::start(|o| o.http.header_timeout = Duration::from_millis(300)).await;
+    let mut stream = TcpStream::connect((LOOPBACK, rig.port())).await.unwrap();
+    stream
+        .write_all(b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = vec![0; 4096];
+    let n = stream.read(&mut answer).await.unwrap();
+    assert!(answer[..n].starts_with(b"HTTP/1.1 200 "));
+    let started = tokio::time::Instant::now();
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut rest));
+    assert!(read.await.is_ok(), "closed after the idle limit");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Review of wave B2: as in Node, only a request whose `Connection` asks for an upgrade goes to the
+/// WebSocket endpoint; an `Upgrade` header alone is an ordinary request.
+#[tokio::test(flavor = "local")]
+async fn an_upgrade_header_alone_is_an_ordinary_request() {
+    let rig = Rig::start(|_| {}).await;
+    let answer = raw(rig.port(), "GET", "/api/info", &[("Upgrade", "h2c")]).await;
+    assert_eq!(answer.status, 200, "{}", answer.head);
+}

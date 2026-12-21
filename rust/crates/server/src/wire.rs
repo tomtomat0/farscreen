@@ -86,13 +86,7 @@ pub struct Asked {
 impl Asked {
     /// Reads what matters from a request.
     pub fn of(method: &Method, version: Version, headers: &HeaderMap) -> Self {
-        let tokens = |token: &str| {
-            let values = headers.get_all(CONNECTION).iter();
-            let mut words = values
-                .filter_map(|v| v.to_str().ok())
-                .flat_map(|v| v.split(','));
-            words.any(|w| w.trim().eq_ignore_ascii_case(token))
-        };
+        let tokens = |token: &str| connection_has(headers, token);
         let close = if version == Version::HTTP_11 {
             tokens("close")
         } else {
@@ -104,6 +98,15 @@ impl Asked {
             close,
         }
     }
+}
+
+/// Whether the `Connection` headers name `token`, compared without case.
+pub fn connection_has(headers: &HeaderMap, token: &str) -> bool {
+    let values = headers.get_all(CONNECTION).iter();
+    let mut words = values
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','));
+    words.any(|w| w.trim().eq_ignore_ascii_case(token))
 }
 
 /// A finished response, and whether its first line must be corrected to HTTP/1.1.

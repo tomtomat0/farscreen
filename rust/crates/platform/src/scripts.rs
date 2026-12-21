@@ -33,9 +33,19 @@ pub(crate) trait ScriptRunner {
     fn end_all(&self);
 }
 
-/// Single-quoted PowerShell literal.
+/// Single-quoted PowerShell literal. PowerShell also ends such a literal at the curly single
+/// quotes U+2018 to U+201B, so each of those is doubled as well.
 pub(crate) fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// The argument of `-EncodedCommand`: base64 of the UTF-16LE text.

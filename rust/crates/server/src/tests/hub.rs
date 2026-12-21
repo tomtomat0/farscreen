@@ -403,3 +403,83 @@ async fn over_a_real_websocket() {
     });
     ended.await.expect("incoming ends with the page");
 }
+
+/// Review of wave B2: pages are counted from the moment their upgrade is accepted, so that a
+/// burst of upgrades cannot pass the limits before the first of them is served.
+#[tokio::test(flavor = "local")]
+async fn a_burst_of_upgrades_stays_within_the_limits() {
+    let rig = Rig::start(|o| o.hub.max_per_address = 2).await;
+    let port = rig.port();
+    let request = format!(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    let mut sockets = Vec::new();
+    for _ in 0..6 {
+        let mut stream = TcpStream::connect((LOOPBACK, port)).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes())
+            .await
+            .unwrap();
+        sockets.push(stream);
+    }
+    let mut statuses = Vec::new();
+    for stream in &mut sockets {
+        let mut head = vec![0; 1024];
+        let read = tokio::io::AsyncReadExt::read(stream, &mut head);
+        let n = tokio::time::timeout(Duration::from_secs(3), read)
+            .await
+            .unwrap()
+            .unwrap();
+        let line = String::from_utf8_lossy(&head[..n]).into_owned();
+        statuses.push(line.split(' ').nth(1).unwrap_or_default().to_owned());
+    }
+    let accepted = statuses.iter().filter(|s| *s == "101").count();
+    assert_eq!(accepted, 2, "{statuses:?}");
+    until(|| rig.server.hub().connected() == 2).await;
+}
+
+/// Review of wave B2: a page that stopped reading is cut soon after it is sent away, as `ws`
+/// terminated it after the closing handshake had its time, and its connection is free again.
+#[tokio::test(flavor = "local")]
+async fn a_page_that_stopped_reading_is_cut_after_its_goodbye() {
+    let rig = Rig::start(|o| o.http.max_connections = 1).await;
+    let port = rig.port();
+    let mut receivers = rig.server.hub().receivers().unwrap();
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.set_recv_buffer_size(8 * 1024).unwrap();
+    socket
+        .connect(&std::net::SocketAddr::new(LOOPBACK, port).into())
+        .unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let stream = TcpStream::from_std(socket.into()).unwrap();
+    let request = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .unwrap();
+    ws.send(Message::text(hello(1).to_string())).await.unwrap();
+    let (_hello, client) = receivers.recv().await.unwrap();
+    // Far more than the socket takes, far less than the limit for stalled pages.
+    let id = "x".repeat(100_000);
+    for _ in 0..30 {
+        let message = farscreen_model::ServerToReceiver::RtcStop {
+            session_id: id.clone(),
+        };
+        client.out.send(message);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(client.out.is_open(), "not dropped as stalled");
+    client.out.close("Replaced by another page.");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let answer = super::exchange(
+        port,
+        b"GET /api/info HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        answer.starts_with(b"HTTP/1.1 200 "),
+        "the page still holds its connection"
+    );
+    drop(ws);
+}

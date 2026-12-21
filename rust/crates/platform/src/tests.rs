@@ -314,6 +314,33 @@ async fn the_real_runner_runs_a_hidden_script_and_ends_it_at_its_limit() {
 }
 
 #[test]
+fn quoting_doubles_the_curly_single_quotes_that_powershell_also_ends_a_literal_with() {
+    // A user folder such as "O’Neil" (Windows takes it from the account name).
+    assert_eq!(
+        ps_quote("C:\\Users\\O\u{2019}Neil\\a\u{2018}b\u{201a}c\u{201b}d'e.exe"),
+        "'C:\\Users\\O\u{2019}\u{2019}Neil\\a\u{2018}\u{2018}b\u{201a}\u{201a}c\u{201b}\u{201b}d''e.exe'"
+    );
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_quoted_path_with_curly_quotes_reaches_powershell_unchanged() {
+    // Prints only; changes nothing on the computer.
+    let path = "C:\\Users\\O\u{2019}Neil\u{2018}\u{201a}\u{201b}'x\\Farscreen.exe";
+    let runner = crate::scripts::PowerShell::new();
+    let script = format!(
+        "$p = {}; [pscustomobject]@{{ p = $p }} | ConvertTo-Json -Compress",
+        ps_quote(path)
+    );
+    let done = runner.run(script, Duration::from_secs(60)).await;
+    assert_eq!(
+        last_json_line(&done.stdout),
+        Some(json!({ "p": path })),
+        "{done:?}"
+    );
+    runner.end_all();
+}
+
+#[test]
 fn a_child_in_the_job_ends_when_the_job_is_closed() {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -611,6 +638,8 @@ impl Picker for FakePicker {
 struct FakeSink {
     steps: Mutex<Vec<Step>>,
     limit: Mutex<Option<usize>>,
+    /// The next batch with a key in it panics instead of being sent.
+    panic_on_key: Mutex<bool>,
 }
 
 impl FakeSink {
@@ -621,6 +650,10 @@ impl FakeSink {
 
 impl Sink for FakeSink {
     fn send(&self, steps: &[Step]) -> usize {
+        let key = steps.iter().any(|s| matches!(s, Step::Key { .. }));
+        if key && std::mem::take(&mut *self.panic_on_key.lock().unwrap()) {
+            panic!("the fake sink breaks, as a test asked");
+        }
         self.steps.lock().unwrap().extend_from_slice(steps);
         self.limit
             .lock()
@@ -1427,6 +1460,31 @@ async fn a_button_left_pressed_by_a_vanished_remote_is_released() {
     input.handle(&button(PointerAction::Down));
     until("the release", || sink.steps().len() == 2).await;
     assert!(input.is_running(), "the thread itself goes on");
+    input.close();
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_button_held_when_the_input_thread_panics_is_released() {
+    let (input, sink, _deps) = input(quick(10_000, 10_000, 40.0));
+    input.handle(&button(PointerAction::Down));
+    until("the press", || sink.steps().len() == 1).await;
+    *sink.panic_on_key.lock().unwrap() = true;
+    input.handle(&key(RemoteKey::Enter));
+    until("the release", || sink.steps().len() == 2).await;
+    let release = Step::Mouse {
+        dx: 0,
+        dy: 0,
+        data: 0,
+        flags: flags::LEFT_UP,
+    };
+    assert_eq!(sink.steps()[1], release);
+    // Input starts a new thread once the broken one has ended; one sent while it ends is lost.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sink.steps().len() < 4 {
+        assert!(std::time::Instant::now() < deadline, "no new input thread");
+        input.handle(&key(RemoteKey::Enter));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     input.close();
 }
 

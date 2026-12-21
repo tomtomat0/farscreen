@@ -598,3 +598,77 @@ async fn every_head_matches_node() {
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+/// An endless live route that has data whenever the server asks.
+fn endless() -> HttpHandler {
+    Rc::new(|_request| {
+        let piece = Bytes::from(pattern(64 * 1024, 3));
+        let data = futures_util::stream::repeat_with(move || Ok(piece.clone()));
+        let reply = HttpReply::new(StatusCode::OK, Body::Live(Box::pin(data)));
+        Box::pin(async move { Ok(reply) })
+    })
+}
+
+/// Review of wave B2 (ARCHITECTURE 4.2, open in WP4): a live answer whose reader stopped reading
+/// is cut after the limit, as the TypeScript destroyed it; one that reads slowly but steadily is
+/// not.
+#[tokio::test(flavor = "local")]
+async fn a_live_reader_that_stops_reading_is_cut() {
+    // Well above Windows' delayed acknowledgements, which can hold a window update for 200 ms.
+    let rig = Rig::start(|o| o.http.live_stall = Duration::from_secs(1)).await;
+    let _route = rig.server.route("/live/", endless());
+    let request = b"GET /live/a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+    let mut steady = slow_reader(rig.port()).await;
+    steady.write_all(request).await.unwrap();
+    let mut piece = vec![0; 8 * 1024];
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let n = steady.read(&mut piece).await.unwrap();
+        assert!(n > 0, "a steady reader was cut");
+    }
+
+    let mut stalled = slow_reader(rig.port()).await;
+    stalled.write_all(request).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut rest = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(3), stalled.read_to_end(&mut rest));
+    assert!(
+        ended.await.is_ok(),
+        "a reader that stopped keeps its connection"
+    );
+    drop(steady);
+}
+
+/// Review of wave B2: the stall limit is for live answers only. A TV pauses a file by not
+/// reading it, and Node never cut that.
+#[tokio::test(flavor = "local")]
+async fn a_file_reader_that_pauses_is_not_cut() {
+    let rig = Rig::start(|o| o.http.live_stall = Duration::from_millis(300)).await;
+    let content = pattern(4 * 1024 * 1024, 5);
+    let file = rig.dir.path().join("paused.bin");
+    std::fs::write(&file, &content).unwrap();
+    let options = PublishOptions {
+        mime: "application/octet-stream".into(),
+        ..Default::default()
+    };
+    let published = rig.server.publish_file(&file, options);
+    let mut stream = slow_reader(rig.port()).await;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        published.path
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut all = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut all));
+    read.await.expect("the answer ended").unwrap();
+    let answer = parse(&all, false);
+    assert_eq!(answer.status, 200);
+    assert!(
+        answer.body == content,
+        "{} bytes arrived",
+        answer.body.len()
+    );
+}

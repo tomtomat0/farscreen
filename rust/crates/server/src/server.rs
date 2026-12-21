@@ -9,7 +9,7 @@ use crate::origin::{is_loopback, is_trusted_host, normalize_address};
 use crate::pages::{Assets, page, serve_page};
 use crate::socket::{Shared, Slot, Socket};
 use crate::spelling::spellings;
-use crate::wire::{Asked, WireBody, finish};
+use crate::wire::{Asked, WireBody, connection_has, finish};
 use bytes::Bytes;
 use farscreen_core::{
     BaseDeps, Body, HttpHandler, HttpReply, HttpRequest, HttpService, Lease, NetworkInfo,
@@ -62,6 +62,10 @@ pub struct HttpLimits {
     pub max_url: usize,
     /// hyper's buffer per connection. One value for all connections (ARCHITECTURE 4.2).
     pub buffer: usize,
+    /// A live answer whose writes make no progress this long is cut: its reader stopped reading,
+    /// and hyper would otherwise keep the socket for ever. Not for files and pages, which a
+    /// paused TV may stop reading for minutes.
+    pub live_stall: Duration,
 }
 
 impl Default for HttpLimits {
@@ -74,6 +78,7 @@ impl Default for HttpLimits {
             max_header_bytes: 16 * 1024,
             max_url: 4096,
             buffer: 64 * 1024,
+            live_stall: Duration::from_secs(10),
         }
     }
 }
@@ -354,8 +359,8 @@ impl HttpServer {
     ) {
         let _ = stream.set_nodelay(true);
         let shared = Arc::new(Shared::default());
-        let socket = Socket::new(stream, shared.clone(), slot);
         let limits = &self.deps.options.http;
+        let socket = Socket::new(stream, shared.clone(), slot, limits.live_stall);
         let mut builder = http1::Builder::new();
         builder
             .timer(TokioTimer::new())
@@ -407,7 +412,9 @@ impl HttpServer {
         shared: &Shared,
     ) -> hyper::Response<WireBody> {
         let spellings = self.spellings.get().cloned().unwrap_or_default();
-        if request.headers().contains_key(header::UPGRADE) {
+        // As in Node: an upgrade needs both headers; `Upgrade` alone is an ordinary request.
+        let headers = request.headers();
+        if headers.contains_key(header::UPGRADE) && connection_has(headers, "upgrade") {
             return self.hub.upgrade(&mut request, remote.ip(), &spellings);
         }
         let mut asked = Asked::of(request.method(), request.version(), request.headers());
@@ -433,9 +440,13 @@ impl HttpServer {
                 (self.dispatch(request, &path).await, first)
             }
         };
+        let live = matches!(reply.body, Body::Live(_)) && !asked.method_is_head;
         let wire = finish(reply, asked, &first, &spellings);
         if wire.patch {
             shared.patch_next_head().await;
+        }
+        if live {
+            shared.mark_live();
         }
         wire.response
     }
