@@ -47,10 +47,19 @@ function setup(overrides: { settings?: Partial<Settings>; version?: string; back
   const notices: Array<[string, string]> = []
   let quits = 0
   let changes = 0
-  const settings = { ...DEFAULT_SETTINGS, ...overrides.settings }
+  const settings: Settings = { ...DEFAULT_SETTINGS, ...overrides.settings }
+  const listeners = new Set<(s: Settings, changed: Array<keyof Settings>) => void>()
+  const store = {
+    settings,
+    on: (_event: 'settings', fn: (s: Settings, changed: Array<keyof Settings>) => void) => (listeners.add(fn), () => void listeners.delete(fn)),
+  }
+  const change = (next: Partial<Settings>): void => {
+    Object.assign(settings, next)
+    for (const fn of listeners) fn(settings, Object.keys(next) as Array<keyof Settings>)
+  }
   const deps: UpdaterDeps = {
     log,
-    store: { settings } as unknown as Store,
+    store: store as unknown as Store,
     notices: { add: (level: string, text: string) => (notices.push([level, text]), 'n') } as unknown as Notices,
     onChange: () => void changes++,
     version: overrides.version ?? '0.1.0-alpha.1',
@@ -60,7 +69,7 @@ function setup(overrides: { settings?: Partial<Settings>; version?: string; back
     intervalMs: 60_000,
   }
   const updater = createUpdater(deps)
-  return { updater, backend, notices, quits: () => quits, changes: () => changes }
+  return { updater, backend, notices, change, listeners, quits: () => quits, changes: () => changes }
 }
 
 const wait = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms))
@@ -85,7 +94,7 @@ test('updates: the backend is configured to download, follow pre-releases on alp
 })
 
 test('updates: the first automatic check runs after the delay, and not when turned off', async () => {
-  const on = setup()
+  const on = setup({ settings: { autoUpdate: true } })
   await wait(40)
   assert.equal(on.backend!.checks, 1)
   on.updater.dispose()
@@ -93,6 +102,37 @@ test('updates: the first automatic check runs after the delay, and not when turn
   await wait(40)
   assert.equal(off.backend!.checks, 0)
   off.updater.dispose()
+})
+
+test('updates: off by default, but a manual check still downloads and installs on quit', async () => {
+  assert.equal(DEFAULT_SETTINGS.autoUpdate, false)
+  const s = setup()
+  await wait(40)
+  assert.equal(s.backend!.checks, 0)
+  s.backend!.next = 'update'
+  await s.updater.check(true)
+  assert.equal(s.backend!.checks, 1)
+  assert.equal(s.updater.info.status, 'ready')
+  assert.equal(s.updater.finishQuit(), true)
+  assert.deepEqual(s.backend!.installs, [[true, false]])
+  s.updater.dispose()
+})
+
+test('updates: turning automatic updates on checks soon, not at the next interval', async () => {
+  const s = setup()
+  await wait(40)
+  assert.equal(s.backend!.checks, 0)
+  s.change({ showNotifications: false })
+  await wait(40)
+  assert.equal(s.backend!.checks, 0, 'other settings do not start a check')
+  s.change({ autoUpdate: true })
+  await wait(40)
+  assert.equal(s.backend!.checks, 1)
+  s.change({ autoUpdate: false })
+  await wait(40)
+  assert.equal(s.backend!.checks, 1, 'turning it off starts nothing')
+  s.updater.dispose()
+  assert.equal(s.listeners.size, 0, 'dispose stops listening')
 })
 
 test('updates: a downloaded update is ready, installs silently on quit without reopening', async () => {

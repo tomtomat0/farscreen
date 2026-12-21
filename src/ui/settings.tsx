@@ -346,7 +346,7 @@ function Updates(): JSX.Element {
   const update = state.update ?? { status: 'unavailable' }
   if (update.status === 'unavailable') {
     return (
-      <Row name="Updates" help="This copy cannot update itself. Install Farscreen with the installer from GitHub to get new versions automatically.">
+      <Row name="Updates" help="This copy cannot update itself. Install Farscreen with the installer from GitHub to get updates.">
         <HelpLink url={`${REPO_URL}/releases`}>Releases</HelpLink>
       </Row>
     )
@@ -357,7 +357,9 @@ function Updates(): JSX.Element {
     : update.status === 'downloading' ? `Downloading Farscreen ${update.version}… ${update.percent ?? 0}%`
     : update.status === 'ready' ? `Farscreen ${update.version} is ready. It installs when you quit Farscreen.`
     : update.status === 'error' ? update.error
-    : checked ? `Farscreen is up to date. Last checked ${checked}.` : 'Farscreen looks for new versions on GitHub.'
+    : checked ? `Farscreen is up to date. Last checked ${checked}.`
+    : state.settings.autoUpdate ? 'Farscreen looks for new versions on GitHub.'
+    : 'Automatic updates are off. Use Check now, or run a newer installer from GitHub over this version.'
   return (
     <>
       <Row name="Updates" help={help}>
