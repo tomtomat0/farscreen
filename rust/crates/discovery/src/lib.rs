@@ -16,7 +16,7 @@ mod sockets;
 pub mod ssdp;
 
 pub use address::parse_address;
-pub use discovery::{Discovery, DiscoveryDeps, DiscoveryOptions, ResolveHost};
+pub use discovery::{Discovery, DiscoveryDeps, DiscoveryOptions, ResolveHost, other_network_hint};
 pub use registry::{DROP_AFTER, Registry, RegistryDeps, WEB_DROP_AFTER, family_enabled};
 pub use sockets::SocketOptions;
 

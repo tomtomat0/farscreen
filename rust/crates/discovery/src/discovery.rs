@@ -19,6 +19,7 @@ use farscreen_model::{
     Command, CommandType, DiscoverySource, ErrorCode, FarscreenError, Receiver, ReceiverFamily,
     SettingsKey,
 };
+use farscreen_net::address::same_subnet;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
 use std::cell::{Cell, RefCell};
@@ -266,6 +267,26 @@ async fn check_pinned(ctx: Rc<Ctx>) {
     futures_util::future::join_all(checks).await;
 }
 
+/// When nothing answered at an IPv4 address that is on none of this computer's networks, says
+/// so: receivers are only found on the network they are on, so the likely fix is to change
+/// networks. `None` when the address is on one of them, or when no real network is known.
+pub fn other_network_hint(host: Ipv4Addr, lan: &[LanAddress]) -> Option<String> {
+    if lan.iter().any(|a| same_subnet(a.address, host, a.prefix)) {
+        return None;
+    }
+    let here = lan.iter().find(|a| !a.is_virtual)?;
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(here.prefix.min(32)))
+        .unwrap_or(0);
+    let network = Ipv4Addr::from(u32::from(here.address) & mask);
+    Some(format!(
+        "Nothing answered at {host}. That address is not on the network this PC is connected to \
+         ({}, {network}/{}), so the device is probably on another network. Connect this PC to \
+         the same network as the device, then try again.",
+        here.interface, here.prefix
+    ))
+}
+
 /// The service that finds receivers. Commands: `discovery.rescan`, `receiver.addByAddress`,
 /// `receiver.forget`. State: `receivers` and `scanning`.
 pub struct Discovery {
@@ -410,10 +431,16 @@ impl Discovery {
             let host = parse_address(&address)?;
             let drafts = probe(ctx.clone(), address.clone()).await?;
             if drafts.is_empty() {
-                let text = format!(
-                    "No supported receiver answered at {host}. Check the address and that the \
-                     device is switched on and on the same network."
-                );
+                let elsewhere = host
+                    .parse::<Ipv4Addr>()
+                    .ok()
+                    .and_then(|ip| other_network_hint(ip, &ctx.deps.net.addresses()));
+                let text = elsewhere.unwrap_or_else(|| {
+                    format!(
+                        "No supported receiver answered at {host}. Check the address and that \
+                         the device is switched on and on the same network."
+                    )
+                });
                 return Err(FarscreenError::new(ErrorCode::Unreachable, text));
             }
             let registry = ctx.registry();

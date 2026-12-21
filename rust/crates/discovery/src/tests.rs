@@ -8,6 +8,7 @@ use crate::mdns_cache::CacheEvent;
 use crate::sockets::Packet;
 use crate::ssdp::{SsdpKind, SsdpMessage, usn_device};
 use crate::*;
+use farscreen_core::LanAddress;
 use farscreen_core::testing::{Answers, FakeClock, FakeNet, FakeStore, receiver_draft, settle};
 use farscreen_core::{
     AppInfo, BaseDeps, ConnectionEvent, Drivers, LiveFormat, MdnsService, MediaSupport, Opened,
@@ -376,6 +377,77 @@ async fn connect_by_address_probes_all_drivers_pins_survives_a_restart_can_be_fo
     assert!(second.store.credentials.borrow().is_empty());
     assert_eq!(second.registry.get("cast:1"), None);
     second.discovery.stop().await;
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn connect_by_address_says_when_the_address_is_on_another_network() {
+    let wifi = LanAddress {
+        address: [172, 16, 30, 105].into(),
+        prefix: 20,
+        interface: "Wi-Fi".into(),
+        is_virtual: false,
+    };
+    let vm = LanAddress {
+        address: [192, 168, 69, 1].into(),
+        prefix: 24,
+        interface: "VMnet8".into(),
+        is_virtual: true,
+    };
+    let both = [wifi.clone(), vm.clone()];
+    let hint = crate::other_network_hint([192, 168, 7, 228].into(), &both).unwrap();
+    assert!(
+        hint.contains(
+            "at 192.168.7.228. That address is not on the network this PC is connected to \
+             (Wi-Fi, 172.16.16.0/20)"
+        ),
+        "{hint}"
+    );
+    // On one of our networks (virtual ones too), or no real network known: the usual message.
+    assert_eq!(
+        crate::other_network_hint([172, 16, 20, 9].into(), &both),
+        None
+    );
+    assert_eq!(
+        crate::other_network_hint([192, 168, 69, 7].into(), &both),
+        None
+    );
+    assert_eq!(
+        crate::other_network_hint([192, 168, 7, 228].into(), &[vm]),
+        None
+    );
+    assert_eq!(
+        crate::other_network_hint([192, 168, 7, 228].into(), &[]),
+        None
+    );
+
+    let mut cast = TestDriver::new(ReceiverFamily::Cast);
+    cast.probe = Some(Box::new(|_| Box::pin(ready(Ok(Vec::new())))));
+    let net = FakeNet::new();
+    net.set(vec![wifi]);
+    let t = setup_with(vec![cast], quick_options(), None, net);
+    let error = t
+        .discovery
+        .add_by_address("192.168.7.228".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unreachable);
+    assert!(
+        error.message.contains("another network"),
+        "{}",
+        error.message
+    );
+    let error = t
+        .discovery
+        .add_by_address("172.16.20.9".into())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("No supported receiver answered at 172.16.20.9"),
+        "{}",
+        error.message
+    );
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
