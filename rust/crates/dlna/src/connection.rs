@@ -363,9 +363,13 @@ impl Transport {
             Control::Pause => self.transition("Pause", &[], Some(reply)).await,
             Control::Seek(position) => self.seek(position, Some(reply)).await,
             Control::Stop => {
-                self.current = None;
                 self.next_poll = None;
-                match self.call("Stop", &[], SOAP_TIMEOUT).await {
+                let result = self.call("Stop", &[], SOAP_TIMEOUT).await;
+                // Close still owes the TV a Stop if it interrupts this request.
+                if matches!(&result, Ok(_) | Err(WireError::Fault { .. })) {
+                    self.current = None;
+                }
+                match result {
                     Ok(_) | Err(WireError::Fault { .. }) => {
                         self.status(PlaybackState::Idle, 0.0, None, None);
                         Ok(())
@@ -430,7 +434,12 @@ impl Transport {
         }
         self.transition("Play", &[("Speed", "1")], Some(reply))
             .await?;
-        still_wanted(Some(reply))?;
+        // A successful Play changed the TV even if the caller stopped waiting.
+        if reply.is_closed()
+            && let Some(state) = self.current.as_mut()
+        {
+            state.pending_seek = None;
+        }
         self.next_poll = Some(Instant::now() + self.poll_interval);
         Ok(())
     }
@@ -535,6 +544,7 @@ impl Transport {
         if matches!(status, PlaybackState::Playing | PlaybackState::Paused) {
             state.has_played = true;
             state.last_position = position;
+            state.duration = duration;
         }
         if status == PlaybackState::Playing
             && let Some(target) = state.pending_seek.take()

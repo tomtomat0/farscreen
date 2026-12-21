@@ -134,7 +134,12 @@ impl Endpoint {
             .header("SOAPACTION", &format!("\"{}#{action}\"", self.service));
         let response = send(client, request, timeout).await?;
         let text = String::from_utf8_lossy(&response.body);
-        let document = Document::parse(&text)?;
+        let document = match Document::parse(&text) {
+            Ok(document) => document,
+            // An HTML error page (often with a DOCTYPE) is still a refusal, not bad SOAP.
+            Err(_) if response.status != StatusCode::OK => Document::default(),
+            Err(error) => return Err(error.into()),
+        };
         if response.status != StatusCode::OK || document.named("Fault").next().is_some() {
             return Err(WireError::Fault {
                 action,

@@ -27,6 +27,7 @@ pub(super) struct Options {
     pub(super) hold_load: bool,
     pub(super) fixed_volume: bool,
     pub(super) launch_after_poll: bool,
+    pub(super) hold_pause: bool,
 }
 
 pub(super) enum Hook {
@@ -335,6 +336,7 @@ impl Peer {
         let reply_id = &body["requestId"];
         match kind(body) {
             "LOAD" => return self.load(body).await,
+            "PAUSE" if self.options.hold_pause => return Ok(()),
             "GET_STATUS" => {}
             _ => {
                 let valid = {

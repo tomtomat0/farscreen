@@ -16,6 +16,7 @@ use tokio::net::TcpListener;
 use tokio::time::{Instant, sleep, timeout};
 
 mod formats;
+mod review;
 
 const WAIT: Duration = Duration::from_secs(5);
 

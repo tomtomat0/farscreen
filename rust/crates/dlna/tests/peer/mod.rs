@@ -33,7 +33,8 @@ pub(super) struct Tv {
     pub(super) meta: String,
     pub(super) requests: Vec<String>,
     pub(super) faults: VecDeque<(&'static str, Fault)>,
-    pub(super) hold_set: Option<Rc<Gate>>,
+    pub(super) hold: Option<(&'static str, Rc<Gate>)>,
+    pub(super) reply: Option<(&'static str, u16, &'static str)>,
     pub(super) sink: &'static str,
     pub(super) reject_metadata: bool,
     pub(super) fetch_on_play: bool,
@@ -75,7 +76,8 @@ impl Peer {
             meta: String::new(),
             requests: Vec::new(),
             faults: VecDeque::new(),
-            hold_set: None,
+            hold: None,
+            reply: None,
             sink: SINK,
             reject_metadata: false,
             fetch_on_play: false,
@@ -250,12 +252,28 @@ async fn soap(tv: &RefCell<Tv>, action: &str, body: &str) -> (u16, String) {
     if let Some(scripted) = scripted {
         return fault(scripted);
     }
-    if action == "SetAVTransportURI" {
-        let hold = tv.borrow_mut().hold_set.take();
-        if let Some(gate) = hold {
-            gate.entered.notify_one();
-            gate.release.notified().await;
+    let hold = {
+        let mut tv = tv.borrow_mut();
+        if tv.hold.as_ref().is_some_and(|(next, _)| *next == action) {
+            tv.hold.take().map(|(_, gate)| gate)
+        } else {
+            None
         }
+    };
+    if let Some(gate) = hold {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+    let reply = {
+        let mut tv = tv.borrow_mut();
+        if tv.reply.is_some_and(|(next, ..)| next == action) {
+            tv.reply.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, status, body)) = reply {
+        return (status, body.into());
     }
     if action == "Play"
         && let Err(error) = fetch_media(tv).await

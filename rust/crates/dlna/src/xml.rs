@@ -138,11 +138,11 @@ fn decode_into(input: &str, out: &mut String) {
     for part in parts {
         if let Some((entity, tail)) = part.split_once(';') {
             let value = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
+                name if name.eq_ignore_ascii_case("amp") => Some('&'),
+                name if name.eq_ignore_ascii_case("lt") => Some('<'),
+                name if name.eq_ignore_ascii_case("gt") => Some('>'),
+                name if name.eq_ignore_ascii_case("quot") => Some('"'),
+                name if name.eq_ignore_ascii_case("apos") => Some('\''),
                 _ => numeric_entity(entity),
             };
             if let Some(value) = value {

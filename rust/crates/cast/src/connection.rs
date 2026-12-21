@@ -426,6 +426,8 @@ impl Connection {
                     let Some((action, reply)) = command else { return Err(WireError::Eof) };
                     if reply.is_closed() { continue; }
                     if matches!(action, Action::Close) {
+                        // The caller of a pending load learns at once, as in the TypeScript.
+                        self.cancel_load("The connection was closed.");
                         let _ = timeout(CLOSE_LIMIT, self.goodbye()).await;
                         return Ok((End { by_receiver: false, reason: "closed".into() }, Some(reply)));
                     }
@@ -613,10 +615,19 @@ impl Connection {
         reply: Option<Reply>,
     ) -> Result<(), WireError> {
         if self.pending.len() >= MAX_PENDING {
-            if let Some(reply) = reply {
-                let _ = reply.send(Err(error(ErrorCode::Busy, "The Cast device is busy.")));
+            let busy = || error(ErrorCode::Busy, "The Cast device is busy.");
+            if !matches!(request, Request::Stop | Request::Reconnect) {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(busy()));
+                }
+                return Ok(());
             }
-            return Ok(());
+            // stop() has already cleared the media, so STOP must still go out: drop the oldest wait.
+            if let Some((_, displaced)) = self.pending.pop_first()
+                && let Some(reply) = displaced.reply
+            {
+                let _ = reply.send(Err(busy()));
+            }
         }
         let (destination, namespace) = if request.platform() {
             (PLATFORM, RECEIVER)

@@ -493,7 +493,7 @@ async fn soap_faults_keep_user_text_and_retry_transition() {
 async fn cancelled_load_does_not_send_play_and_does_not_block_volume() {
     let m = Peer::start().await;
     let gate = Rc::new(Gate::default());
-    m.tv.borrow_mut().hold_set = Some(gate.clone());
+    m.tv.borrow_mut().hold = Some(("SetAVTransportURI", gate.clone()));
     let Opened { handle, mut events } = connect(&driver(), &m).await;
     let mut load = handle.load(request());
     tokio::select! {
@@ -518,6 +518,91 @@ async fn cancelled_load_does_not_send_play_and_does_not_block_volume() {
     );
     handle.close().await;
     expect_closed(&mut events, false, "closed").await;
+}
+
+#[tokio::test(flavor = "local")]
+async fn cancelled_load_still_polls_after_play_was_sent() {
+    let m = Peer::start().await;
+    let Opened { handle, mut events } = connect(&driver(), &m).await;
+    let gate = Rc::new(Gate::default());
+    m.tv.borrow_mut().hold = Some(("Play", gate.clone()));
+    let mut load = handle.load(request());
+    tokio::select! {
+        entered = timeout(Duration::from_secs(2), gate.entered.notified()) => entered.unwrap(),
+        result = &mut load => panic!("load returned before Play was answered: {result:?}"),
+    }
+    drop(load);
+    gate.release.notify_one();
+    playback(&mut events, |status| status.state == PlaybackState::Playing).await;
+    handle.close().await;
+    assert_eq!(m.tv.borrow().state, "STOPPED");
+}
+
+#[tokio::test(flavor = "local")]
+async fn close_stops_playback_when_an_earlier_stop_is_still_waiting() {
+    let m = Peer::start().await;
+    let Opened { handle, mut events } = connect(&driver(), &m).await;
+    handle.load(request()).await.unwrap();
+    let gate = Rc::new(Gate::default());
+    m.tv.borrow_mut().hold = Some(("Stop", gate.clone()));
+    let mut stop = handle.stop();
+    tokio::select! {
+        entered = timeout(Duration::from_secs(2), gate.entered.notified()) => entered.unwrap(),
+        result = &mut stop => panic!("Stop returned before the peer answered: {result:?}"),
+    }
+    assert_eq!(m.tv.borrow().state, "PLAYING");
+    timeout(Duration::from_secs(3), handle.close())
+        .await
+        .unwrap();
+    assert_eq!(m.tv.borrow().state, "STOPPED");
+    expect_closed(&mut events, false, "closed").await;
+    gate.release.notify_one();
+}
+
+#[tokio::test(flavor = "local")]
+async fn html_error_page_with_doctype_is_a_upnp_failure() {
+    let m = Peer::start().await;
+    let Opened { handle, mut events } = connect(&driver(), &m).await;
+    let page = "<!DOCTYPE html><html><body>Internal error</body></html>";
+    m.tv.borrow_mut().reply = Some(("SetAVTransportURI", 500, page));
+    handle.load(request()).await.unwrap();
+    assert!(
+        m.tv.borrow()
+            .requests
+            .windows(4)
+            .any(|window| window == ["SetAVTransportURI", "Stop", "SetAVTransportURI", "Play"])
+    );
+    playback(&mut events, |status| status.state == PlaybackState::Playing).await;
+    m.tv.borrow_mut().reply = Some(("Pause", 500, page));
+    let error = handle.pause().await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Rejected);
+    assert_eq!(
+        error.message,
+        "The device refused the request (Pause: 500)."
+    );
+    handle.close().await;
+    expect_closed(&mut events, false, "closed").await;
+}
+
+#[tokio::test(flavor = "local")]
+async fn stop_after_reported_end_survives_the_tv_clearing_its_duration() {
+    let m = Peer::start().await;
+    let Opened { handle, mut events } = connect(&driver(), &m).await;
+    let mut unknown = request();
+    unknown.duration_sec = None;
+    m.tv.borrow_mut().pos = "0:01:39".into();
+    handle.load(unknown).await.unwrap();
+    let playing = playback(&mut events, |status| status.state == PlaybackState::Playing).await;
+    assert_eq!(playing.duration_sec, Some(100.0));
+    {
+        let mut tv = m.tv.borrow_mut();
+        tv.state = "STOPPED";
+        tv.duration = "0:00:00";
+        tv.pos = "0:00:00".into();
+    }
+    let ended = playback(&mut events, |status| status.state == PlaybackState::Ended).await;
+    assert_eq!(ended.duration_sec, Some(100.0));
+    assert_eq!(ended.position_sec, 100.0);
 }
 
 #[tokio::test(flavor = "local")]

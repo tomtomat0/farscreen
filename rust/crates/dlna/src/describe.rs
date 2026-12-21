@@ -23,12 +23,21 @@ pub(crate) fn parse_description(
     host: IpAddr,
 ) -> Result<Option<Description>, XmlError> {
     let doc = Document::parse(text)?;
-    // Relative paths still work when a TV advertises an old URLBase.
+    // Keep the advertised directory when a TV still has its old address.
     let base = doc
         .named("URLBase")
         .next()
         .and_then(|n| location.join(n.text.trim()).ok())
-        .and_then(|url| same_host(url, host))
+        .and_then(|mut url| {
+            if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+                return None;
+            }
+            if url.host() != location.host() {
+                url.set_ip_host(host).ok()?;
+                url.set_port(location.port()).ok()?;
+            }
+            same_host(url, host)
+        })
         .unwrap_or_else(|| location.clone());
     let resolve = |path: &str| {
         if path.is_empty() {
@@ -110,24 +119,29 @@ pub(crate) fn format_time(seconds: f64) -> String {
 }
 
 pub(crate) fn parse_time(value: &str) -> Option<f64> {
-    let time = value.trim().trim_start_matches('+');
+    let time = value.trim();
+    let time = time.strip_prefix('+').unwrap_or(time);
     let (hours, rest) = time.split_once(':')?;
     let (minutes, seconds) = rest.split_once(':')?;
-    let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+    let digits = |part: &str| part.bytes().take_while(u8::is_ascii_digit).count();
+    let whole = digits(seconds).min(2);
     if hours.is_empty()
         || minutes.is_empty()
-        || whole.is_empty()
-        || ![hours, minutes, whole, fraction]
-            .into_iter()
-            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+        || whole == 0
+        || digits(hours) != hours.len()
+        || digits(minutes) != minutes.len()
         || minutes.len() > 2
-        || whole.len() > 2
     {
         return None;
     }
+    let end = seconds[whole..]
+        .strip_prefix('.')
+        .map(digits)
+        .filter(|count| *count > 0)
+        .map_or(whole, |count| whole + 1 + count);
     let total = hours.parse::<f64>().ok()? * 3600.0
         + minutes.parse::<f64>().ok()? * 60.0
-        + seconds.parse::<f64>().ok()?;
+        + seconds[..end].parse::<f64>().ok()?;
     total.is_finite().then_some(total)
 }
 

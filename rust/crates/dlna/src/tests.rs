@@ -181,3 +181,29 @@ fn description_refuses_explicit_foreign_control_urls() {
     assert!(checked_url("http://[::1]:4820/ctl", ip6).is_some());
     assert!(checked_url("http://localhost:4820/ctl", host).is_none());
 }
+
+#[test]
+fn stale_url_base_keeps_its_directory_for_relative_controls() {
+    let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let location = checked_url("http://127.0.0.1:4820/discovery/desc.xml", host).unwrap();
+    let text = "<root><URLBase>http://192.0.2.1:9/upnp/renderer/</URLBase><device><UDN>uuid:dlna</UDN>\
+        <serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>\
+        <controlURL>control</controlURL></service></serviceList></device></root>";
+    let description = parse_description(text, &location, host).unwrap().unwrap();
+    assert_eq!(
+        description.av.url.as_str(),
+        "http://127.0.0.1:4820/upnp/renderer/control"
+    );
+}
+
+#[test]
+fn position_keeps_the_legacy_time_prefix_and_rejects_repeated_signs() {
+    assert_eq!(parse_time(" +01:02:05.5 REL_TIME "), Some(3725.5));
+    assert_eq!(parse_time("++01:02:05.5"), None);
+}
+
+#[test]
+fn renderer_text_decodes_case_insensitive_entities_once() {
+    let doc = Document::parse("<a>Den &AMP; Co &aMp;LT;</a>").unwrap();
+    assert_eq!(doc.named("a").next().unwrap().text, "Den & Co &LT;");
+}
