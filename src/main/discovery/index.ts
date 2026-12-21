@@ -91,7 +91,7 @@ export function otherNetworkHint(host: string, lan: LanAddress[]): string | null
   const bits = prefixLength(here.netmask)
   const network = here.address.split('.').map((o, i) => Number(o) & Number(here.netmask.split('.')[i])).join('.')
   return (
-    `Nothing answered at ${host}. That address is not on the network this PC is connected to ` +
+    `No supported receiver answered at ${host}. That address is not on the network this PC is connected to ` +
     `(${here.iface}, ${network}/${bits}), so the device is probably on another network. ` +
     'Connect this PC to the same network as the device, then try again.'
   )
