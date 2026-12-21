@@ -5,8 +5,9 @@
 //!   those names, and the merge of ffprobe's own answer.
 //! - [`subtitles`]: subtitle files next to a film, turned into WebVTT.
 //! - `convert`, `tools` and `prepare`: ffmpeg and delivery to receivers (package 15).
+//! - [`decoder_factory`]: files that Windows cannot decode, decoded by ffmpeg for the engine.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(clippy::await_holding_refcell_ref)]
 
 mod convert;
@@ -25,3 +26,7 @@ pub mod subtitles;
 mod tools;
 
 pub use library::{Decodable, DecodeProbe, Decoded, Library, MediaDeps, MediaOptions};
+pub use tools::decode::{
+    DecodeRequest, DecoderFactory, FfmpegDecoder, Nv12Frame, PCM_CHANNELS, PCM_RATE, PcmChunk,
+    decoder_factory,
+};

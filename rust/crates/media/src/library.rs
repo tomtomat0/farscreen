@@ -87,7 +87,6 @@ pub(crate) struct Entry {
     pub info: ProbeInfo,
     pub sidecars: Vec<Sidecar>,
     /// A picture next to the file (cover.jpg, <name>.jpg).
-    #[allow(dead_code, reason = "read by package 15")]
     pub art: Option<PathBuf>,
 }
 
@@ -122,6 +121,8 @@ pub struct Library {
     deps: MediaDeps,
     state: RefCell<State>,
     events: Events<()>,
+    /// Package 15: tools, encoders and deliveries.
+    pub(crate) delivery: Rc<crate::prepare::Delivery>,
 }
 
 impl Library {
@@ -146,6 +147,7 @@ impl Library {
                 closed: false,
             }),
             events: Events::new(),
+            delivery: crate::prepare::Delivery::new(),
         });
         let base = &library.deps.base;
         base.state.provide("tools", {
@@ -195,12 +197,12 @@ impl Library {
     /// Stops all work: later results are dropped and nothing is saved any more.
     pub fn close(&self) {
         self.state.borrow_mut().closed = true;
+        self.delivery.close();
     }
 
     // ---- seams for package 15 ---------------------------------------------------------------------
 
     /// What ffmpeg detection found. Embedded subtitles appear or go with ffmpeg.
-    #[allow(dead_code, reason = "called by package 15")]
     pub(crate) fn set_tools(&self, tools: ToolsInfo, ffprobe: Option<Ffprobe>) {
         let mut state = self.state.borrow_mut();
         let ffmpeg_changed = state.tools.ffmpeg_path != tools.ffmpeg_path;
@@ -228,7 +230,6 @@ impl Library {
     }
 
     /// A file of the queue with what probing found.
-    #[allow(dead_code, reason = "called by package 15")]
     pub(crate) fn entry(&self, item_id: &str) -> Option<Entry> {
         self.state.borrow().entries.get(item_id).cloned()
     }
@@ -722,28 +723,55 @@ impl MediaLibrary for Library {
         state.entries.get(&id).map(|e| e.item.clone())
     }
 
-    /// Package 15 decides here how the file reaches the receiver.
+    /// Decides how the file reaches the receiver (package 15, `prepare.rs`).
     fn prepare(
         &self,
-        _item: &MediaItem,
-        _receiver: &Receiver,
-        _driver: Rc<dyn ReceiverDriver>,
-        _start_sec: f64,
+        item: &MediaItem,
+        receiver: &Receiver,
+        driver: Rc<dyn ReceiverDriver>,
+        start_sec: f64,
     ) -> Task<Result<PreparedMedia>> {
-        let reason = "Playing files on devices is not available in this version yet.".to_owned();
-        Box::pin(ready(Ok(PreparedMedia::Unsupported { reason })))
+        let state = self.state.borrow();
+        if state.closed {
+            let reason = CLOSING.to_owned();
+            return Box::pin(ready(Ok(PreparedMedia::Unsupported { reason })));
+        }
+        let ask = crate::prepare::Ask {
+            http: self.deps.http.clone(),
+            store: self.deps.base.store.clone(),
+            decode_probe: self.deps.decode_probe.clone(),
+            entry: self.entry(&item.id),
+            subtitle: state.subtitle.clone(),
+            tools: state.tools.clone(),
+        };
+        drop(state);
+        let delivery = self.delivery.clone();
+        let (item, receiver) = (item.clone(), receiver.clone());
+        Box::pin(crate::prepare::prepare(
+            delivery, ask, item, receiver, driver, start_sec,
+        ))
     }
 
-    /// Package 15 looks for ffmpeg here. For now it starts reading the saved queue back.
+    /// Looks for ffmpeg (package 15, `prepare.rs`), then reads the saved queue back once.
     fn refresh_tools(&self) -> Task<ToolsInfo> {
-        let state = self.state.borrow();
-        let start = state.restore.is_none() && !state.closed;
-        let tools = state.tools.clone();
-        drop(state);
-        if start {
-            self.start_restore();
-        }
-        Box::pin(ready(tools))
+        let tools = self.state.borrow().tools.clone();
+        let me = self.me.clone();
+        let apply = Rc::new(move |tools: ToolsInfo, ffprobe: Option<Ffprobe>| {
+            if let Some(me) = me.upgrade() {
+                me.set_tools(tools, ffprobe);
+            }
+        });
+        let me = self.me.clone();
+        let after = Rc::new(move || {
+            let Some(me) = me.upgrade() else { return };
+            let state = me.state.borrow();
+            let start = state.restore.is_none() && !state.closed;
+            drop(state);
+            if start {
+                me.start_restore();
+            }
+        });
+        self.delivery.refresh(tools, apply, after)
     }
 
     fn events(&self) -> &Events<()> {
