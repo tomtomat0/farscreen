@@ -111,8 +111,8 @@ settings! {
     /// Keep 5.1 surround tracks untouched when a receiver can take them.
     SurroundPassthrough surround_passthrough "surroundPassthrough": bool = true, Value::as_bool;
     LaunchAtLogin launch_at_login "launchAtLogin": bool = false, Value::as_bool;
-    /// Look for new versions on GitHub and download them in the background.
-    AutoUpdate auto_update "autoUpdate": bool = true, Value::as_bool;
+    /// Look for new versions on GitHub and download them in the background. Off until the user turns it on.
+    AutoUpdate auto_update "autoUpdate": bool = false, Value::as_bool;
     ShowNotifications show_notifications "showNotifications": bool = true, Value::as_bool;
     KeepAwake keep_awake "keepAwake": bool = true, Value::as_bool;
     /// Allow phones to connect as a remote at all.

@@ -468,6 +468,9 @@ Keep electron-builder for packaging, for every release: `electron-builder --win 
 
 Newest version that 7.1 allows in `releases.atom`, then `latest.yml` of that release, then the installer. First check after 30 s, then every 4 h; the same states and texts.
 
+- Automatic checks run only while `autoUpdate` is on, and it is **off by default** (main 491d34c). Turning it on checks within 30 s. **Check now** always works and downloads; the download installs on quit or with Restart to update. A saved choice is kept.
+- The Rust installer is the normal way to upgrade, including from the Electron version: same app id and folder (7.1), so the old uninstaller removes the Electron files and `%APPDATA%\Farscreen` stays.
+
 - All https from `github.com` and where it redirects. The file name may not contain a path. Size and SHA-512 must match, and the version must be higher than ours; we never go back.
 - Download to `%LOCALAPPDATA%\farscreen-updater\pending`. Directly before the start the hash is computed again, through a handle that denies writing and stays open until the installer runs.
 - A copy counts as installed when `Uninstall Farscreen.exe` is beside the exe and the uninstall entry names its folder. app looks and passes the folder to update. Others show `unavailable`.

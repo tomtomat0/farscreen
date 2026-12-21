@@ -11,7 +11,7 @@
     "convertUnsupportedMedia": true,
     "surroundPassthrough": true,
     "launchAtLogin": true,
-    "autoUpdate": true,
+    "autoUpdate": false,
     "showNotifications": true,
     "keepAwake": true,
     "remoteEnabled": false,
@@ -36,7 +36,7 @@
     "convertUnsupportedMedia": true,
     "surroundPassthrough": true,
     "launchAtLogin": true,
-    "autoUpdate": true,
+    "autoUpdate": false,
     "showNotifications": true,
     "keepAwake": true,
     "remoteEnabled": false,
@@ -50,8 +50,8 @@
     "stopShortcut": ""
   },
   "changedKeys": [
-    {"a":{"deviceName":"","quality":"auto","frameRate":30,"maxHeight":0,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":0,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":false,"autoUpdate":true,"showNotifications":true,"keepAwake":true,"remoteEnabled":true,"remoteInputEnabled":false,"serverPort":0,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"system","panelShortcut":"CommandOrControl+Shift+F","stopShortcut":""},"b":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":2.5,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":true,"autoUpdate":true,"showNotifications":true,"keepAwake":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"},"out":["deviceName","quality","frameRate","maxHeight","underscanPercent","launchAtLogin","remoteEnabled","remoteInputEnabled","serverPort","theme","panelShortcut","stopShortcut"]},
-    {"a":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":2.5,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":true,"autoUpdate":true,"showNotifications":true,"keepAwake":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"},"b":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":2.5,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":true,"autoUpdate":true,"showNotifications":true,"keepAwake":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"},"out":[]}
+    {"a":{"deviceName":"","quality":"auto","frameRate":30,"maxHeight":0,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":0,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":false,"autoUpdate":false,"showNotifications":true,"keepAwake":true,"remoteEnabled":true,"remoteInputEnabled":false,"serverPort":0,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"system","panelShortcut":"CommandOrControl+Shift+F","stopShortcut":""},"b":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":2.5,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":true,"autoUpdate":false,"showNotifications":true,"keepAwake":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"},"out":["deviceName","quality","frameRate","maxHeight","underscanPercent","launchAtLogin","remoteEnabled","remoteInputEnabled","serverPort","theme","panelShortcut","stopShortcut"]},
+    {"a":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":2.5,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":true,"autoUpdate":false,"showNotifications":true,"keepAwake":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"},"b":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":2.5,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":true,"autoUpdate":false,"showNotifications":true,"keepAwake":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"},"out":[]}
   ],
   "isValidShortcut": [
     {"in":"CommandOrControl+Shift+F","out":true},
@@ -111,7 +111,7 @@
     {"patch":"x"},
     {"patch":5},
     {"patch":["quality"]},
-    {"patch":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":2.5,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":true,"autoUpdate":true,"showNotifications":true,"keepAwake":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"},"defaults":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"underscanPercent":2.5,"launchAtLogin":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"}},
+    {"patch":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"sendAudio":true,"muteLocalAudio":false,"underscanPercent":2.5,"preferMotion":false,"convertUnsupportedMedia":true,"surroundPassthrough":true,"launchAtLogin":true,"autoUpdate":false,"showNotifications":true,"keepAwake":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"enableCast":true,"enableDlna":true,"enableAirplay":true,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"},"defaults":{"deviceName":"Studio","quality":"sharp","frameRate":60,"maxHeight":1440,"underscanPercent":2.5,"launchAtLogin":true,"remoteEnabled":false,"remoteInputEnabled":true,"serverPort":4811,"theme":"dark","panelShortcut":"","stopShortcut":"Ctrl+Alt+S"}},
     {"patch":{"unknown":1,"quality":"max"},"defaults":{"quality":"max"},"other":{"quality":"max"}},
     {"patch":{"serverPort":1,"panelShortcut":"A","quality":"max"},"defaults":{"quality":"max"},"other":{"quality":"max"},"rejected":["serverPort","panelShortcut"],"refusal":{"code":"invalid","message":"Use Ctrl or Alt together with another key for a shortcut."}},
     {"patch":{"serverPort":1,"sendAudio":null},"rejected":["sendAudio","serverPort"],"refusal":{"code":"invalid","message":"Use a port between 1024 and 65535, or 0 for automatic."}},
@@ -396,8 +396,8 @@
     {"patch":{"launchAtLogin":[1]},"rejected":["launchAtLogin"],"refusal":{"code":"invalid","message":"That setting has a value Farscreen cannot use."}},
     {"patch":{"launchAtLogin":{}},"rejected":["launchAtLogin"],"refusal":{"code":"invalid","message":"That setting has a value Farscreen cannot use."}},
     {"patch":{"autoUpdate":null},"rejected":["autoUpdate"],"refusal":{"code":"invalid","message":"That setting has a value Farscreen cannot use."}},
-    {"patch":{"autoUpdate":true}},
-    {"patch":{"autoUpdate":false},"defaults":{"autoUpdate":false},"other":{"autoUpdate":false}},
+    {"patch":{"autoUpdate":true},"defaults":{"autoUpdate":true},"other":{"autoUpdate":true}},
+    {"patch":{"autoUpdate":false}},
     {"patch":{"autoUpdate":""},"rejected":["autoUpdate"],"refusal":{"code":"invalid","message":"That setting has a value Farscreen cannot use."}},
     {"patch":{"autoUpdate":"x"},"rejected":["autoUpdate"],"refusal":{"code":"invalid","message":"That setting has a value Farscreen cannot use."}},
     {"patch":{"autoUpdate":0},"rejected":["autoUpdate"],"refusal":{"code":"invalid","message":"That setting has a value Farscreen cannot use."}},
