@@ -304,7 +304,8 @@ export const DEFAULT_SETTINGS: Settings = {
   convertUnsupportedMedia: true,
   surroundPassthrough: true,
   launchAtLogin: false,
-  autoUpdate: true,
+  // Off until the user turns it on; running a newer installer still updates an installed copy.
+  autoUpdate: false,
   showNotifications: true,
   keepAwake: true,
   remoteEnabled: true,

@@ -70,6 +70,7 @@ export function createUpdater(deps: UpdaterDeps): Updater {
   let relaunch = false
   let disposed = false
   const timers: Array<ReturnType<typeof setTimeout>> = []
+  let offSettings: (() => void) | undefined
 
   const set = (next: UpdateInfo): void => {
     info = next
@@ -140,6 +141,13 @@ export function createUpdater(deps: UpdaterDeps): Updater {
     first.unref?.()
     every.unref?.()
     timers.push(first, every)
+    // Turning automatic updates on checks soon, instead of at the next interval.
+    offSettings = store.on('settings', (_settings, changed) => {
+      if (!changed.includes('autoUpdate') || !store.settings.autoUpdate) return
+      const soon = setTimeout(automatic, deps.firstCheckMs ?? FIRST_CHECK_MS)
+      soon.unref?.()
+      timers.push(soon)
+    })
   }
 
   return {
@@ -165,6 +173,7 @@ export function createUpdater(deps: UpdaterDeps): Updater {
     },
     dispose() {
       disposed = true
+      offSettings?.()
       for (const t of timers) clearTimeout(t)
     },
   }

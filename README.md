@@ -43,7 +43,7 @@ Send your Windows screen, a single window, your computer's sound or a media file
 
 Download `Farscreen-Setup-<version>.exe` from [Releases](../../releases) and run it. It installs for your Windows account only, so it needs no administrator rights, and adds Farscreen to the Start menu. Windows may warn that the installer is unsigned; choose **More info → Run anyway**.
 
-Farscreen keeps itself up to date: new releases download in the background and install the next time you quit Farscreen, or straight away with **Restart to update** in the panel. You can turn this off, or check by hand, in Settings → About.
+To update, run the installer of a newer version over the installed one: it replaces the app and keeps your settings. Or use **Check now** in Settings → About. You can also turn on **Download updates automatically** there: new releases then download in the background and install the next time you quit Farscreen, or straight away with **Restart to update** in the panel. Automatic updates are off in new installs.
 
 Optional: install ffmpeg for file conversion, for example with `winget install Gyan.FFmpeg`. Farscreen finds it on its own.
 
@@ -68,7 +68,7 @@ The installer build fails if the project folder's path is very long (NSIS cannot
 
 1. Set the new version in `package.json`, for example `0.1.0-alpha.3`.
 2. Commit, then tag and push: `git tag v0.1.0-alpha.3` and `git push origin main --tags`.
-3. The **Release** workflow tests, builds and publishes a release with the installer and its update files; it shows as Latest on the repo page. Installed copies pick it up within a few hours.
+3. The **Release** workflow tests, builds and publishes a release with the installer and its update files; it shows as Latest on the repo page. Installed copies with automatic updates on pick it up within a few hours.
 
 Installed copies only update from releases that contain the `.yml` update file, so publish through the workflow (or `npm run release` with `GH_TOKEN` set), not by uploading an installer by hand.
 
