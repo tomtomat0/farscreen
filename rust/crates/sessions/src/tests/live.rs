@@ -1070,11 +1070,14 @@ async fn live_formats_without_mirroring_fall_back_to_hls() {
     *w.airplay.formats.borrow_mut() = vec![hls.clone()];
     let mut tv = receiver("atv", Airplay);
     tv.capabilities.live_video = true;
+    // Fast when it mirrors; HLS is seconds behind all the same.
+    tv.capabilities.live_latency = LatencyClass::Realtime;
     w.add_receiver(tv);
     w.connect("atv", Some(screen())).await;
+    let session = w.session("atv").unwrap();
     assert_eq!(
-        w.session("atv").unwrap().transport,
-        Some(TransportKind::Hls)
+        (session.transport, session.latency),
+        (Some(TransportKind::Hls), Some(LatencyClass::Seconds))
     );
     let conn = w.conn(Airplay);
     *w.airplay.formats.borrow_mut() = vec![LiveFormat::AirplayMirror { audio: true }, hls.clone()];

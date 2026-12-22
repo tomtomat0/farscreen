@@ -220,7 +220,7 @@ impl Worker {
 
     fn run(mut self) {
         let _apartment = Apartment::enter();
-        prioritize();
+        let _priority = prioritize();
         if let Err(err) = self.serve() {
             tracing::error!(%err, "computer sound is not available");
             self.shared.set_status(Status::Failed(err.into()));

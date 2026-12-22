@@ -7,7 +7,10 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+};
 use windows::core::w;
 
 use super::timeline::{Counters, Timeline};
@@ -227,7 +230,7 @@ impl Drop for Finish {
 }
 
 fn serve(control: &Control, mut sink: PcmSink) {
-    prioritize();
+    let _priority = prioritize();
     while let Some(block) = control.queue.pop() {
         sink(PcmBlock {
             frame_index: block.frame_index,
@@ -240,12 +243,24 @@ fn serve(control: &Control, mut sink: PcmSink) {
     }
 }
 
-/// Better scheduling under load. Threads work without it, too. Windows takes the setting back when
-/// the thread ends.
-pub(super) fn prioritize() {
+/// Better scheduling under load, until it is dropped on the same thread. Windows does not close the
+/// handle when the thread ends.
+pub(super) struct Priority(Option<HANDLE>);
+
+/// Threads work without it, too.
+pub(super) fn prioritize() -> Priority {
     let mut task = 0;
     // SAFETY: plain call with a constant name.
-    let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) };
+    Priority(unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) }.ok())
+}
+
+impl Drop for Priority {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: from AvSetMmThreadCharacteristicsW, given back once.
+            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+        }
+    }
 }
 
 /// The source's side of a subscription.

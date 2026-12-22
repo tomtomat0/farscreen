@@ -338,7 +338,11 @@ impl Session {
             LiveFormat::Hls { .. } => TransportKind::Hls,
             _ => TransportKind::LiveHttp,
         });
-        st.latency = Some(receiver.capabilities.live_latency);
+        // HLS waits for whole segments, whatever else the receiver could do.
+        st.latency = Some(match format {
+            LiveFormat::Hls { .. } => LatencyClass::Seconds,
+            _ => receiver.capabilities.live_latency,
+        });
         Ok(())
     }
 

@@ -168,7 +168,7 @@ impl Drop for PcmFeed {
 }
 
 fn run(shared: &Shared, timer: &Timer) {
-    prioritize();
+    let _priority = prioritize();
     let mut consumers = Consumers::default();
     let mut samples = Vec::new();
     loop {
