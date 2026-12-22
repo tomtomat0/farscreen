@@ -14,6 +14,7 @@ $folder = Join-Path $env:LOCALAPPDATA 'Programs\farscreen'
 $exe = Join-Path $folder 'Farscreen.exe'
 $data = Join-Path $env:APPDATA 'Farscreen'
 $settings = Join-Path $data 'farscreen.json'
+$state = Join-Path $data 'Local State'
 $log = Join-Path $data 'logs\farscreen.log'
 $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\597c7842-3f17-5941-8eee-2649de727d08'
 New-Item -ItemType Directory -Force $Logs | Out-Null
@@ -85,10 +86,13 @@ Invoke-Installer $Old @('/S')
 Start-Process $exe -ArgumentList '--hidden'
 Wait-Until 'the Electron version serves its page' 90 { Test-Page }
 Wait-Until 'it wrote its settings' 30 { Test-Path $settings }
-Start-Sleep -Seconds 3
+# Chromium writes the key of the stored secrets some seconds later.
+Wait-Until 'it wrote the key of its secrets' 60 { (Test-Path $state) -and (Get-Content $state -Raw) -match 'encrypted_key' }
 Get-Farscreen | Stop-Process -Force
 Wait-Until 'it ended' 20 { (Get-Farscreen).Count -eq 0 }
 $before = Get-Content $settings -Raw | ConvertFrom-Json
+$secrets = $before.credentials | ConvertTo-Json -Compress
+Assert-That 'it stored a secret, the pairing of the phone remote' ($secrets -match 'pairing')
 $before.settings | Add-Member -Force NoteProperty deviceName 'Upgrade test'
 $before.settings | Add-Member -Force NoteProperty theme 'dark'
 [IO.File]::WriteAllText($settings, ($before | ConvertTo-Json -Depth 20))
@@ -100,7 +104,10 @@ Invoke-Installer $New @('--updated', '/S')
 Wait-Until 'the old version ended' 20 { (Get-Farscreen).Count -eq 0 }
 Assert-Installed
 Test-Rust 'after-upgrade' @('--hidden') 65
-$after = (Get-Content $settings -Raw | ConvertFrom-Json).settings
+$file = Get-Content $settings -Raw | ConvertFrom-Json
+$after = $file.settings
+Assert-That 'the stored secrets could be read' ((Get-Content (Join-Path $Logs 'after-upgrade.log') -Raw) -notmatch 'cannot be read|made a new key')
+Assert-That 'the stored secrets were kept' (($file.credentials | ConvertTo-Json -Compress) -eq $secrets)
 Assert-That 'the device name was kept' ($after.deviceName -eq 'Upgrade test')
 Assert-That 'the theme was kept' ($after.theme -eq 'dark')
 Test-Rust 'panel' @('--show-panel') 15
