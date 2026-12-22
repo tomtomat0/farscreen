@@ -3,12 +3,13 @@
 # then is published, so a release is never visible without its latest.yml.
 # Opt-in builds (v0.1.0-rust.N) become pre-releases that are never "Latest"; every other tag is a
 # full release shown as Latest, as release.yml did for the Electron version.
-# Run it by hand (Actions, Release (Rust), Run workflow) to build without publishing.
+# A push to rust-rewrite, or a run by hand, builds and tests the same without publishing.
 name: Release (Rust)
 
 on:
   push:
     tags: ['v*']
+    branches: [rust-rewrite]
   workflow_dispatch:
 
 permissions:
@@ -129,13 +130,27 @@ jobs:
           node scripts/release-rust.mjs build --exe rust/target/release/Farscreen.exe \
             --out out/release-rust --logs out/release-rust-logs --publish never $dry
 
+      # On this throwaway machine: the last Electron version upgraded in place, then a first install.
+      - name: Upgrade and first install
+        shell: pwsh
+        timeout-minutes: 12
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release download v0.1.0-alpha.3 --pattern '*.exe' --dir out/electron
+          rust/installer/tests/upgrade.ps1 -Version $env:VERSION `
+            -Old "$PWD/out/electron/Farscreen-Setup-0.1.0-alpha.3.exe" `
+            -New "$PWD/out/release-rust/Farscreen-Setup-$env:VERSION.exe"
+
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: installer-rust
           path: |
             out/release-rust/*
             out/release-rust-logs/*
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/')
@@ -146,7 +161,9 @@ jobs:
         run: |
           tag="v$VERSION"
           if [ "$CHANNEL" = "rust" ]; then flags="--prerelease --latest=false"; else flags="--latest"; fi
-          gh release create "$tag" --draft --verify-tag --title "Farscreen $VERSION" --generate-notes $flags
+          notes="docs/releases/$VERSION.md"
+          if [ -f "$notes" ]; then text=(--notes-file "$notes"); else text=(--generate-notes); fi
+          gh release create "$tag" --draft --verify-tag --title "Farscreen $VERSION" "${text[@]}" $flags
           gh release upload "$tag" out/release-rust/Farscreen-Setup-$VERSION.exe \
             out/release-rust/Farscreen-Setup-$VERSION.exe.blockmap out/release-rust/latest.yml
           gh release edit "$tag" --draft=false $flags

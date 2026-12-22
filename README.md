@@ -1,11 +1,11 @@
 # Farscreen
 
 [![Latest release](https://img.shields.io/github/v/release/tomtomat0/farscreen?include_prereleases&sort=semver&label=release&style=flat-square)](https://github.com/tomtomat0/farscreen/releases/latest)
-[![Release build](https://img.shields.io/github/actions/workflow/status/tomtomat0/farscreen/release.yml?label=build&style=flat-square)](https://github.com/tomtomat0/farscreen/actions/workflows/release.yml)
+[![Release build](https://img.shields.io/github/actions/workflow/status/tomtomat0/farscreen/release-rust.yml?label=build&style=flat-square)](https://github.com/tomtomat0/farscreen/actions/workflows/release-rust.yml)
 [![Downloads](https://img.shields.io/github/downloads/tomtomat0/farscreen/total?style=flat-square)](https://github.com/tomtomat0/farscreen/releases)
 [![License: GPL-3.0](https://img.shields.io/github/license/tomtomat0/farscreen?style=flat-square)](LICENSE)
 [![Windows 10 and 11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square)](#install)
-[![Built with Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white&style=flat-square)](https://www.electronjs.org/)
+[![Built with Rust](https://img.shields.io/badge/Rust-native-B7410E?logo=rust&logoColor=white&style=flat-square)](rust/ARCHITECTURE.md)
 
 Send your Windows screen, a single window, your computer's sound or a media file to the TVs, speakers and browsers on your network.
 
@@ -51,10 +51,21 @@ Windows Firewall will ask whether Farscreen may use the network. Allow private n
 
 ## Build from source
 
-Requires Node.js 26 or later.
+Farscreen is written in Rust (`rust/`); its pages for the panel, the browser and the phone remote are TypeScript (`src/`). It needs Node.js 26 or later, the Rust toolchain `1.100.1-x86_64-pc-windows-gnu`, MinGW-w64 and CMake.
 
 ```powershell
 npm install
+npm run build      # the pages
+cd rust
+cargo run -p farscreen-app --release   # a development copy with its own settings, on this PC only
+cargo test --workspace
+```
+
+`rust/ARCHITECTURE.md` describes the design, and the header of `scripts/release-rust.mjs` how the installer is built.
+
+The Electron version up to 0.1.0 is still in `src/main` and no longer released:
+
+```powershell
 npm start          # build and run
 npm test           # run the test suite
 npm run typecheck
@@ -66,18 +77,17 @@ The installer build fails if the project folder's path is very long (NSIS cannot
 
 ## Releasing
 
-1. Set the new version in `package.json`, for example `0.1.0-alpha.3`.
-2. Commit, then tag and push: `git tag v0.1.0-alpha.3` and `git push origin main --tags`.
-3. The **Release** workflow tests, builds and publishes a release with the installer and its update files; it shows as Latest on the repo page. Installed copies with automatic updates on pick it up within a few hours.
+1. Set the new version in `package.json`, `package-lock.json` and `rust/Cargo.toml`, for example `0.2.0-alpha.1`, and write `docs/releases/<version>.md`.
+2. Commit, then tag and push the tag: `git tag v0.2.0-alpha.1` and `git push origin v0.2.0-alpha.1`.
+3. The **Release (Rust)** workflow tests, builds and publishes a release with the installer and its update files; it shows as Latest on the repo page. Installed copies with automatic updates on pick it up within a few hours.
 
-Installed copies only update from releases that contain the `.yml` update file, so publish through the workflow (or `npm run release` with `GH_TOKEN` set), not by uploading an installer by hand.
+Installed copies only update from releases that contain the `.yml` update file, so publish through the workflow, not by uploading an installer by hand.
 
 ## Known limits
 
 - Apple TV mirroring sends sound as ALAC; receivers that accept only AAC-ELD for screen sound get the picture only.
 - The mouse pointer is always shown when sending a whole screen.
-- Bluetooth discovery is not supported; add devices by address instead.
-- H.264 encoding for real-time mirroring runs in software, so very busy 1080p screens may use a lot of CPU.
+- An Apple TV found over Bluetooth can be on another network. Connecting works only if your PC can reach that network.
 
 ## License
 
