@@ -3,13 +3,13 @@
 # then is published, so a release is never visible without its latest.yml.
 # Opt-in builds (v0.1.0-rust.N) become pre-releases that are never "Latest"; every other tag is a
 # full release shown as Latest, as release.yml did for the Electron version.
-# A push to rust-rewrite, or a run by hand, builds and tests the same without publishing.
+# A push to main, or a run by hand, builds and tests the same without publishing.
 name: Release (Rust)
 
 on:
   push:
     tags: ['v*']
-    branches: [rust-rewrite]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
