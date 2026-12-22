@@ -76,6 +76,19 @@ tracing-subscriber = "0.3"
 url = "2.5.9"
 windows = "0.101"
 windows-core = "0.101"
+# Linux only (LINUX.md): capture, encoding, windows and desktop services.
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "file_chooser", "global_shortcuts", "inhibit", "remote_desktop", "screencast", "settings"] }
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+gtk = "0.19"
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+jpeg-encoder = "0.7"
+libc = "0.2"
+libpulse-binding = "2.30"
+webkit2gtk = "3.1"
+x11rb = "0.14"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 winresource = { version = "0.1.34", default-features = false }
 
 [profile.dev]

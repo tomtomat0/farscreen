@@ -21,3 +21,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 farscreen-core = { workspace = true, features = ["testing"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

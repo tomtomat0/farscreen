@@ -37,15 +37,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
-windows = { workspace = true, features = [
-  "Win32_Foundation",
-  "Win32_System_Console",
-  "Win32_System_ProcessStatus",
-  "Win32_System_Registry",
-  "Win32_System_Threading",
-  "Win32_UI_Shell",
-  "Win32_UI_WindowsAndMessaging",
-] }
 
 [dev-dependencies]
 farscreen-core = { workspace = true, features = ["testing"] }
@@ -56,3 +47,17 @@ winresource.workspace = true
 [[bin]]
 name = "Farscreen"
 path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Console",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

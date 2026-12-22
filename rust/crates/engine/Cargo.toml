@@ -21,6 +21,11 @@ parking_lot.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+farscreen-core = { workspace = true, features = ["testing"] }
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
@@ -32,9 +37,11 @@ windows = { workspace = true, features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
-[dev-dependencies]
-farscreen-core = { workspace = true, features = ["testing"] }
+[target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_ProcessStatus",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

@@ -20,6 +20,9 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
@@ -29,7 +32,7 @@ windows = { workspace = true, features = [
   "Win32_System_WindowsProgramming",
 ] }
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 windows = { workspace = true, features = [
   "Win32_Graphics_Dwm",
   "Win32_System_LibraryLoader",

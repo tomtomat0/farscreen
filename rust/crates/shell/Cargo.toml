@@ -17,10 +17,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-webview2-com = "0.39.1"
 
 # webview2-com exposes types of windows 0.62, so this crate uses that version instead of the workspace's.
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62.2"
 features = [
   "Win32_Foundation",
@@ -45,3 +44,15 @@ tracing-subscriber.workspace = true
 [[example]]
 name = "tray"
 required-features = ["testing"]
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd.workspace = true
+gtk.workspace = true
+ksni.workspace = true
+libc.workspace = true
+webkit2gtk.workspace = true
+x11rb.workspace = true
+zbus.workspace = true
