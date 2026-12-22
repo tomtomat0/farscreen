@@ -2,141 +2,17 @@
 //! standby, the end of the session with a slow core, WM_CLOSE from another program and the count
 //! of starts that did not last (ARCHITECTURE.md 2.6, 2.7, 7.2, 8).
 //!
-//! Every copy binds 127.0.0.1 on a port of its own in 4879-4889 and keeps its data in a temp
+//! Every copy binds 127.0.0.1 on a port of its own in 4878-4889 and keeps its data in a temp
 //! folder. Each is killed by its process handle if a test fails.
 
+mod support;
+
 use farscreen_core::testing::TempFolder;
-use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use serde_json::json;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-const EXE: &str = env!("CARGO_BIN_EXE_Farscreen");
-/// A debug build reads ffmpeg, displays and devices; generous, as tests may run side by side.
-const START_LIMIT: Duration = Duration::from_secs(20);
-/// The watchdog ends the process after 12 s; an orderly end takes far less.
-const QUIT_LIMIT: Duration = Duration::from_secs(5);
-
-struct Farscreen {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: mpsc::Receiver<Value>,
-    instance: String,
-}
-
-impl Farscreen {
-    fn start(data: &Path, port: u16, extra: &[&str]) -> Self {
-        let instance = format!("farscreen-test-{}-{port}", std::process::id());
-        let mut command = Command::new(EXE);
-        command
-            .args(["--stdio", "--no-focus", "--port", &port.to_string()])
-            .arg("--data-dir")
-            .arg(data)
-            .args(["--instance", &instance])
-            .args(extra)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().expect("Farscreen.exe starts");
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let (send, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                match serde_json::from_str(&line) {
-                    Ok(value) => {
-                        if send.send(value).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => eprintln!("not JSON: {line} ({error})"),
-                }
-            }
-        });
-        let stdin = child.stdin.take();
-        Self {
-            child,
-            stdin,
-            lines,
-            instance,
-        }
-    }
-
-    fn send(&mut self, message: Value) {
-        let stdin = self.stdin.as_mut().expect("stdin is open");
-        writeln!(stdin, "{message}").expect("the program reads stdin");
-        stdin.flush().expect("the program reads stdin");
-    }
-
-    /// The first report `{"farscreen": kind}` within `limit`, skipping states.
-    fn report(&self, kind: &str, limit: Duration) -> Value {
-        let end = Instant::now() + limit;
-        loop {
-            let left = end.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) if line["farscreen"] == kind => return line,
-                Ok(_) => {}
-                Err(error) => panic!("no {kind} within {limit:?}: {error}"),
-            }
-        }
-    }
-
-    /// The answer to one command.
-    fn run(&mut self, command: Value) -> Value {
-        let kind = command["type"].clone();
-        self.send(command);
-        let end = Instant::now() + Duration::from_secs(10);
-        loop {
-            let left = end.saturating_duration_since(Instant::now());
-            let line = self.lines.recv_timeout(left).expect("an answer");
-            if line["farscreen"] == "result" && line["type"] == kind {
-                return line["result"].clone();
-            }
-        }
-    }
-
-    /// Waits for the process to end, at most `limit`.
-    fn exit(&mut self, limit: Duration) -> Option<i32> {
-        let end = Instant::now() + limit;
-        while Instant::now() < end {
-            if let Some(status) = self.child.try_wait().expect("the process can be asked") {
-                return Some(status.code().unwrap_or(-1));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        None
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for Farscreen {
-    fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            self.kill();
-        }
-    }
-}
-
-fn log(data: &Path) -> String {
-    std::fs::read_to_string(data.join("logs").join("farscreen.log")).unwrap_or_default()
-}
-
-/// Seeds the settings file so a copy with the real shell leaves the desktop alone: no panel on
-/// the first start, no global shortcut and no notifications.
-fn not_first_run(data: &Path) {
-    let file = json!({
-        "version": 1,
-        "settings": { "showNotifications": false, "panelShortcut": "", "stopShortcut": "" },
-        "values": { "launchedBefore": true },
-    });
-    std::fs::write(data.join("farscreen.json"), file.to_string()).expect("the folder is writable");
-}
+use support::{EXE, Farscreen, QUIT_LIMIT, START_LIMIT, log, not_first_run};
 
 #[test]
 fn start_a_command_and_quit_within_limits() {
@@ -176,6 +52,25 @@ fn the_end_of_stdin_quits() {
     app.report("ready", START_LIMIT);
     drop(app.stdin.take());
     assert_eq!(app.exit(QUIT_LIMIT), Some(0));
+}
+
+/// After a crash while this computer was silenced, its sound comes back before anything else. The
+/// marker file names a device that does not exist, so nothing on this computer is touched.
+#[test]
+fn a_device_left_muted_by_a_crash_is_unmuted_at_the_start() {
+    let data = TempFolder::new();
+    let marker = data.path().join("muted-devices.txt");
+    std::fs::write(&marker, "farscreen-test-no-such-device").unwrap();
+    let mut app = Farscreen::start(data.path(), 4878, &["--headless"]);
+    app.report("ready", START_LIMIT);
+    app.send(json!({ "control": "quit" }));
+    assert_eq!(app.exit(QUIT_LIMIT), Some(0));
+    let log = log(data.path());
+    let tried = log.find("a muted sound device is gone, it is unmuted when it returns");
+    let stopping = log.find("shutting down");
+    assert!(tried.is_some() && tried < stopping, "{log}");
+    // Its line stays until the device is back.
+    assert!(marker.exists());
 }
 
 /// Harnesses on .NET start stdin with a byte order mark; the first line still counts.
