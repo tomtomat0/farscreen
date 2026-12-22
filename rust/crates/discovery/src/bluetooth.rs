@@ -195,7 +195,7 @@ pub fn default_source() -> Option<std::rc::Rc<dyn BluetoothSource>> {
 pub(crate) const PROBE_GAP: Duration = Duration::from_secs(300);
 /// Probes at once, so a flood of fake adverts cannot make Farscreen spray requests.
 pub(crate) const MAX_PROBES: usize = 4;
-/// Probes per scan window. Measured: 20 Apple TVs in one classroom corridor.
+/// Probes per scan window. Measured: 20 Apple TVs along one corridor.
 pub(crate) const MAX_PROBES_PER_WINDOW: usize = 32;
 /// Addresses kept at all. When the list is full, a new address takes the place of one where
 /// nothing ever answered and that may be probed again anyway; without such a place it is ignored.
@@ -402,10 +402,10 @@ mod tests {
 
     #[test]
     fn airplay_targets_are_read_from_the_observed_layout_and_nothing_else() {
-        // A classroom Apple TV: flags 0x03, seed, 192.168.7.228.
-        let apple_tv = [0x09, 0x06, 0x03, 0x1c, 192, 168, 7, 228];
+        // An Apple TV: flags 0x03, seed, 192.168.40.228.
+        let apple_tv = [0x09, 0x06, 0x03, 0x1c, 192, 168, 40, 228];
         let target = airplay_target(&apple_tv).unwrap();
-        assert_eq!(target.address, Ipv4Addr::new(192, 168, 7, 228));
+        assert_eq!(target.address, Ipv4Addr::new(192, 168, 40, 228));
         assert_eq!(target.flags, 0x03);
         // A Mac: another announcement first, then the target with flags 0x13 and a longer body.
         let mac = [
@@ -425,9 +425,9 @@ mod tests {
             // Cut off within the address.
             &[0x09, 0x06, 0x03, 0x1c, 192, 168],
             // Too short a body for an address.
-            &[0x09, 0x05, 0x03, 0x1c, 192, 168, 7],
+            &[0x09, 0x05, 0x03, 0x1c, 192, 168, 40],
             // A length beyond the end hides the target behind it.
-            &[0x10, 0xff, 0x01, 0x09, 0x06, 0x03, 0x1c, 192, 168, 7, 228],
+            &[0x10, 0xff, 0x01, 0x09, 0x06, 0x03, 0x1c, 192, 168, 40, 228],
             // Phones, watches, AirPods: nearby info, handoff, proximity pairing.
             &[0x10, 0x05, 0x01, 0x18, 0x44, 0x22, 0x11],
             &[
@@ -447,7 +447,7 @@ mod tests {
         let wifi = lan_address([172, 16, 30, 105], 20);
         let own = [wifi, lan_address([192, 168, 56, 1], 24)];
         for ok in [
-            [192, 168, 7, 228],
+            [192, 168, 40, 228],
             [10, 1, 2, 3],
             [172, 16, 0, 5],
             [172, 31, 255, 254],
@@ -465,8 +465,8 @@ mod tests {
             [255, 255, 255, 255],
             [0, 0, 0, 0],
             [100, 64, 0, 1],
-            [192, 168, 7, 0],
-            [192, 168, 7, 255],
+            [192, 168, 40, 0],
+            [192, 168, 40, 255],
             // This computer, and the network and broadcast address of its /20.
             [172, 16, 30, 105],
             [192, 168, 56, 1],
@@ -488,7 +488,7 @@ mod tests {
         for bad in [
             [172, 16, 8, 0],
             [172, 16, 15, 255],
-            [192, 168, 7, 255],
+            [192, 168, 40, 255],
             [10, 0, 1, 0],
         ] {
             assert!(!may_probe(bad.into(), &own), "{bad:?}");
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn only_airplay_targets_leave_the_sink_and_it_never_blocks() {
         let (sink, mut events) = BleSink::channel(2);
-        let target = [0x09, 0x06, 0x03, 0x1c, 192, 168, 7, 228];
+        let target = [0x09, 0x06, 0x03, 0x1c, 192, 168, 40, 228];
         assert!(!sink.manufacturer_data(0x0006, &target, -60), "not Apple");
         assert!(!sink.manufacturer_data(APPLE_COMPANY_ID, &[0x10, 0x02, 1, 2], -60));
         assert!(sink.manufacturer_data(APPLE_COMPANY_ID, &target, -61));
@@ -520,7 +520,7 @@ mod tests {
             "full"
         );
         let first = events.try_recv().unwrap();
-        let address = Ipv4Addr::new(192, 168, 7, 228);
+        let address = Ipv4Addr::new(192, 168, 40, 228);
         assert_eq!(first, BleEvent::Target { address, rssi: -61 });
         drop(events);
         assert!(sink.is_closed());
@@ -531,7 +531,7 @@ mod tests {
     fn each_address_is_probed_once_per_gap_and_a_window_has_a_cap() {
         let start = Instant::now();
         let mut targets = Targets::default();
-        let address = Ipv4Addr::new(192, 168, 7, 228);
+        let address = Ipv4Addr::new(192, 168, 40, 228);
         assert_eq!(targets.heard(address, start), Next::Probe);
         assert_eq!(targets.heard(address, start), Next::Nothing, "busy");
         let draft = receiver_draft("airplay:atv", ReceiverFamily::Airplay);
@@ -562,7 +562,7 @@ mod tests {
             "another network: ask again"
         );
         // A probe that finds nothing waits just as long.
-        let other = Ipv4Addr::new(192, 168, 7, 229);
+        let other = Ipv4Addr::new(192, 168, 40, 229);
         assert_eq!(targets.heard(other, start), Next::Probe);
         assert_eq!(
             targets.probed(other, Vec::new(), start, QUIET),
@@ -613,7 +613,7 @@ mod tests {
     fn a_full_list_makes_room_but_keeps_receivers_and_the_gap_of_each_address() {
         let start = Instant::now();
         let mut targets = Targets::default();
-        let tv = Ipv4Addr::new(192, 168, 7, 228);
+        let tv = Ipv4Addr::new(192, 168, 40, 228);
         targets.heard(tv, start);
         let draft = receiver_draft("airplay:atv", ReceiverFamily::Airplay);
         targets.probed(tv, vec![draft], start, QUIET);
@@ -625,7 +625,7 @@ mod tests {
             targets.probed(fake(n), Vec::new(), start, QUIET);
         }
         assert_eq!(targets.heard.len(), MAX_ADDRESSES);
-        let newcomer = Ipv4Addr::new(192, 168, 7, 230);
+        let newcomer = Ipv4Addr::new(192, 168, 40, 230);
         let half = start + PROBE_GAP / 2;
         targets.new_window();
         assert_eq!(
@@ -681,8 +681,8 @@ mod tests {
         let start = Instant::now();
         let mut targets = Targets::default();
         let (old, new) = (
-            Ipv4Addr::new(192, 168, 7, 228),
-            Ipv4Addr::new(192, 168, 7, 230),
+            Ipv4Addr::new(192, 168, 40, 228),
+            Ipv4Addr::new(192, 168, 40, 230),
         );
         let draft = receiver_draft("airplay:atv", ReceiverFamily::Airplay);
         for address in [old, new] {

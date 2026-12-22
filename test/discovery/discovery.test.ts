@@ -194,16 +194,16 @@ test('connect by address: helpful errors', async () => {
 test('connect by address: says when the address is on none of our networks', async () => {
   const wifi = { address: '172.16.30.105', netmask: '255.255.240.0', iface: 'Wi-Fi', virtual: false }
   const vm = { address: '192.168.69.1', netmask: '255.255.255.0', iface: 'VMnet8', virtual: true }
-  const hint = otherNetworkHint('192.168.7.228', [wifi, vm])
-  assert.match(hint ?? '', /at 192\.168\.7\.228\. That address is not on the network this PC is connected to \(Wi-Fi, 172\.16\.16\.0\/20\)/)
+  const hint = otherNetworkHint('192.168.40.228', [wifi, vm])
+  assert.match(hint ?? '', /at 192\.168\.40\.228\. That address is not on the network this PC is connected to \(Wi-Fi, 172\.16\.16\.0\/20\)/)
   // On one of our networks (virtual ones too), or no network known: the usual message.
   assert.equal(otherNetworkHint('172.16.20.9', [wifi, vm]), null)
   assert.equal(otherNetworkHint('192.168.69.7', [wifi, vm]), null)
-  assert.equal(otherNetworkHint('192.168.7.228', [vm]), null)
-  assert.equal(otherNetworkHint('192.168.7.228', []), null)
+  assert.equal(otherNetworkHint('192.168.40.228', [vm]), null)
+  assert.equal(otherNetworkHint('192.168.40.228', []), null)
 
   const { discovery } = setup([{ family: 'cast', probe: async () => [] }], {}, undefined, [wifi])
-  await assert.rejects(discovery.addByAddress('192.168.7.228'), (e: FarscreenError) => e.code === 'unreachable' && /another network/.test(e.message))
+  await assert.rejects(discovery.addByAddress('192.168.40.228'), (e: FarscreenError) => e.code === 'unreachable' && /another network/.test(e.message))
   await assert.rejects(discovery.addByAddress('172.16.20.9'), (e: FarscreenError) => /No supported receiver answered at 172\.16\.20\.9/.test(e.message))
 })
 

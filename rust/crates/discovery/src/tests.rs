@@ -396,10 +396,10 @@ async fn connect_by_address_says_when_the_address_is_on_another_network() {
         is_virtual: true,
     };
     let both = [wifi.clone(), vm.clone()];
-    let hint = crate::other_network_hint([192, 168, 7, 228].into(), &both).unwrap();
+    let hint = crate::other_network_hint([192, 168, 40, 228].into(), &both).unwrap();
     assert!(
         hint.contains(
-            "at 192.168.7.228. That address is not on the network this PC is connected to \
+            "at 192.168.40.228. That address is not on the network this PC is connected to \
              (Wi-Fi, 172.16.16.0/20)"
         ),
         "{hint}"
@@ -414,11 +414,11 @@ async fn connect_by_address_says_when_the_address_is_on_another_network() {
         None
     );
     assert_eq!(
-        crate::other_network_hint([192, 168, 7, 228].into(), &[vm]),
+        crate::other_network_hint([192, 168, 40, 228].into(), &[vm]),
         None
     );
     assert_eq!(
-        crate::other_network_hint([192, 168, 7, 228].into(), &[]),
+        crate::other_network_hint([192, 168, 40, 228].into(), &[]),
         None
     );
 
@@ -429,7 +429,7 @@ async fn connect_by_address_says_when_the_address_is_on_another_network() {
     let t = setup_with(vec![cast], quick_options(), None, net);
     let error = t
         .discovery
-        .add_by_address("192.168.7.228".into())
+        .add_by_address("192.168.40.228".into())
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Unreachable);
@@ -797,8 +797,8 @@ use crate::bluetooth::{BleEvent, MAX_PROBES, MAX_PROBES_PER_WINDOW, PROBE_GAP};
 use crate::discovery::{BT_BACKGROUND_WINDOW, BT_SWEEP_WINDOW};
 use farscreen_model::{BluetoothState, DiscoverySource};
 
-const ATV: [u8; 4] = [192, 168, 7, 228];
-const ATV_ID: &str = "airplay:192.168.7.228";
+const ATV: [u8; 4] = [192, 168, 40, 228];
+const ATV_ID: &str = "airplay:192.168.40.228";
 const INTERVAL: Duration = Duration::from_secs(60);
 
 /// What the drivers were asked.
@@ -898,7 +898,7 @@ async fn apple_tvs_heard_over_bluetooth_are_probed_by_airplay_listed_and_aged() 
     let tv = t.registry.get(ATV_ID).unwrap();
     assert!(tv.online);
     assert_eq!(tv.source, DiscoverySource::Bluetooth);
-    assert_eq!(*probes.airplay.borrow(), ["192.168.7.228"]);
+    assert_eq!(*probes.airplay.borrow(), ["192.168.40.228"]);
     assert_eq!(probes.others.get(), 0, "only the AirPlay driver probes");
     assert_eq!(state.snapshot().receivers.len(), 1);
     assert_eq!(tv.pinned, None, "nothing is pinned");
@@ -1009,7 +1009,7 @@ async fn bluetooth_finds_what_mdns_does_not_and_never_takes_the_label_from_other
     settle().await;
     let service = MdnsService {
         kind: "_airplay._tcp.local".into(),
-        name: "ATV228-01".into(),
+        name: "Meeting room".into(),
         host: "atv.local".into(),
         addresses: vec![IpAddr::from(ATV)],
         port: 7000,
@@ -1023,7 +1023,7 @@ async fn bluetooth_finds_what_mdns_does_not_and_never_takes_the_label_from_other
     assert_eq!(source(&t.registry, ATV_ID), Some(DiscoverySource::Mdns));
 
     // mDNS loses it; Bluetooth takes over in the next window.
-    let (kind, name) = ("_airplay._tcp.local".to_owned(), "ATV228-01".to_owned());
+    let (kind, name) = ("_airplay._tcp.local".to_owned(), "Meeting room".to_owned());
     t.discovery
         .inject(Msg::Cache(CacheEvent::Down { kind, name }));
     settle().await;
@@ -1041,7 +1041,7 @@ async fn bluetooth_finds_what_mdns_does_not_and_never_takes_the_label_from_other
     // Another source finds it: the Bluetooth label goes and stays gone.
     let service = MdnsService {
         kind: "_airplay._tcp.local".into(),
-        name: "ATV228-01".into(),
+        name: "Meeting room".into(),
         host: "atv.local".into(),
         addresses: vec![IpAddr::from(ATV)],
         port: 7000,
@@ -1057,11 +1057,11 @@ async fn bluetooth_finds_what_mdns_does_not_and_never_takes_the_label_from_other
 
     // Added by address: it is the user's now.
     tokio::time::sleep(INTERVAL).await;
-    bt.hear([192, 168, 7, 229]);
+    bt.hear([192, 168, 40, 229]);
     settle().await;
-    let other = "airplay:192.168.7.229";
+    let other = "airplay:192.168.40.229";
     assert_eq!(source(&t.registry, other), Some(DiscoverySource::Bluetooth));
-    let added = t.discovery.add_by_address("192.168.7.229".into()).await;
+    let added = t.discovery.add_by_address("192.168.40.229".into()).await;
     assert_eq!(added.unwrap().len(), 1);
     let pinned = t.registry.get(other).unwrap();
     assert_eq!(pinned.source, DiscoverySource::Manual);
@@ -1313,7 +1313,7 @@ async fn receivers_that_mdns_lists_do_not_use_up_the_probes_of_a_window() {
     }
     assert!(bt.hear(ATV));
     settle().await;
-    assert_eq!(*probes.airplay.borrow(), ["192.168.7.228"]);
+    assert_eq!(*probes.airplay.borrow(), ["192.168.40.228"]);
     assert_eq!(online(&t.registry, ATV_ID), Some(true));
     t.discovery.stop().await;
 }
@@ -1353,20 +1353,20 @@ async fn a_tv_that_moves_to_another_address_stays_online_and_follows_it() {
     settle().await;
     assert_eq!(
         host(&t.registry, "airplay:atv").as_deref(),
-        Some("192.168.7.228")
+        Some("192.168.40.228")
     );
     // A new lease: only the new address is heard from now on.
     let mut events = t.registry.events().subscribe();
     for k in 1..=8 {
         tokio::time::sleep_until(t0 + INTERVAL * k + Duration::from_millis(5)).await;
         assert_eq!(online(&t.registry, "airplay:atv"), Some(true), "window {k}");
-        assert!(bt.hear([192, 168, 7, 230]));
+        assert!(bt.hear([192, 168, 40, 230]));
         settle().await;
         assert_eq!(online(&t.registry, "airplay:atv"), Some(true), "window {k}");
     }
     assert_eq!(
         host(&t.registry, "airplay:atv").as_deref(),
-        Some("192.168.7.230")
+        Some("192.168.40.230")
     );
     let mut offline = 0;
     while let Some(event) = events.try_recv() {
@@ -1395,7 +1395,7 @@ async fn another_address_answering_as_a_tv_that_is_still_heard_does_not_take_it_
         assert!(bt.hear(ATV));
         settle().await;
         let now = host(&t.registry, "airplay:atv");
-        assert_eq!(now.as_deref(), Some("192.168.7.228"), "window {k}");
+        assert_eq!(now.as_deref(), Some("192.168.40.228"), "window {k}");
     }
     assert!(
         asked.borrow().iter().any(|a| a == "10.20.0.5"),

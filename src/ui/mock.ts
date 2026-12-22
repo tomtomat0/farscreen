@@ -30,7 +30,7 @@ function receivers(): Receiver[] {
     receiver({ id: 'dlna:office', family: 'dlna', name: 'Office projector', kind: 'tv', host: '192.168.1.77', online: false, pinned: true, source: 'manual', capabilities: caps(everything) }),
     // An Apple TV on a routed network that only Bluetooth heard of.
     receiver({
-      id: 'airplay:atv228', family: 'airplay', name: 'ATV228-01', kind: 'tv', host: '192.168.7.228', port: 7000, model: 'AppleTV3,2', source: 'bluetooth',
+      id: 'airplay:meeting', family: 'airplay', name: 'Meeting room', kind: 'tv', host: '192.168.40.228', port: 7000, model: 'AppleTV3,2', source: 'bluetooth',
       capabilities: caps({ ...everything, liveLatency: 'realtime' }),
     }),
   ]

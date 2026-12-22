@@ -107,7 +107,7 @@ test('what a receiver can take', () => {
 })
 
 test('receivers only Bluetooth heard of say so, and Bluetooth being off is mentioned while AirPlay is on', () => {
-  const atv = receiver('ATV228-01', { family: 'airplay', model: 'AppleTV3,2', source: 'bluetooth' })
+  const atv = receiver('Meeting room', { family: 'airplay', model: 'AppleTV3,2', source: 'bluetooth' })
   assert.equal(describeReceiver(atv, { ok: true }, { kind: 'audio' }), 'AppleTV3,2 · Found over Bluetooth')
   assert.equal(describeReceiver({ ...atv, auth: 'pin' }, { ok: true }, null), 'AppleTV3,2 · Asks for a code · Found over Bluetooth')
   // Found by mDNS or added by address as well: the label goes.
