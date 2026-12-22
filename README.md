@@ -45,6 +45,23 @@ Download `Farscreen-Setup-<version>.exe` from [Releases](../../releases) and run
 
 To update, run the installer of a newer version over the installed one: it replaces the app and keeps your settings. Or use **Check now** in Settings → About. You can also turn on **Download updates automatically** there: new releases then download in the background and install the next time you quit Farscreen, or straight away with **Restart to update** in the panel. Automatic updates are off in new installs.
 
+### Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tomtomat0/farscreen/main/install.sh | sh
+```
+
+[`install.sh`](install.sh) gets the latest release for x86_64, checks it, and installs the `.deb` with apt or the `.rpm` with dnf or zypper, which asks for your password. On other systems it installs below `~/.local` without root. Run it again to update. Options go after `sh -s --`:
+
+| Option | Does |
+|---|---|
+| `--user` | installs below `~/.local` in any case |
+| `--version X.Y.Z` | installs that version |
+| `--uninstall` | removes Farscreen and keeps your settings |
+| `--dry-run` | downloads and checks, and only shows what it would run |
+
+### ffmpeg
+
 Optional: install ffmpeg for file conversion, for example with `winget install Gyan.FFmpeg`. Farscreen finds it on its own.
 
 Windows Firewall will ask whether Farscreen may use the network. Allow private networks, or devices won't be able to fetch the stream.
