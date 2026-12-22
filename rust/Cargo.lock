@@ -512,6 +512,7 @@ dependencies = [
  "farscreen-net",
  "farscreen-platform",
  "farscreen-raop",
+ "farscreen-rtc",
  "farscreen-server",
  "farscreen-sessions",
  "farscreen-shell",

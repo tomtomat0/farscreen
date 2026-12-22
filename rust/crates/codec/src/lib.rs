@@ -9,6 +9,7 @@ mod aac;
 mod error;
 mod jpeg;
 mod mf;
+mod mfapi;
 mod reader;
 
 pub use aac::{AAC_FRAME, AacEncoder};

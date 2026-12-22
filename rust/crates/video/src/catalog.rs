@@ -13,10 +13,10 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, MFCreateTransformActivate, MFMediaType_Video,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_H264, MFVideoFormat_NV12,
+    IMFActivate, IMFAttributes, MFMediaType_Video, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264,
+    MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -24,6 +24,7 @@ use crate::clock::Timestamp;
 use crate::d3d::{Adapter, AdapterId};
 use crate::error::{Context, Result, VideoError};
 use crate::mf::{attribute_string, create_attributes};
+use crate::mfapi::{MFCreateTransformActivate, MFTEnum2};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderInfo {
@@ -197,8 +198,8 @@ fn enumerate(adapter: Option<AdapterId>) -> Result<Vec<Entry>> {
         MFTEnum2(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG(kind.0 | MFT_ENUM_FLAG_SORTANDFILTER.0),
-            Some(&input),
-            Some(&output),
+            &input,
+            &output,
             &attributes,
             &mut list,
             &mut count,

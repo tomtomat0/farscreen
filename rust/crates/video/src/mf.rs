@@ -7,8 +7,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
     MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
     MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_VERSION,
-    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType, MFMediaType_Video,
-    MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoFormat_NV12,
+    MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_LITE, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
     MFVideoTransferMatrix_BT709,
 };
@@ -16,8 +15,11 @@ use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::core::{GUID, PWSTR};
 
 use crate::d3d::Device;
-use crate::error::{Context, Result};
+use crate::error::{Context, Result, VideoError};
 use crate::geometry::Size;
+use crate::mfapi::{
+    self, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateMediaType, MFShutdown, MFStartup,
+};
 
 /// COM stays up until the process ends. Entering and leaving it per thread crashes: the windows
 /// crate keeps pointers to WinRT factories in statics, and when the last thread leaves, Windows
@@ -36,9 +38,18 @@ pub(crate) struct Runtime(());
 impl Runtime {
     pub fn enter() -> Result<Self> {
         start_com()?;
+        // `NoEncoder`, as to the user it is one: the encoders are part of Media Foundation.
+        mfapi::platform_available().map_err(missing)?;
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.context("start Media Foundation")?;
         Ok(Self(()))
     }
+}
+
+/// For Windows N without the Media Feature Pack.
+fn missing(error: windows::core::Error) -> VideoError {
+    VideoError::NoEncoder(format!(
+        "Media Foundation is missing, Windows N needs the Media Feature Pack: {error}"
+    ))
 }
 
 impl Drop for Runtime {
@@ -118,5 +129,18 @@ pub(crate) fn attribute_u32(attributes: &IMFAttributes, key: &GUID) -> u32 {
             debug_assert!(err.code() == MF_E_ATTRIBUTENOTFOUND, "{err}");
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::ERROR_MOD_NOT_FOUND;
+
+    #[test]
+    fn windows_n_without_media_features_has_no_encoder_and_says_why() {
+        let error = missing(ERROR_MOD_NOT_FOUND.into());
+        assert!(matches!(error, VideoError::NoEncoder(_)));
+        assert!(error.to_string().contains("Media Feature Pack"), "{error}");
     }
 }

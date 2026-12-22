@@ -33,6 +33,7 @@ use farscreen_engine::{Engine, EngineOptions, Sources};
 use farscreen_media::{Decodable, DecodeProbe, Decoded};
 use farscreen_platform::{Platform, PlatformDeps};
 use farscreen_raop::Raop;
+use farscreen_rtc::audio::LocalMute;
 use farscreen_shell::{Instance, Shell, ShellHandle, ShellOptions, acquire_instance};
 use farscreen_store::{JsonStore, LockFile};
 use serde_json::{Value, json};
@@ -302,6 +303,9 @@ fn core_thread(
     let stdio = profile.stdio;
     runtime.block_on(async move {
         let base = base_deps(&profile);
+        // After a crash while this computer was silenced for a receiver (3.2, rule 10). Touches
+        // no sound device without a marker file.
+        LocalMute::new(profile.mute_marker()).restore();
         let pinned = base.store.value(PINNED_KEY) == Some(Value::Bool(true));
         let app = App::compose(real_parts(profile, base.clone(), lock, to_core));
         let unhandled = app.unhandled();

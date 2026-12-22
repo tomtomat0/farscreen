@@ -23,6 +23,7 @@ farscreen-model.workspace = true
 farscreen-net.workspace = true
 farscreen-platform.workspace = true
 farscreen-raop.workspace = true
+farscreen-rtc.workspace = true
 farscreen-server.workspace = true
 farscreen-sessions.workspace = true
 farscreen-shell.workspace = true

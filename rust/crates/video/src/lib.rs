@@ -32,6 +32,7 @@ pub mod h264;
 mod jpeg;
 mod ladder;
 mod mf;
+mod mfapi;
 mod outlet;
 mod pacing;
 mod pipeline;

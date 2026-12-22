@@ -17,6 +17,10 @@ pub enum CodecError {
     /// The file is not there or not readable.
     #[error("the file cannot be read: {0}")]
     File(String),
+    /// Media Foundation is not there: Windows N without the Media Feature Pack. AIFF still
+    /// opens, and media turns to ffmpeg for other files.
+    #[error("Media Foundation is missing: {0}")]
+    NoMediaFoundation(windows::core::Error),
     /// Nothing in the file can be decoded by this Windows. ffmpeg may be able to.
     #[error("no decoder for this file: {0}")]
     Unsupported(String),
@@ -38,6 +42,7 @@ impl CodecError {
     fn user_text(&self) -> (ErrorCode, &'static str) {
         match self {
             Self::File(_) => (ErrorCode::Invalid, "The file could not be opened."),
+            Self::NoMediaFoundation(_) => (ErrorCode::Unsupported, NO_MEDIA_FOUNDATION),
             Self::Unsupported(_) => (
                 ErrorCode::Unsupported,
                 "This file format cannot be played here.",
@@ -59,6 +64,9 @@ impl CodecError {
         }
     }
 }
+
+/// For Windows N, whose media features are an optional download.
+pub(crate) const NO_MEDIA_FOUNDATION: &str = "This Windows has no media features. Install the Media Feature Pack in the Windows settings under Optional features, then restart the computer.";
 
 /// Errors of the file system, unlike those of Media Foundation, are plain Windows errors.
 fn is_disk_error(error: &windows::core::Error) -> bool {
@@ -97,7 +105,7 @@ impl<T> Context<T> for Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Foundation::ERROR_NETNAME_DELETED;
+    use windows::Win32::Foundation::{ERROR_MOD_NOT_FOUND, ERROR_NETNAME_DELETED};
     use windows::Win32::Media::MediaFoundation::MF_E_INVALID_FILE_FORMAT;
 
     #[test]
@@ -113,5 +121,13 @@ mod tests {
         assert!(drive.contains("interrupted"), "{drive}");
         let file = text(MF_E_INVALID_FILE_FORMAT.into());
         assert!(file.contains("damaged"), "{file}");
+    }
+
+    #[test]
+    fn windows_n_without_media_features_is_named() {
+        let missing = CodecError::NoMediaFoundation(ERROR_MOD_NOT_FOUND.into());
+        let error = FarscreenError::from(missing);
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(error.message.contains("Media Feature Pack"), "{error}");
     }
 }

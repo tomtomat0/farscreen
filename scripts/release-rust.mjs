@@ -147,9 +147,10 @@ export function stage({ exe, appDir, mingwBin, dryRun }) {
   for (const [file, info] of Object.entries(report.files)) {
     log(`${file} imports ${[...info.imports, ...info.delayed.map(d => `${d} (delayed)`)].join(', ')}`)
   }
-  // Not a failure: the fix is delay-loading in the crates, and most users do not run an N edition.
+  // The crates open Media Foundation at run time (their mfapi.rs). A call of the windows crate's own
+  // MF functions brings the import back.
   if (report.notOnWindowsN.length) {
-    console.warn(`[release-rust] note: ${report.notOnWindowsN.map(m => `${m.dll} (by ${m.by})`).join(', ')} imported normally: the program will not start on Windows N without the Media Feature Pack`)
+    fail(`${report.notOnWindowsN.map(m => `${m.dll} (by ${m.by})`).join(', ')} imported normally: the program would not start on Windows N without the Media Feature Pack`)
   }
   if (report.wrongMachine.length) fail(`not x64: ${report.wrongMachine.join(', ')}`)
   if (report.missing.length) fail(`DLLs that are neither part of Windows nor installed: ${report.missing.map(m => `${m.dll} (by ${m.by})`).join(', ')}`)

@@ -1,12 +1,13 @@
 // Builds the Rust part of THIRD_PARTY_NOTICES.md from what cargo links into Farscreen.exe: every
 // crate with its licence and its own licence files (so copyright lines are kept), plus the parts
-// that are not crates (fairplay's LGPL, the MinGW-w64 runtime, the Rust standard library,
-// WebView2Loader.dll). Fails on any licence outside ALLOWED.
+// that are not crates (fairplay's LGPL, the MinGW-w64 runtime, the Rust standard library with
+// its crates, WebView2Loader.dll). Fails on any licence outside ALLOWED.
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readToolchain, stdNotices } from './std-notices.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 
@@ -117,9 +118,11 @@ export function licenceFiles(dir, depth = 4) {
 /** Name of a licence text by its wording, for headings only. */
 export function kindOf(text) {
   if (/Apache License[\s\S]{0,40}Version 2\.0/i.test(text)) return 'Apache-2.0'
-  if (/Permission is hereby granted, free of charge/i.test(text)) return 'MIT'
-  if (/Permission to use, copy, modify, and(\/or)? distribute/i.test(text)) return 'ISC'
+  // Before MIT, whose first sentence the Unicode licence shares.
   if (/UNICODE LICENSE|Unicode, Inc\./i.test(text)) return 'Unicode'
+  if (/Permission is hereby granted, free of charge/i.test(text)) return 'MIT'
+  // The same sentences without the condition on the copyright notice are 0BSD.
+  if (/Permission to use, copy, modify, and(\/or)? distribute/i.test(text)) return /provided\s+that\s+the\s+above/i.test(text) ? 'ISC' : '0BSD'
   if (/free and unencumbered software released into the public domain/i.test(text)) return 'Unlicense'
   if (/Redistribution and use in source and binary forms/i.test(text)) return 'BSD'
   if (/Mozilla Public License/i.test(text)) return 'MPL'
@@ -169,6 +172,29 @@ function staticText(name) {
   return normalise(readFileSync(join(here, 'licenses', name), 'utf8'))
 }
 
+/** The standard library's own parts and crates; their texts are among the licence texts. */
+function stdSection(std, version) {
+  const inTree = std.inTree.map(e => `- ${e.path === '.' ? 'everything not named below' : e.path ? `\`${e.path}\`` : 'files that Rust\'s list leaves unnamed'}: ${e.license}. Copyright ${e.copyright.join('; ')}`)
+  return [
+    `The Rust standard library (\`std\`, \`core\`, \`alloc\` and the crates they are built from) of Rust`,
+    `${version} is linked into the program. What follows is taken from the notice files of that Rust`,
+    'toolchain (`share/doc/rust`), for the parts that are compiled for Windows. The licence texts are',
+    'among those below, marked "Rust std"; where a text has no copyright line of its own, the holders',
+    'are those named here.',
+    '',
+    'Its own source:',
+    '',
+    ...inTree,
+    '',
+    'Crates from crates.io that are compiled into it:',
+    '',
+    '| Crate | Version | Licence | Authors |',
+    '|---|---|---|---|',
+    ...std.crates.map(c => `| ${c.name} | ${c.version}${c.exact ? '' : ` (texts of ${c.notice.version})`} | ${c.notice.license.replace(/\|/g, '/')} | ${c.notice.authors.replace(/\s*<[^>]*>/g, '').replace(/\|/g, '/') || 'the project\'s contributors'} |`),
+    ...(std.crates.every(c => c.exact) ? [] : ['', 'Where another version is named, the toolchain holds no notice for the exact one, and the texts are', 'those of the nearest version of the same crate that it has.']),
+  ]
+}
+
 /** Renders the generated section, from BEGIN to END. */
 export function renderNotices(rustDir, crates = shippedCrates(rustDir), options = {}) {
   const registry = crates.filter(c => !c.local)
@@ -182,8 +208,21 @@ export function renderNotices(rustDir, crates = shippedCrates(rustDir), options 
     if (!['GPL-3.0-or-later', 'LGPL-3.0-or-later'].includes(pkg.license)) throw new Error(`${own}: own crate with licence ${pkg.license}`)
   }
 
+  const std = options.std ?? stdNotices(readToolchain(rustDir, TARGET, RUST_VERSION))
+  for (const { name, license } of [...std.crates.map(c => ({ name: c.name, license: c.notice.license })), ...std.inTree.map(e => ({ name: e.path, license: e.license }))]) {
+    if (!licenceAllowed(license)) throw new Error(`Rust standard library: licence not in the allowed list: ${name} (${license})`)
+  }
+
   const groups = new Map()
   const withoutFile = []
+  const addText = (raw, use) => {
+    const text = normalise(raw)
+    if (!text) return
+    const key = keyOf(text)
+    const group = groups.get(key) ?? { text, kind: kindOf(text), uses: [] }
+    group.uses.push(use)
+    groups.set(key, group)
+  }
   for (const c of registry) {
     const dir = dirname(c.pkg.manifest_path)
     const files = licenceFiles(dir)
@@ -192,15 +231,10 @@ export function renderNotices(rustDir, crates = shippedCrates(rustDir), options 
       if (existsSync(declared) && !files.includes(declared)) files.push(declared)
     }
     if (!files.length) withoutFile.push(c)
-    for (const file of files) {
-      const text = normalise(readFileSync(file, 'utf8'))
-      if (!text) continue
-      const key = keyOf(text)
-      const group = groups.get(key) ?? { text, kind: kindOf(text), uses: [] }
-      group.uses.push(`${c.name} ${c.version} (${relative(dir, file).replace(/\\/g, '/')})`)
-      groups.set(key, group)
-    }
+    for (const file of files) addText(readFileSync(file, 'utf8'), `${c.name} ${c.version} (${relative(dir, file).replace(/\\/g, '/')})`)
   }
+  for (const c of std.crates) for (const f of c.notice.files) addText(f.text, `Rust std: ${c.name} ${c.notice.version} (${f.name})`)
+  for (const f of std.texts) addText(f.text, `Rust std (${f.name})`)
 
   const row = c => {
     const kind = c.procMacro ? ' (build time)' : ''
@@ -235,11 +269,7 @@ export function renderNotices(rustDir, crates = shippedCrates(rustDir), options 
     '',
     '### Rust standard library',
     '',
-    'The Rust standard library (`std`, `core`, `alloc` and the crates they are built from) of Rust',
-    `${options.rustVersion ?? RUST_VERSION} is linked into the program. It is licensed under MIT OR Apache-2.0; the texts are`,
-    'among the licence texts below. It contains code of further authors under compatible licences, which',
-    'the Rust project lists with their notices in `share/doc/rust/COPYRIGHT-library.html` of that Rust',
-    'release. Those notices are not reproduced here yet.',
+    ...stdSection(std, options.rustVersion ?? RUST_VERSION),
     '',
     '### MinGW-w64 runtime and libgcc',
     '',
@@ -267,7 +297,7 @@ export function renderNotices(rustDir, crates = shippedCrates(rustDir), options 
       '',
     )
   }
-  out.push('### Licence texts', '', 'Each text is reproduced from the files of the crates named above it.', '')
+  out.push('### Licence texts', '', 'Each text is reproduced from the files of the crates named above it, those marked "Rust std" from the notice files of the Rust toolchain.', '')
   // The Apache License is long and its terms are the same in nearly every crate; only the appendix
   // (often with the crate's copyright line) differs. Each wording of the terms is printed once.
   const termsShown = new Map()

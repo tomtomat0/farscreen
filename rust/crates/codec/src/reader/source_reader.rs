@@ -14,9 +14,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_VIDEO_ROTATION, MF_PD_DURATION, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_ASYNC_CALLBACK, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFAudioFormat_Float,
-    MFCreateAttributes, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
-    MFVideoFormat_NV12,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFAudioFormat_Float, MFMediaType_Audio,
+    MFMediaType_Video, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HRESULT, HSTRING, Ref, implement};
@@ -29,6 +28,7 @@ use super::worker::{Answer, Message, OpenSource, Source};
 use super::{Picture, Sound, Track, Wanted};
 use crate::error::{CodecError, Context, Result};
 use crate::mf::{Runtime, media_type, number, with_bytes};
+use crate::mfapi::{self, MFCreateAttributes, MFCreateSourceReaderFromURL};
 
 const READ: &str = "read the file";
 const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
@@ -132,6 +132,7 @@ pub(super) fn open(
 ) -> Result<OpenSource> {
     const WHAT: &str = "open the file";
     let runtime = Runtime::enter()?;
+    mfapi::read_write_available().map_err(CodecError::NoMediaFoundation)?;
     let callback: IMFSourceReaderCallback = Callback {
         source: number,
         outbox: outbox.clone(),

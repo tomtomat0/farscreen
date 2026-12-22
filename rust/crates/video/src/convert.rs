@@ -23,8 +23,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFSample, IMFVideoSampleAllocatorEx,
-    MF_E_SAMPLEALLOCATOR_EMPTY, MF_SA_D3D11_BINDFLAGS, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateVideoSampleAllocatorEx,
+    MF_E_SAMPLEALLOCATOR_EMPTY, MF_SA_D3D11_BINDFLAGS,
 };
 use windows::core::{GUID, Interface};
 
@@ -35,6 +34,7 @@ use crate::error::{Context, Result};
 use crate::feed::{Colors, Matrix, PixelFormat};
 use crate::geometry::{Size, layout_inside};
 use crate::mf::{create_attributes, nv12_type};
+use crate::mfapi::{MFCreateMemoryBuffer, MFCreateSample, MFCreateVideoSampleAllocatorEx};
 
 /// Enough for the picture being repeated, the ones inside the encoder and one being drawn.
 const MAX_TEXTURES: u32 = 8;
@@ -99,9 +99,7 @@ impl Converter {
         let video_context = device.context.cast().context("open the video processor")?;
         let allocator = || -> windows::core::Result<IMFVideoSampleAllocatorEx> {
             unsafe {
-                let mut raw = std::ptr::null_mut();
-                MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
-                let allocator = IMFVideoSampleAllocatorEx::from_raw(raw);
+                let allocator = MFCreateVideoSampleAllocatorEx()?;
                 allocator.SetDirectXManager(manager)?;
                 let attributes = create_attributes()?;
                 let mut binding = D3D11_BIND_RENDER_TARGET;

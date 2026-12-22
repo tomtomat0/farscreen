@@ -10,7 +10,8 @@ import { dirname, join, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { checkFolder, isMingwRuntime, isSystemDll, readImports } from '../pe.mjs'
-import { BEGIN, END, kindOf, licenceAllowed, spliceNotices } from '../notices.mjs'
+import { BEGIN, END, kindOf, licenceAllowed, renderNotices, spliceNotices } from '../notices.mjs'
+import { crateOfRmeta, noticeFor, parseCrates, parseInTree, stdNotices } from '../std-notices.mjs'
 import { atomFeed, electronUpdateCheck, sha512 } from '../updater-check.mjs'
 import {
   APP_GUID, cargoVersion, channelOf, checkBlockmap, checkDefines, checkFeed, checkLatestYml, checkTemplates,
@@ -110,6 +111,25 @@ test('folder check: follows DLLs beside the exe, reports missing, unused and wro
   }
 })
 
+test('staging fails on a normal import of Media Foundation', () => {
+  const dir = temp()
+  try {
+    const exe = join(dir, 'exe')
+    const named = Buffer.from('WebView2Loader.dll\0', 'utf16le')
+    const withLoader = pe => (named.copy(pe, 0xe00), pe)
+    let n = 0
+    const staged = () => stage({ exe, appDir: join(dir, `app${n++}`), dryRun: true })
+    for (const dll of ['mfplat.dll', 'MFReadWrite.dll', 'mf.dll']) {
+      writeFileSync(exe, withLoader(fakePe({ imports: ['KERNEL32.dll', dll] })))
+      assert.throws(staged, /imported normally: the program would not start on Windows N/, dll)
+    }
+    writeFileSync(exe, withLoader(fakePe({ imports: ['KERNEL32.dll'] })))
+    assert.deepEqual(staged().notOnWindowsN, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('licence expressions', () => {
   for (const ok of ['MIT', 'MIT OR Apache-2.0', 'MIT/Apache-2.0', 'Apache-2.0 WITH LLVM-exception', 'GPL-2.0-only OR MIT',
     '(MIT OR Apache-2.0) AND Unicode-3.0',
@@ -125,6 +145,10 @@ test('licence kinds', () => {
   assert.equal(kindOf('Apache License\n   Version 2.0, January 2004'), 'Apache-2.0')
   assert.equal(kindOf('Permission is hereby granted, free of charge, to any person'), 'MIT')
   assert.equal(kindOf('Redistribution and use in source and binary forms'), 'BSD')
+  assert.equal(kindOf('UNICODE LICENSE V3\nPermission is hereby granted, free of charge, to any person'), 'Unicode')
+  const isc = 'Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted'
+  assert.equal(kindOf(`${isc}, provided that the\nabove copyright notice appear in all copies.`), 'ISC')
+  assert.equal(kindOf(`${isc}.`), '0BSD')
 })
 
 test('notices: the section goes before "Not included", is replaced in place, needs both markers', () => {
@@ -134,6 +158,49 @@ test('notices: the section goes before "Not included", is replaced in place, nee
   const second = spliceNotices(first, `${BEGIN}\nB\n${END}`)
   assert.equal(second, first.replace('\nA\n', '\nB\n'))
   assert.throws(() => spliceNotices(`x\n${BEGIN}\n`, `${BEGIN}\n${END}`), /one of the markers/)
+})
+
+// The form of COPYRIGHT-library.html and COPYRIGHT.html of Rust 1.100.1 (shortened).
+const crateHtml = (name, version, text) => `<h3>📦 ${name}-${version}</h3>
+<p><b>Authors:</b> A &#60;a@example.org&#62;</p><p><b>License:</b> MIT</p>
+<details><summary><code>LICENSE-MIT</code></summary>
+<pre>\n${text}\n</pre></details>`
+const entryHtml = (path, inner = '') => `<div style="x"><p><b>File/Directory:</b> ${path && `<code>${path}</code>`}</p><p><b>License:</b> MIT</p><p><b>Copyright:</b> ${path || 'nobody'}</p>${inner}</div>`
+const stdHtml = crates => `<h2 id="in-tree-files">In-tree files</h2>
+${entryHtml('.', entryHtml('library/core/src/unicode', entryHtml('mod.rs')) + entryHtml('') + entryHtml('library/std/src/sys/fuchsia.rs'))}
+<h2 id="out-of-tree-dependencies">Out-of-tree dependencies</h2>${crates}`
+
+test('notices of the Rust standard library: read from the toolchain files', () => {
+  const list = parseCrates(stdHtml(crateHtml('rustc-demangle', '0.1.28', 'say &#34;hi&#34; &amp; go') + crateHtml('gimli', '0.34.0', 'g')))
+  assert.deepEqual([...list.keys()], ['rustc-demangle 0.1.28', 'gimli 0.34.0'])
+  const first = list.get('rustc-demangle 0.1.28')
+  assert.equal(first.license, 'MIT')
+  assert.equal(first.authors, 'A <a@example.org>')
+  assert.deepEqual(first.files.map(f => [f.name, f.text.trim()]), [['LICENSE-MIT', 'say "hi" & go']])
+  assert.deepEqual(parseInTree(stdHtml('')).map(e => e.path), ['.', 'library/core/src/unicode', 'library/core/src/unicode/mod.rs', '', 'library/std/src/sys/fuchsia.rs'])
+  assert.deepEqual(crateOfRmeta(Buffer.from('x\0/cargo/registry/25cd\\cfg-if-1.0.4\\src\\lib.rs')), { name: 'cfg-if', version: '1.0.4' })
+  assert.equal(crateOfRmeta(Buffer.from('/rustc/20dd\\library\\std\\src\\lib.rs')), null)
+
+  // The exact version from the first file that has it; else the nearest older one.
+  const compiler = parseCrates(stdHtml(['0.9.0', '0.24.2', '0.25.1', '0.28.0'].map(v => crateHtml('addr2line', v, v)).join('')))
+  assert.equal(noticeFor({ name: 'gimli', version: '0.34.0' }, [list, compiler]).version, '0.34.0')
+  assert.equal(noticeFor({ name: 'addr2line', version: '0.27.1' }, [list, compiler]).version, '0.25.1')
+  assert.equal(noticeFor({ name: 'unknown', version: '1.0.0' }, [list, compiler]), null)
+
+  const toolchain = { linked: [{ name: 'gimli', version: '0.34.0' }, { name: 'addr2line', version: '0.27.1' }, { name: 'getopts', version: '0.2.24' }], inTree: parseInTree(stdHtml('')), sources: [list, compiler], licence: id => `text of ${id}` }
+  assert.throws(() => stdNotices(toolchain), /hashbrown was not found/)
+  toolchain.linked.push({ name: 'hashbrown', version: '0.17.1' })
+  assert.throws(() => stdNotices(toolchain), /no licence text for hashbrown 0\.17\.1/)
+  list.set('hashbrown 0.17.1', { name: 'hashbrown', version: '0.17.1', license: 'MIT', authors: '', files: [{ name: 'LICENSE-MIT', text: 'h' }] })
+  const std = stdNotices(toolchain)
+  assert.deepEqual(std.crates.map(c => [c.name, c.exact]), [['addr2line', false], ['gimli', true], ['hashbrown', true]])
+  assert.ok(!std.inTree.some(e => e.path.endsWith('fuchsia.rs')))
+  assert.deepEqual(std.texts, [{ name: 'MIT.txt', text: 'text of MIT' }])
+  const { text } = renderNotices(join(root, 'rust'), [], { std })
+  assert.match(text, /\| addr2line \| 0\.27\.1 \(texts of 0\.25\.1\) \| MIT \| A \|/)
+  assert.match(text, /#### Notice: Rust std: hashbrown 0\.17\.1 \(LICENSE-MIT\)/)
+  std.crates[0].notice.license = 'GPL-2.0-only'
+  assert.throws(() => renderNotices(join(root, 'rust'), [], { std }), /not in the allowed list: addr2line/)
 })
 
 test('versions and channels (section 7.1)', () => {

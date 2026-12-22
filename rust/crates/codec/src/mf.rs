@@ -4,12 +4,13 @@ use std::sync::OnceLock;
 
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_VERSION, MFCreateMediaType, MFSTARTUP_LITE, MFShutdown, MFStartup,
+    MF_VERSION, MFSTARTUP_LITE,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::core::GUID;
 
-use crate::error::{Context, Result};
+use crate::error::{CodecError, Context, Result};
+use crate::mfapi::{self, MFCreateMediaType, MFShutdown, MFStartup};
 
 /// COM stays up until the process ends. Entering and leaving it per thread crashes: the windows
 /// crate keeps pointers to factories in statics, and when the last thread leaves, Windows unloads
@@ -28,6 +29,7 @@ pub(crate) struct Runtime(());
 impl Runtime {
     pub fn enter() -> Result<Self> {
         start_com()?;
+        mfapi::platform_available().map_err(CodecError::NoMediaFoundation)?;
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.context("start Media Foundation")?;
         Ok(Self(()))
     }
