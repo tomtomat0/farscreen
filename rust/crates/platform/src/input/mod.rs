@@ -11,6 +11,7 @@ pub(crate) mod worker;
 use farscreen_core::{Lease, Notices, Task, spawn_scoped};
 use farscreen_model::{Command, NoticeLevel};
 use map::{Action, PointerAccel, WheelAccumulator, discrete_action};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -18,12 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
 use tokio::time::Instant;
-use worker::{Msg, Sink, ThreadTiming};
+use worker::{Msg, Reports, Sink, ThreadTiming};
 
 /// Actions waiting for the thread. Motion beyond that is dropped: the thread is behind.
 const QUEUE: usize = 256;
-/// The notice about ignored input comes at most this often.
-const BLOCKED_EVERY: Duration = Duration::from_secs(300);
+/// The same notice about ignored input comes at most this often. On Linux it says what to do or which
+/// text was lost, so it comes again as soon as the last one has gone.
+const BLOCKED_EVERY: Duration = Duration::from_secs(if cfg!(windows) { 300 } else { 10 });
 #[cfg(windows)]
 pub(crate) const BLOCKED: &str = "Windows ignored input from the remote for the window in front. Programs running as administrator do not accept remote input.";
 #[cfg(target_os = "linux")]
@@ -70,6 +72,8 @@ struct Running {
     _idle: Lease,
 }
 
+type Shown = Rc<RefCell<Vec<(Cow<'static, str>, Instant)>>>;
+
 pub(crate) struct Input {
     me: Weak<Self>,
     sink: Arc<dyn Sink>,
@@ -80,23 +84,31 @@ pub(crate) struct Input {
     /// Tokens of the rate limit and when they were counted.
     tokens: Cell<(f64, Instant)>,
     last: Cell<Instant>,
-    blocked: tokio::sync::mpsc::Sender<&'static str>,
+    blocked: Reports,
+    /// What was said about ignored input, and when.
+    shown: Shown,
     _reports: Lease,
     closed: Cell<bool>,
 }
 
 impl Input {
     pub fn new(sink: Arc<dyn Sink>, timing: InputTiming, notices: Rc<Notices>) -> Rc<Self> {
-        let (blocked, mut reports) = tokio::sync::mpsc::channel::<&'static str>(1);
-        let reports = spawn_scoped("input reports", async move {
-            let mut shown: Option<Instant> = None;
-            while let Some(text) = reports.recv().await {
-                if shown.is_none_or(|at| at.elapsed() >= BLOCKED_EVERY) {
-                    shown = Some(Instant::now());
-                    notices.add(NoticeLevel::Info, text, None);
+        let (blocked, mut reports) = tokio::sync::mpsc::channel::<Cow<'static, str>>(1);
+        sink.report_to(blocked.clone());
+        let shown = Shown::default();
+        let reports = spawn_scoped("input reports", {
+            let shown = shown.clone();
+            async move {
+                while let Some(text) = reports.recv().await {
+                    let mut shown = shown.borrow_mut();
+                    shown.retain(|(_, at)| at.elapsed() < BLOCKED_EVERY);
+                    if !shown.iter().any(|(known, _)| *known == text) {
+                        notices.add(NoticeLevel::Info, text.clone(), None);
+                        shown.push((text, Instant::now()));
+                    }
                 }
+                Ok(())
             }
-            Ok(())
         });
         Rc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -108,6 +120,7 @@ impl Input {
             tokens: Cell::new((timing.per_second, Instant::now())),
             last: Cell::new(Instant::now()),
             blocked,
+            shown,
             _reports: reports,
             closed: Cell::new(false),
         })
@@ -145,7 +158,16 @@ impl Input {
     /// Ends the thread after letting go of held buttons, and closes the sink. The next input
     /// starts both again.
     pub fn stop(&self) {
+        // Who switches it on again starts anew.
+        if cfg!(target_os = "linux") {
+            self.shown.borrow_mut().clear();
+        }
         drop(self.end(true));
+    }
+
+    /// The user has switched remote input on.
+    pub fn switched_on(&self) {
+        self.sink.check();
     }
 
     /// Returns the thread that was told to end.

@@ -546,6 +546,43 @@ fn monitors_are_told_apart_and_can_go_away() {
     assert!(resolve(&of_right.id).is_none());
 }
 
+/// Xvfb has such monitors, and the server refuses to give a picture of more than there is.
+#[test]
+#[ignore = "needs an X server"]
+fn a_monitor_larger_than_the_screen_is_cut_at_its_edge() {
+    let window = TestWindow::open(0, 0, 400, 300);
+    window.fill(400, 300, 0x00ff00);
+    let screen = &window.conn.setup().roots[0];
+    let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
+    let name = window.conn.intern_atom(false, b"huge").unwrap();
+    let name = name.reply().unwrap().atom;
+    let info = MonitorInfo {
+        name,
+        primary: false,
+        automatic: false,
+        x: 0,
+        y: 0,
+        width: width + 40,
+        height: height + 24,
+        width_in_millimeters: 0,
+        height_in_millimeters: 0,
+        outputs: Vec::new(),
+    };
+    let set = window.conn.randr_set_monitor(screen.root, info);
+    set.unwrap().check().unwrap();
+    let target = CaptureTarget::Monitor(name as isize);
+    let listed = sources();
+    let huge = listed.iter().find(|source| source.target == target);
+    let size = huge.and_then(|source| source.display.as_ref());
+    let size = size.map(|display| (display.width, display.height));
+    let capture = capture(target).unwrap();
+    let arrived = within(3000, || capture.newest().is_some());
+    let gone = window.conn.randr_delete_monitor(screen.root, name);
+    gone.unwrap().check().unwrap();
+    assert_eq!(size, Some((width.into(), height.into())));
+    assert!(arrived);
+}
+
 #[test]
 #[ignore = "needs an X server"]
 fn the_list_has_only_windows_that_people_know() {

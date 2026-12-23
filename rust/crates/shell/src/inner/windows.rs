@@ -458,7 +458,11 @@ impl Inner {
         }
     }
 
-    pub(super) fn set_hotkeys(&self, hotkeys: Vec<(u16, Hotkey)>) -> Vec<(u16, ShellError)> {
+    pub(super) fn set_hotkeys(
+        &self,
+        hotkeys: Vec<(u16, Hotkey)>,
+        _chosen: Vec<u16>,
+    ) -> Vec<(u16, ShellError)> {
         self.system.hotkeys.replace(self.system.control, hotkeys)
     }
 

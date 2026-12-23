@@ -6,7 +6,7 @@ import type { JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import type { Receiver, Session } from '../shared/model.ts'
 import {
-  bluetoothNote, describeReceiver, describeSession, effectiveSource, findCapture, fitFor, groupReceivers, isSending, playOnDrop, portalNote,
+  bluetoothNote, describeReceiver, describeSession, effectiveSource, findCapture, fitFor, groupReceivers, isSending, missingNote, playOnDrop, portalNote,
   sourcePhrase, targetPhrase,
 } from './logic.ts'
 import { Player, QueueSheet } from './media.tsx'
@@ -146,7 +146,7 @@ function What({ onChoose, onOpenQueue }: { onChoose(): void; onOpenQueue(): void
       portalNote(source, state)
       ?? (capture.width && capture.height ? `${capture.width} × ${capture.height}` : capture.kind === 'display' ? 'Whole screen' : 'One window')
   } else {
-    picture = <span class="thumb large"><span class="thumb-text">{source ? 'This window or screen is gone. Choose something else.' : 'Choose a screen, a window, sound or files.'}</span></span>
+    picture = <span class="thumb large"><span class="thumb-text">{missingNote(source, state)}</span></span>
     detail = ''
   }
   return (
@@ -264,11 +264,19 @@ function SessionRow({ session, receiver }: { session: Session; receiver: Receive
 // ---- messages and dropped files ---------------------------------------------------------------
 
 export function Notices(): JSX.Element {
-  const { state, run } = useApp()
   return (
     <div class="notices" aria-live="polite">
       <FirewallWarning />
       <UpdateReady />
+      <NoticeList />
+    </div>
+  )
+}
+
+export function NoticeList(): JSX.Element {
+  const { state, run } = useApp()
+  return (
+    <>
       {state.notices.map(n => {
         const from = n.receiverId ? state.receivers.find(r => r.id === n.receiverId)?.name : undefined
         return (
@@ -279,7 +287,7 @@ export function Notices(): JSX.Element {
           </div>
         )
       })}
-    </div>
+    </>
   )
 }
 

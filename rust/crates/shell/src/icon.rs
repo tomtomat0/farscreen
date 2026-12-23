@@ -11,11 +11,23 @@ pub(crate) use self::linux::Picture;
 pub(crate) use self::windows::Icon;
 
 /// The icon for the tray. An active one looks the same on every taskbar.
+#[cfg(windows)]
 pub(crate) fn tray_image(sending: bool, dark_taskbar: bool) -> &'static str {
     match (sending, dark_taskbar) {
         (true, _) => "assets/tray-active.ico",
         (false, true) => "assets/tray-light.ico",
         (false, false) => "assets/tray-dark.ico",
+    }
+}
+
+/// The icon for the tray. On Linux the panel can be light while sending, too.
+#[cfg(target_os = "linux")]
+pub(crate) fn tray_image(sending: bool, dark_taskbar: bool) -> &'static str {
+    match (sending, dark_taskbar) {
+        (true, true) => "assets/tray-linux-active-light.ico",
+        (true, false) => "assets/tray-linux-active-dark.ico",
+        (false, true) => "assets/tray-linux-light.ico",
+        (false, false) => "assets/tray-linux-dark.ico",
     }
 }
 

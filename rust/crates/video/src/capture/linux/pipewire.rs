@@ -49,6 +49,7 @@ pub(super) struct Stream {
     pipeline: gst::Pipeline,
     sink: gst_app::AppSink,
     end: Arc<Mutex<Option<String>>>,
+    turn: Arc<Mutex<Turn>>,
     /// The connection to PipeWire. The element works on a copy of it.
     _remote: OwnedFd,
     /// Dropped last.
@@ -131,10 +132,25 @@ impl Stream {
             .add_many([&source, sink.upcast_ref()])
             .context(WHAT)?;
         source.link(&sink).context(WHAT)?;
-        // With this clock and from this beginning on, times are those of CLOCK_MONOTONIC.
-        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        // From this beginning on, times are those of CLOCK_MONOTONIC. Without a clock nothing waits for
+        // the time of a picture: the portal for wlroots may begin with a damaged one of time 0, and the
+        // next one would then be due after as long as this computer runs already.
+        pipeline.use_clock(None::<&gst::Clock>);
         pipeline.set_start_time(gst::ClockTime::NONE);
         pipeline.set_base_time(gst::ClockTime::ZERO);
+        let turn = Arc::new(Mutex::new(Turn::default()));
+        let turned = Arc::clone(&turn);
+        if let Some(pad) = sink.static_pad("sink") {
+            pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(event) = info.event()
+                    && let gst::EventView::Tag(event) = event.view()
+                    && let Some(way) = event.tag().get::<gst::tags::ImageOrientation>()
+                {
+                    *turned.lock() = Turn::of(way.get());
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
         let over = Arc::clone(&end);
         if let Some(bus) = pipeline.bus() {
             // Errors arrive at once, and nothing piles up on the bus.
@@ -154,6 +170,7 @@ impl Stream {
             pipeline,
             sink,
             end,
+            turn,
             _remote: remote,
             _runtime: runtime,
         };
@@ -170,6 +187,11 @@ impl Stream {
     /// Why no more pictures come.
     pub fn end(&self) -> Option<String> {
         self.end.lock().clone()
+    }
+
+    /// What has to be done with the pictures to see them upright.
+    pub fn turn(&self) -> Turn {
+        *self.turn.lock()
     }
 
     /// The newest picture, if there is one that was not taken yet.
@@ -218,6 +240,50 @@ pub(super) enum Taken {
     Unreadable(VideoError),
 }
 
+/// How a picture has to be turned: mirrored first, left to right, and then turned clockwise. Desktops with
+/// wlroots hand out the pictures of a rotated monitor as they are on the monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Turn {
+    mirrored: bool,
+    quarters: u8,
+}
+
+impl Turn {
+    /// From the tag "image-orientation".
+    fn of(way: &str) -> Self {
+        let (mirrored, way) = match way.strip_prefix("flip-") {
+            Some(way) => (true, way),
+            None => (false, way),
+        };
+        let quarters = match way {
+            "rotate-90" => 1,
+            "rotate-180" => 2,
+            "rotate-270" => 3,
+            _ => 0,
+        };
+        Self { mirrored, quarters }
+    }
+
+    fn size(self, size: Size) -> Size {
+        match self.quarters % 2 {
+            0 => size,
+            _ => Size::new(size.height, size.width),
+        }
+    }
+
+    /// Where the pixel at (x, y) of the upright picture is in one of this size.
+    fn origin(self, size: Size, (x, y): (usize, usize)) -> (usize, usize) {
+        let (right, bottom) = (size.width as usize - 1, size.height as usize - 1);
+        let (x, y) = match self.quarters {
+            0 => (x, y),
+            1 => (y, bottom - x),
+            2 => (right - x, bottom - y),
+            _ => (right - y, x),
+        };
+        (if self.mirrored { right - x } else { x }, y)
+    }
+}
+
 /// Copies pictures out of the buffers of PipeWire.
 pub(super) struct Copier {
     buffers: Pool<Vec<u8>>,
@@ -230,7 +296,7 @@ impl Copier {
         }
     }
 
-    pub fn copy(&self, sample: &gst::Sample) -> Taken {
+    pub fn copy(&self, sample: &gst::Sample, turn: Turn) -> Taken {
         let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else {
             return Taken::Nothing;
         };
@@ -259,8 +325,16 @@ impl Copier {
                     layout.trim(&data);
                 }
                 layout.copy(&data, &mut target)?;
+                let mut size = layout.size();
+                if turn != Turn::default() {
+                    let Some(mut upright) = self.buffers.take(|| Ok(Vec::new()))? else {
+                        return Ok(None);
+                    };
+                    turned(&target, size, turn, &mut upright);
+                    size = turn.size(size);
+                    target = upright;
+                }
                 let time = stamp(buffer.pts(), Timestamp::now());
-                let size = layout.size();
                 let data = bytes::Bytes::from_owner(target);
                 let stride = size.width as usize * 4;
                 Ok(Some(Picture::captured(data, size, stride, time)))
@@ -271,6 +345,27 @@ impl Copier {
             Err(err) => {
                 tracing::debug!(%err, "a picture of the screen cannot be used");
                 Taken::Nothing
+            }
+        }
+    }
+}
+
+/// Turns a picture of this size whose rows have no gaps.
+fn turned(data: &[u8], size: Size, turn: Turn, target: &mut Vec<u8>) {
+    /// Of a square that is read at once, as the rows of a picture are far apart in memory.
+    const SIDE: usize = 32;
+    target.resize(data.len(), 0);
+    let from = data.as_chunks::<4>().0;
+    let to = target.as_chunks_mut::<4>().0;
+    let upright = turn.size(size);
+    let (width, height) = (upright.width as usize, upright.height as usize);
+    for top in (0..height).step_by(SIDE) {
+        for left in (0..width).step_by(SIDE) {
+            for y in top..height.min(top + SIDE) {
+                for x in left..width.min(left + SIDE) {
+                    let (column, row) = turn.origin(size, (x, y));
+                    to[y * width + x] = from[row * size.width as usize + column];
+                }
             }
         }
     }
@@ -505,6 +600,32 @@ mod tests {
         }
     }
 
+    /// Three by two pixels:  0 1 2
+    ///                       3 4 5
+    #[test]
+    fn pictures_are_turned_as_the_desktop_says() {
+        let size = Size::new(3, 2);
+        let data: Vec<u8> = (0..6).flat_map(|n| [n; 4]).collect();
+        for (way, wide, wanted) in [
+            ("rotate-0", 3, [0, 1, 2, 3, 4, 5]),
+            ("rotate-90", 2, [3, 0, 4, 1, 5, 2]),
+            ("rotate-180", 3, [5, 4, 3, 2, 1, 0]),
+            ("rotate-270", 2, [2, 5, 1, 4, 0, 3]),
+            ("flip-rotate-0", 3, [2, 1, 0, 5, 4, 3]),
+            ("flip-rotate-90", 2, [5, 2, 4, 1, 3, 0]),
+            ("flip-rotate-180", 3, [3, 4, 5, 0, 1, 2]),
+            ("flip-rotate-270", 2, [0, 3, 1, 4, 2, 5]),
+            ("something new", 3, [0, 1, 2, 3, 4, 5]),
+        ] {
+            let turn = Turn::of(way);
+            let mut upright = Vec::new();
+            turned(&data, size, turn, &mut upright);
+            assert_eq!(turn.size(size).width, wide, "{way}");
+            let pixels: Vec<u8> = upright.iter().copied().step_by(4).collect();
+            assert_eq!(pixels, wanted, "{way}");
+        }
+    }
+
     #[test]
     fn times_of_another_clock_are_not_used() {
         let now = Timestamp(100_000_000);
@@ -546,12 +667,14 @@ mod tests {
             .unwrap();
             gst_video::VideoCropMeta::add(buffer, (1, 0, 2, 2));
         };
-        let Taken::Picture(first) = copier.copy(&sample(pixels.clone(), &|_| {})) else {
+        let Taken::Picture(first) = copier.copy(&sample(pixels.clone(), &|_| {}), Turn::default())
+        else {
             panic!("no picture");
         };
         assert_eq!((first.size, first.planes.stride), (Size::new(3, 2), 12));
         assert_eq!(first.planes.data[12..16], [18, 17, 16, 19]);
-        let Taken::Picture(picture) = copier.copy(&sample(pixels.clone(), &meta)) else {
+        let Taken::Picture(picture) = copier.copy(&sample(pixels.clone(), &meta), Turn::default())
+        else {
             panic!("no picture");
         };
         assert_eq!((picture.size, picture.planes.stride), (Size::new(2, 2), 8));
@@ -561,21 +684,23 @@ mod tests {
             buffer.set_flags(gst::BufferFlags::CORRUPTED);
         };
         assert!(matches!(
-            copier.copy(&sample(pixels.clone(), &empty)),
+            copier.copy(&sample(pixels.clone(), &empty), Turn::default()),
             Taken::Nothing
         ));
         assert!(matches!(
-            copier.copy(&sample(vec![0; 9], &|_| {})),
+            copier.copy(&sample(vec![0; 9], &|_| {}), Turn::default()),
             Taken::Nothing
         ));
         // Six pictures can be held, no more.
         let mut held = vec![first, picture];
-        while let Taken::Picture(picture) = copier.copy(&sample(pixels.clone(), &|_| {})) {
+        while let Taken::Picture(picture) =
+            copier.copy(&sample(pixels.clone(), &|_| {}), Turn::default())
+        {
             held.push(picture);
         }
         assert_eq!(held.len(), BUFFERS);
         assert!(matches!(
-            copier.copy(&sample(pixels.clone(), &|_| {})),
+            copier.copy(&sample(pixels.clone(), &|_| {}), Turn::default()),
             Taken::Busy
         ));
     }

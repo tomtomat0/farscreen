@@ -68,7 +68,7 @@ pub(super) async fn run(
                 }
                 let token = token.take().filter(|(of, _)| *of == id).map(|(_, t)| t);
                 tell(&shell, match text.as_str() {
-                    QUIT => Event::NoteQuit,
+                    QUIT => Event::NoteQuit { token },
                     _ => Event::NoteClicked { token },
                 });
                 continue;

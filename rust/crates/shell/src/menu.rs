@@ -74,12 +74,15 @@ pub fn tray_menu(state: &TrayState) -> Vec<MenuItem> {
         .filter(|r| can_receive(r) && !state.sessions.iter().any(|s| s.receiver_id == r.id))
         .collect();
     targets.sort_by_cached_key(|r| r.name.to_lowercase());
-    items.push(if targets.is_empty() {
-        MenuItem::Disabled {
-            label: "No devices found yet".into(),
+    if targets.is_empty() {
+        // The one that is in use was found.
+        if cfg!(windows) || state.sessions.is_empty() {
+            items.push(MenuItem::Disabled {
+                label: "No devices found yet".into(),
+            });
         }
     } else {
-        MenuItem::Submenu {
+        items.push(MenuItem::Submenu {
             label: "Send to".into(),
             enabled: state.selected_source.is_some(),
             items: targets
@@ -92,8 +95,8 @@ pub fn tray_menu(state: &TrayState) -> Vec<MenuItem> {
                     )
                 })
                 .collect(),
-        }
-    });
+        });
+    }
     items.push(command(
         "Choose files…".into(),
         json!({ "type": "media.browse" }),
@@ -205,6 +208,15 @@ mod tests {
                 "app.quit"
             ]
         );
+        // Windows keeps the old line.
+        let says_none = |state| {
+            let none = |i: &MenuItem| matches!(i, MenuItem::Disabled { label } if label.starts_with("No devices"));
+            tray_menu(&state).iter().any(none)
+        };
+        assert_eq!(says_none(sample(&["a", "b"])), cfg!(windows));
+        let mut nothing = sample(&[]);
+        nothing.receivers.clear();
+        assert!(says_none(nothing));
         let mut busy = sample(&["a", "b"]);
         busy.update = Some(TrayUpdate {
             status: "ready".into(),

@@ -4,7 +4,7 @@
 use super::support::linux::{Desktop, Login, is_private, signal, wait_until};
 use super::support::{EXE, Farscreen, QUIT_LIMIT, START_LIMIT, log, not_first_run};
 use farscreen_core::testing::TempFolder;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,13 +36,18 @@ fn bare(command: &mut Command) {
         .env("PULSE_SERVER", "unix:/nonexistent");
 }
 
-/// A copy with the real shell that has started its services.
+/// A copy with the real shell that has started its services. Another program may have the port, and
+/// then the copy takes the next one, which is right.
 fn with_shell(desktop: &Desktop, data: &Path, port: u16, extra: &[&str]) -> Farscreen {
     not_first_run(data);
     let mut app = Farscreen::start_with(data, port, extra, |c| desktop.environment(c));
     app.report("ready", START_LIMIT);
-    app.until("listening", START_LIMIT, |s| s["server"]["port"] == port);
+    app.until("listening", START_LIMIT, listens);
     app
+}
+
+fn listens(state: &Value) -> bool {
+    state["server"]["port"].as_u64() > Some(0)
 }
 
 fn ended_in_order(app: &mut Farscreen, data: &Path) {
@@ -59,7 +64,7 @@ fn a_signal_ends_a_copy_without_a_desktop_in_order() {
         let data = TempFolder::new();
         let mut app = Farscreen::start_with(data.path(), 4890, &["--headless"], bare);
         app.report("ready", START_LIMIT);
-        app.until("listening", START_LIMIT, |s| s["server"]["port"] == 4890);
+        app.until("listening", START_LIMIT, listens);
         let result = app.run(json!({ "type": "settings.reset" }));
         assert_eq!(result, json!({ "ok": true }));
         signal(&app.child, kind);
@@ -349,7 +354,7 @@ fn a_new_program_file_is_noticed_and_started() {
         desktop.environment(c);
     });
     let old = app.report("ready", START_LIMIT)["pid"].clone();
-    app.until("listening", START_LIMIT, |s| s["server"]["port"] == 4903);
+    app.until("listening", START_LIMIT, listens);
     app.send(json!({ "control": "showPanel" }));
     app.watch(Duration::from_secs(1));
     assert!(app.state["update"].get("restart").is_none());
@@ -389,7 +394,7 @@ fn without_the_web_engine_a_message_says_what_to_install() {
         c.env("LD_LIBRARY_PATH", folder.path());
     });
     app.report("ready", START_LIMIT);
-    app.until("listening", START_LIMIT, |s| s["server"]["port"] == 4904);
+    app.until("listening", START_LIMIT, listens);
     app.send(json!({ "control": "showPanel" }));
     let pid = app.child.id();
     wait_until("the message", || desktop.shows_window(pid));

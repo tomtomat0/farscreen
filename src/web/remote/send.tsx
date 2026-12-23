@@ -6,7 +6,7 @@ import { portalSource } from '../../shared/model.ts'
 import type { CaptureSource, Receiver, Session, SourceSpec } from '../../shared/model.ts'
 import type { RemoteState } from '../../shared/web.ts'
 import {
-  canConnect, choosesOnComputer, describeReceiver, displayLabel, effectiveSource, fitFor, hasPicture, isSelected, isSending, pictureUrl, plural,
+  canConnect, describeReceiver, dialogHint, displayLabel, effectiveSource, fitFor, hasPicture, isSelected, isSending, pictureUrl, plural,
   previewIds, sessionFor, sortReceivers, sourcePhrase, specOf,
 } from './logic.ts'
 import { Button, Icon, IconButton, Picture, Slider, receiverIcon, useBox, useRemote } from './parts.tsx'
@@ -83,6 +83,7 @@ function Sources(p: { state: RemoteState }): JSX.Element {
   }
   const items = state.queue.items.length
   const sending = isSending(state)
+  const hint = dialogHint(state)
   return (
     <section class="section" aria-labelledby="what-title">
       <div class="section-head">
@@ -92,9 +93,7 @@ function Sources(p: { state: RemoteState }): JSX.Element {
           onClick={() => refresh.run({ type: 'sources.refresh' })}
         />
       </div>
-      {choosesOnComputer(state)
-        ? <p class="source-hint">The computer asks which screen or window to share when sending starts. Someone has to choose it there, not on this phone.</p>
-        : null}
+      {hint && <p class="source-hint">{hint}</p>}
       <div class="source-grid">
         {displays.map((s, i) => (
           <SourceCard key={s.sourceId} source={s} label={displayLabel(s, i, displays.length)} state={state} onSelect={select} />

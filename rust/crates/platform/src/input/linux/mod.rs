@@ -2,5 +2,6 @@
 
 pub(crate) mod chars;
 pub(crate) mod events;
+mod layout;
 pub(crate) mod portal;
 pub(crate) mod x11;

@@ -22,13 +22,21 @@ pub fn seed(data: &Path, receivers: &[&Value]) {
     std::fs::write(data.join("farscreen.json"), file.to_string()).unwrap();
 }
 
-/// A copy with `mode` that listens and has taken over the settings.
+/// A copy with `mode` that listens and has taken over the settings. It takes the next free port when
+/// another program holds this one, so peers have to ask for [`port`].
 pub fn start(data: &Path, port: u16, mode: &[&str]) -> Farscreen {
     let mut app = Farscreen::start(data, port, mode);
     let ready = app.report("ready", START_LIMIT);
     assert_eq!(ready["unhandled"], json!([]));
-    app.until("listening", SOON, |s| s["server"]["port"] == port);
+    app.until("listening", SOON, |s| {
+        s["server"]["port"].as_u64() > Some(0)
+    });
     app
+}
+
+/// Where the copy listens.
+pub fn port(app: &Farscreen) -> String {
+    app.state["server"]["port"].to_string()
 }
 
 /// The receiver of this family.

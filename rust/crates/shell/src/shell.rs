@@ -71,10 +71,15 @@ pub enum ShellEvent {
     /// A global hotkey was pressed, see [`ShellHandle::set_hotkeys`].
     Hotkey(u16),
     /// Mostly because another program uses the same keys. On Wayland also because the desktop has no
-    /// shortcuts for programs, or has not been asked for these yet, see
-    /// [`ShellHandle::set_hotkeys`]. There the error is a `System` that can be shown to the user: `what`
+    /// shortcuts for programs, or the user said no, see [`ShellHandle::set_hotkeys`]. There the error is a `System` that can be shown to the user: `what`
     /// is the reason and `detail` mostly what helps, both parts of a sentence.
     HotkeyRefused { id: u16, error: ShellError },
+    /// A Wayland desktop asks the user before it gives out a shortcut, and was not asked for this one
+    /// yet. That starts when the user chooses it.
+    HotkeyWaits(u16),
+    /// A Wayland desktop has taken the hotkey with these keys, written as in the settings. The user may
+    /// have picked others there than those that were asked for.
+    HotkeyWorks { id: u16, keys: String },
     /// Something did not work; the shell goes on.
     Problem(ShellError),
 }

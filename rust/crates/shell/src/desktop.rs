@@ -57,7 +57,9 @@ pub(crate) enum Event {
         token: Option<String>,
     },
     /// The user chose Quit in the notification about Farscreen staying open.
-    NoteQuit,
+    NoteQuit {
+        token: Option<String>,
+    },
     /// That notification could not be shown.
     NoteFailed,
     /// Whether the desktop prefers dark windows.
@@ -74,6 +76,13 @@ pub(crate) enum Event {
     HotkeyRefused {
         id: u16,
         error: ShellError,
+    },
+    /// The desktop was never asked for it, as only the user may start that.
+    HotkeyWaits(u16),
+    /// It works, with these keys, which can be others than those that were wished.
+    HotkeyWorks {
+        id: u16,
+        keys: String,
     },
 }
 
@@ -106,7 +115,7 @@ pub(crate) struct Settings {
 pub(crate) struct Desktop {
     looks: watch::Sender<Option<Look>>,
     notes: mpsc::UnboundedSender<Note>,
-    hotkeys: mpsc::UnboundedSender<Vec<(u16, Hotkey)>>,
+    hotkeys: mpsc::UnboundedSender<shortcuts::Wish>,
     stop: oneshot::Sender<()>,
     ended: std::sync::mpsc::Receiver<()>,
 }
@@ -162,8 +171,9 @@ impl Desktop {
         let _ = self.notes.send(note);
     }
 
-    pub fn set_hotkeys(&self, hotkeys: Vec<(u16, Hotkey)>) {
-        let _ = self.hotkeys.send(hotkeys);
+    /// The user has just chosen those with the ids in `chosen`.
+    pub fn set_hotkeys(&self, keys: Vec<(u16, Hotkey)>, chosen: Vec<u16>) {
+        let _ = self.hotkeys.send(shortcuts::Wish { keys, chosen });
     }
 
     /// Takes the tray icon away.
@@ -180,7 +190,7 @@ async fn start_all(
     settings: Settings,
     look: watch::Receiver<Option<Look>>,
     note: mpsc::UnboundedReceiver<Note>,
-    wanted: mpsc::UnboundedReceiver<Vec<(u16, Hotkey)>>,
+    wanted: mpsc::UnboundedReceiver<shortcuts::Wish>,
 ) {
     let Settings {
         shell,
@@ -227,4 +237,24 @@ async fn start_all(
 
 fn tell(shell: &ShellHandle, event: Event) {
     shell.0.push(Request::Desktop(event));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// desktop-file-validate 0.26 of Ubuntu 22.04, where the packages are made, refuses the keys that
+    /// came with version 1.5 of the specification or later. Newer ones take them.
+    #[test]
+    fn the_desktop_file_has_only_keys_that_old_validators_know() {
+        let file = include_str!("../../../installer/linux/app.farscreen.desktop");
+        let known = "Type Version Name GenericName Comment Exec TryExec Icon Terminal Categories \
+            Keywords StartupNotify StartupWMClass";
+        let keys = file.lines().filter_map(|line| line.split_once('='));
+        for (key, _) in keys {
+            let is_known = key.starts_with("X-") || known.split_whitespace().any(|k| k == key);
+            assert!(is_known, "{key}");
+        }
+        assert!(file.contains(&format!("StartupWMClass={APP_ID}\n")));
+    }
 }

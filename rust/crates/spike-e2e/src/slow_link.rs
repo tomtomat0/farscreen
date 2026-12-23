@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 const POLL: Duration = Duration::from_millis(500);
 /// Time saved up while nothing was sent. Waking up late must not cost speed.
-const BURST: Duration = Duration::from_millis(2);
+const BURST: Duration = Duration::from_millis(20);
 
 struct Shared {
     /// 0 means no limit.

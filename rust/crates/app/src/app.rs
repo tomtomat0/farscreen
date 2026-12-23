@@ -31,6 +31,7 @@ use farscreen_update::Launcher;
 use farscreen_update::{CHECK_INTERVAL, FIRST_CHECK, FeedOptions, GitHub, UpdateDeps, Updater};
 use serde_json::Value;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::future::ready;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -95,6 +96,10 @@ pub enum AppEvent {
     Hotkey(u16),
     /// The system refused a global shortcut. Without a `reason` another app has it.
     HotkeyRefused { id: u16, reason: Option<String> },
+    /// A Wayland desktop gives out this shortcut once the user chooses it.
+    HotkeyWaits(u16),
+    /// A Wayland desktop gave out the shortcut, with these keys.
+    HotkeyWorks { id: u16, keys: String },
     /// The settings window opened: tools and the virtual display are looked at again.
     SettingsOpened,
 }
@@ -185,6 +190,10 @@ pub struct App {
     #[cfg(target_os = "linux")]
     news: Rc<tokio::sync::Notify>,
     toasts: RefCell<ToastFeed>,
+    /// What the user was told about a shortcut, by its id.
+    hotkey_notices: RefCell<HashMap<u16, String>>,
+    /// The keys that a Wayland desktop said it has, which the settings follow.
+    desktop_keys: RefCell<HashMap<u16, String>>,
     /// Listeners that end with the first step of the shutdown.
     leases: RefCell<Vec<Lease>>,
 }
@@ -333,6 +342,8 @@ impl App {
             firewall_checked: Cell::new(None),
             standby: RefCell::default(),
             ending: Cell::new(false),
+            hotkey_notices: RefCell::default(),
+            desktop_keys: RefCell::default(),
             stopping: Cell::new(false),
             port_changes: RefCell::default(),
             awake,
@@ -377,7 +388,7 @@ impl App {
             let patch = SettingsPatch(serde_json::json!({ "launchAtLogin": false }));
             let _ = self.base.store.update_settings(patch);
         }
-        self.apply_hotkeys();
+        self.apply_hotkeys(Vec::new());
         let first_run = self.base.store.value(LAUNCHED_KEY) != Some(Value::Bool(true));
         if first_run {
             self.base
@@ -503,10 +514,9 @@ impl App {
         {
             let _ = changes.send(());
         }
-        if changed.contains(&SettingsKey::PanelShortcut)
-            || changed.contains(&SettingsKey::StopShortcut)
-        {
-            self.apply_hotkeys();
+        let chosen = self.chosen_shortcuts(changed);
+        if !chosen.is_empty() {
+            self.apply_hotkeys(chosen);
         }
         if changed.contains(&SettingsKey::LaunchAtLogin)
             && let Err(error) = self.platform.set_login_item(settings.launch_at_login)
@@ -526,7 +536,40 @@ impl App {
         self.base.state.invalidate();
     }
 
-    fn apply_hotkeys(&self) {
+    /// Of the shortcuts that changed those that the user has changed. The settings also follow the keys
+    /// that a Wayland desktop has, and then there is nothing to ask it for.
+    fn chosen_shortcuts(&self, changed: &[SettingsKey]) -> Vec<u16> {
+        let settings = self.base.store.settings();
+        let mut chosen = Vec::new();
+        for (key, id, now) in [
+            (
+                SettingsKey::PanelShortcut,
+                PANEL_HOTKEY,
+                &settings.panel_shortcut,
+            ),
+            (
+                SettingsKey::StopShortcut,
+                STOP_HOTKEY,
+                &settings.stop_shortcut,
+            ),
+        ] {
+            if !changed.contains(&key) {
+                continue;
+            }
+            if cfg!(target_os = "linux") {
+                self.hotkey_answered(id, None);
+            }
+            let mut desktop = self.desktop_keys.borrow_mut();
+            if desktop.get(&id) != Some(now) {
+                desktop.remove(&id);
+                chosen.push(id);
+            }
+        }
+        chosen
+    }
+
+    /// The user has just chosen those with the ids in `chosen`.
+    fn apply_hotkeys(&self, chosen: Vec<u16>) {
         let Some(shell) = self.shell() else { return };
         let settings = self.base.store.settings();
         let mut keys = Vec::new();
@@ -545,23 +588,70 @@ impl App {
                 }
             }
         }
-        shell.set_hotkeys(keys);
+        shell.choose_hotkeys(keys, chosen);
     }
 
     fn hotkey_refused(&self, id: u16, reason: Option<String>) {
-        let settings = self.base.store.settings();
-        let (keys, what) = match id {
-            PANEL_HOTKEY => (&settings.panel_shortcut, "open Farscreen"),
-            _ => (&settings.stop_shortcut, "stop sending"),
-        };
-        let shown = keys.replace("CommandOrControl", "Ctrl");
+        self.desktop_keys.borrow_mut().remove(&id);
+        let (shown, what) = self.hotkey(id);
         let text = match reason {
             Some(reason) => format!("{shown} cannot {what}: {reason}"),
             None => format!(
                 "Another app already uses {shown}. Pick a different shortcut to {what} in Settings."
             ),
         };
-        self.base.notices.add(NoticeLevel::Warning, text, None);
+        let notice = self.base.notices.add(NoticeLevel::Warning, text, None);
+        if cfg!(target_os = "linux") {
+            self.hotkey_answered(id, Some(notice));
+        }
+    }
+
+    /// The keys as the user reads them, and what they do.
+    fn hotkey(&self, id: u16) -> (String, &'static str) {
+        let settings = self.base.store.settings();
+        let (keys, what) = match id {
+            PANEL_HOTKEY => (&settings.panel_shortcut, "open Farscreen"),
+            _ => (&settings.stop_shortcut, "stop sending"),
+        };
+        (keys.replace("CommandOrControl", "Ctrl"), what)
+    }
+
+    /// What was said before about this shortcut is not true any more.
+    fn hotkey_answered(&self, id: u16, notice: Option<String>) {
+        let old = match notice.clone() {
+            Some(notice) => self.hotkey_notices.borrow_mut().insert(id, notice),
+            None => self.hotkey_notices.borrow_mut().remove(&id),
+        };
+        if let Some(old) = old.filter(|old| Some(old) != notice.as_ref()) {
+            self.base.notices.dismiss(&old);
+        }
+    }
+
+    fn hotkey_waits(&self, id: u16) {
+        let (shown, what) = self.hotkey(id);
+        let text = format!(
+            "To {what} with {shown}, choose this shortcut in Settings. Your desktop then asks you to \
+             allow it."
+        );
+        let notice = self.base.notices.add(NoticeLevel::Info, text, None);
+        self.hotkey_answered(id, Some(notice));
+    }
+
+    fn hotkey_works(&self, id: u16, keys: &str) {
+        self.hotkey_answered(id, None);
+        self.desktop_keys.borrow_mut().insert(id, keys.to_owned());
+        let settings = self.base.store.settings();
+        let (key, now) = match id {
+            PANEL_HOTKEY => ("panelShortcut", &settings.panel_shortcut),
+            _ => ("stopShortcut", &settings.stop_shortcut),
+        };
+        // The user may have picked other keys in the desktop. The same ones can be written in two ways.
+        if now.parse::<Hotkey>().ok() != keys.parse().ok() {
+            let patch = SettingsPatch(serde_json::json!({ key: keys }));
+            if let Err(error) = self.base.store.update_settings(patch) {
+                tracing::warn!(%error, "the settings do not take the keys of the desktop");
+            }
+        }
     }
 
     // ---- the server -------------------------------------------------------------------------------
@@ -714,10 +804,10 @@ impl App {
         let done = |result| -> Task<Result<()>> { Box::pin(ready(result)) };
         match command {
             Command::SettingsUpdate { patch } => {
-                let again = cfg!(target_os = "linux") && self.repeats_a_shortcut(&patch);
+                let again = self.repeated_shortcuts(&patch);
                 let updated = self.base.store.update_settings(patch);
-                if again && updated.is_ok() {
-                    self.apply_hotkeys();
+                if cfg!(target_os = "linux") && !again.is_empty() && updated.is_ok() {
+                    self.apply_hotkeys(again);
                 }
                 done(updated)
             }
@@ -774,13 +864,18 @@ impl App {
         }
     }
 
-    /// Whether somebody chose a shortcut that is set already. Nothing changes then, but a Wayland
+    /// The shortcuts that somebody chose and that are set already. Nothing changes then, but a Wayland
     /// desktop is only asked for a shortcut that was chosen, and this is how to be asked again.
-    fn repeats_a_shortcut(&self, patch: &SettingsPatch) -> bool {
+    fn repeated_shortcuts(&self, patch: &SettingsPatch) -> Vec<u16> {
         let settings = self.base.store.settings();
-        let same = |key: &str, now: &str| !now.is_empty() && patch.0[key] == now;
-        same("panelShortcut", &settings.panel_shortcut)
-            || same("stopShortcut", &settings.stop_shortcut)
+        let shortcuts = [
+            (PANEL_HOTKEY, "panelShortcut", &settings.panel_shortcut),
+            (STOP_HOTKEY, "stopShortcut", &settings.stop_shortcut),
+        ];
+        let same = |(_, key, now): &(u16, &str, &String)| !now.is_empty() && patch.0[*key] == **now;
+        (shortcuts.iter().filter(|s| same(s)))
+            .map(|(id, ..)| *id)
+            .collect()
     }
 
     /// The file dialog, then `media.add`; from the tray it also selects the queue and opens the
@@ -872,6 +967,8 @@ impl App {
                 });
             }
             AppEvent::HotkeyRefused { id, reason } => self.hotkey_refused(id, reason),
+            AppEvent::HotkeyWaits(id) => self.hotkey_waits(id),
+            AppEvent::HotkeyWorks { id, keys } => self.hotkey_works(id, &keys),
             AppEvent::SettingsOpened => {
                 #[cfg(target_os = "linux")]
                 self.updater.watch_program(true);

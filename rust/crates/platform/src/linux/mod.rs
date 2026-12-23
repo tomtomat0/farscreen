@@ -42,6 +42,7 @@ pub(crate) fn real_seams(app: &AppInfo) -> Seams {
             Bus::Session,
             Bus::System,
             Some(app.data_dir.join(INPUT_TOKEN)),
+            var("XDG_CURRENT_DESKTOP").is_some_and(|d| d.split(':').any(|d| d == "GNOME")),
             PortalTiming::default(),
         ))
     } else {
@@ -54,6 +55,7 @@ pub(crate) fn real_seams(app: &AppInfo) -> Seams {
             session: Bus::Session,
             system: Bus::System,
             x11: (!wayland).then_some(None),
+            notices: Rc::default(),
         }),
         login: Rc::new(login::Autostart::new(login::config_home())),
         picker: Rc::new(picker::PortalDialog(Bus::Session)),

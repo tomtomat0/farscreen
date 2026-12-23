@@ -43,5 +43,6 @@ windows = { workspace = true, features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
 futures-util.workspace = true
+libc.workspace = true
 x11rb = { workspace = true, features = ["screensaver", "xkb", "xtest"] }
 zbus.workspace = true

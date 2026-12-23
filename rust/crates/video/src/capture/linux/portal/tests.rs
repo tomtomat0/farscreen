@@ -61,6 +61,13 @@ enum Answer {
 #[derive(Default)]
 struct Manners {
     answer: Answer,
+    /// It asks the user in "SelectSources" already, like the one for wlroots: after so long this is the
+    /// answer, 0 for yes.
+    early: Option<(Duration, u32)>,
+    /// Its part for the desktop has crashed and starts with the next session.
+    asleep: bool,
+    /// It is there, but does not get to answering.
+    busy: bool,
     /// Before it says what it offers.
     delay: Duration,
     /// How often it cannot begin a session.
@@ -305,7 +312,8 @@ async fn reply(
     let options: Options = match member.as_str() {
         "CreateSession" => body.deserialize().unwrap(),
         "SelectSources" | "OpenPipeWireRemote" => {
-            let (_, options): (ObjectPath<'_>, Options) = body.deserialize().unwrap();
+            let (session, options): (ObjectPath<'_>, Options) = body.deserialize().unwrap();
+            *LAST.lock() = Some((sender.clone(), session.to_string()));
             options
         }
         "Start" => {
@@ -324,9 +332,15 @@ async fn reply(
         "GetAll" => {
             let delay = manners.lock().delay;
             tokio::time::sleep(delay).await;
+            if manners.lock().busy {
+                let name = "org.freedesktop.DBus.Error.NoReply";
+                bus.reply_error(&header, name, &"too late").await.unwrap();
+                return;
+            }
+            let sources = if manners.lock().asleep { 0u32 } else { 7 };
             let all = HashMap::from([
                 ("version", Value::from(5u32)),
-                ("AvailableSourceTypes", Value::from(7u32)),
+                ("AvailableSourceTypes", Value::from(sources)),
                 ("AvailableCursorModes", Value::from(7u32)),
             ]);
             let _ = bus.reply(&header, &all).await;
@@ -334,6 +348,7 @@ async fn reply(
         "CreateSession" => {
             bus.reply(&header, &request).await.unwrap();
             let mut manners = manners.lock();
+            manners.asleep = false;
             let session = format!(
                 "{PORTAL_PATH}/session/{own}/{}",
                 text(&options, "session_handle_token")
@@ -361,7 +376,10 @@ async fn reply(
                 return;
             }
             bus.reply(&header, &request).await.unwrap();
-            answer = Some((0, HashMap::new()));
+            let early = manners.lock().early;
+            let (after, code) = early.unwrap_or_default();
+            tokio::time::sleep(after).await;
+            answer = Some((code, HashMap::new()));
         }
         "Start" => {
             let _ = tell.send("start".into());
@@ -400,14 +418,6 @@ async fn reply(
             let _ = bus.reply_error(&header, name, &member).await;
         }
     }
-    if member == "Start" {
-        let session = body
-            .deserialize::<(ObjectPath<'_>, String, Options)>()
-            .unwrap()
-            .0
-            .to_string();
-        *LAST.lock() = Some((sender.clone(), session));
-    }
     if let Some((code, results)) = answer {
         bus.emit_signal(
             Some(sender.as_str()),
@@ -421,7 +431,7 @@ async fn reply(
     }
 }
 
-/// Who started a session last, and its path.
+/// Who chose in a session last, and its path.
 static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 impl Desktop {
@@ -625,6 +635,71 @@ fn a_portal_that_is_just_starting_gets_another_chance() {
     assert!(matches!(end(&capture), Some(VideoError::Refused)));
 }
 
+/// The portal for wlroots runs its chooser before "Start".
+#[test]
+fn a_desktop_that_asks_early_is_understood_as_well() {
+    let desktop = Desktop::new();
+    let after = |ms, code| desktop.manners.lock().early = Some((Duration::from_millis(ms), code));
+    after(700, 1);
+    keep_token(Choice::Last, Some("old"));
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token old persist 2 cursor 2");
+    assert!(capture.is_asking());
+    desktop.hears("session closed");
+    assert!(matches!(end(&capture), Some(VideoError::Refused)));
+    assert!(!has_last());
+
+    // Nobody says no as fast as a program that is not there.
+    after(0, 1);
+    let missing = end(&open(Choice::New)).unwrap().to_string();
+    assert!(missing.contains("slurp"), "{missing}");
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("session closed");
+
+    // Without a wish of the user its dialog does not stay either, and does not come back.
+    after(60_000, 0);
+    keep_token(Choice::Last, Some("old"));
+    let capture = open_again(Choice::Last);
+    desktop.hears("select 3 token old persist 2 cursor 2");
+    desktop.hears("session closed");
+    assert!(matches!(end(&capture), Some(VideoError::NeedsDialog)));
+    assert!(!has_last());
+
+    // Whoever does not wait any more is not asked any more.
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    drop(capture);
+    assert!(within(1000, || CASTS.lock().is_empty()));
+}
+
+/// The desktop's part of the portal has crashed. The portal offers nothing then, until somebody makes it
+/// start that part again.
+#[test]
+fn a_portal_that_offers_nothing_is_woken_up() {
+    let desktop = Desktop::new();
+    desktop.manners.lock().asleep = true;
+    desktop.answers(Answer::No(1));
+    let capture = open(Choice::Last);
+    desktop.hears("session closed");
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(matches!(end(&capture), Some(VideoError::Refused)));
+}
+
+#[test]
+fn a_portal_that_is_only_slow_is_not_called_missing() {
+    let desktop = Desktop::new();
+    desktop.manners.lock().busy = true;
+    let failure = end(&open(Choice::Last));
+    assert!(
+        matches!(failure, Some(VideoError::System { .. })),
+        "{failure:?}"
+    );
+    let late = std::io::Error::from(std::io::ErrorKind::TimedOut);
+    assert!(is_slow(&late.into()));
+    assert!(!is_slow(&zbus::Error::InterfaceNotFound));
+}
+
 #[test]
 fn the_end_of_the_portal_ends_the_wait() {
     let desktop = Desktop::new();
@@ -640,6 +715,28 @@ fn the_end_of_the_portal_ends_the_wait() {
     let capture = open(Choice::Last);
     let missing = end(&capture).unwrap().to_string();
     assert!(missing.contains("xdg-desktop-portal"), "{missing}");
+}
+
+/// The dialog of wlroots is open before "Start".
+#[test]
+fn the_end_of_the_portal_ends_an_early_dialog_too() {
+    let desktop = Desktop::new();
+    desktop.manners.lock().early = Some((Duration::from_secs(60), 0));
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.end_session();
+    assert!(matches!(end(&capture), Some(VideoError::System { .. })));
+    drop(capture);
+
+    // Nobody was asked, so the permission stays.
+    keep_token(Choice::Last, Some("old"));
+    let capture = open_again(Choice::Last);
+    desktop.hears("select 3 token old persist 2 cursor 2");
+    let bus = desktop.bus.clone();
+    let runtime = desktop.runtime.as_ref().unwrap();
+    runtime.block_on(bus.release_name(PORTAL)).unwrap();
+    assert!(matches!(end(&capture), Some(VideoError::Interrupted(_))));
+    assert!(has_last());
 }
 
 #[test]
@@ -804,9 +901,12 @@ impl Producer {
     }
 
     fn show(&self, width: u32, height: u32, color: [u8; 4]) {
-        let mut buffer = gst::Buffer::from_slice(color.repeat((width * height) as usize));
         let at = self.next.replace(self.next.get() + 1);
-        let time = gst::ClockTime::from_mseconds(at * 33);
+        self.show_at(width, height, color, gst::ClockTime::from_mseconds(at * 33));
+    }
+
+    fn show_at(&self, width: u32, height: u32, color: [u8; 4], time: gst::ClockTime) {
+        let mut buffer = gst::Buffer::from_slice(color.repeat((width * height) as usize));
         buffer.get_mut().unwrap().set_pts(time);
         self.source.set_caps(Some(&Self::caps(width, height)));
         self.source.push_buffer(buffer).unwrap();
@@ -859,6 +959,28 @@ fn the_picture_is_followed_until_the_desktop_ends_it() {
     assert!(end(&capture).is_none());
     // The last picture stays for those who still show it.
     assert!(capture.latest().is_some());
+}
+
+/// The portal for wlroots begins with a picture of time 0 now and then. All that follow have the time of
+/// this computer.
+#[test]
+#[ignore = "needs PipeWire"]
+fn a_first_picture_from_long_ago_does_not_hold_up_the_others() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let capture = open(Choice::Last);
+    assert!(within(8000, || {
+        source.show_at(64, 48, RED, gst::ClockTime::ZERO);
+        std::thread::sleep(Duration::from_millis(20));
+        capture.latest().is_some()
+    }));
+    assert!(within(3000, || {
+        let now = gst::ClockTime::from_nseconds(Timestamp::now().0 as u64 * 100);
+        source.show_at(64, 48, GREEN, now);
+        std::thread::sleep(Duration::from_millis(20));
+        seen(&capture).is_some_and(|(_, color)| color == [0, 255, 0])
+    }));
 }
 
 #[test]

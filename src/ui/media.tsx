@@ -23,7 +23,7 @@ export function Player({ onOpenQueue }: { onOpenQueue(): void }): JSX.Element {
         <Icon name="file" size={32} />
         <p>Drop video, music or pictures here, or choose them.</p>
         <button type="button" class="button on-screen" onClick={() => void run({ type: 'media.browse' })}>Choose files</button>
-        {!state.panelPinned && <p class="small">To drag files in, keep this panel open with the pin at the top first.</p>}
+        {!state.panelPinned && <p class="small untitled">To drag files in, keep this panel open with the pin at the top first.</p>}
       </div>
     )
   }

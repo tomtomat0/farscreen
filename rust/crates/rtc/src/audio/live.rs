@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use libpulse_binding::stream::{FlagSet, Latency, SeekMode, State};
+use libpulse_binding::operation::{self, Operation};
+use libpulse_binding::stream::{FlagSet, SeekMode, State};
 use parking_lot::{Mutex, MutexGuard};
 
 use super::pulse::{Connection, SERVER, Switch};
@@ -257,25 +258,58 @@ impl Drop for Server {
 struct Player {
     end: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    /// When each click is heard.
-    clicks: Arc<Mutex<Vec<Instant>>>,
+    progress: Arc<Mutex<Vec<Progress>>>,
+}
+
+/// What the server said at `at`: this byte leaves its queue now and is heard `later`.
+#[derive(Clone, Copy)]
+struct Progress {
+    at: Instant,
+    byte: i64,
+    later: Duration,
+}
+
+impl Progress {
+    fn heard(&self, byte: i64) -> Instant {
+        let away = Duration::from_secs_f64((byte - self.byte).unsigned_abs() as f64 / 8.0 / RATE);
+        let now = self.at + self.later;
+        if byte >= self.byte {
+            now + away
+        } else {
+            now - away
+        }
+    }
 }
 
 impl Player {
     fn start(signal: fn(u64) -> f32) -> Self {
-        let (end, clicks) = (Arc::new(AtomicBool::new(false)), Arc::default());
-        let (for_thread, heard) = (end.clone(), Arc::clone(&clicks));
+        let (end, progress) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let (for_thread, told) = (end.clone(), Arc::clone(&progress));
         let thread = thread::spawn(move || {
             while !for_thread.load(Ordering::Acquire) {
-                let _ = play(signal, &for_thread, &heard);
+                let _ = play(signal, &for_thread, &told);
                 thread::sleep(ms(50));
             }
         });
         Self {
             end,
             thread: Some(thread),
-            clicks,
+            progress,
         }
+    }
+
+    /// When each click was heard, by the last answer of the server before that. Not by
+    /// `get_latency`: between two answers it goes on at a speed that it guesses from the first ones,
+    /// which was wrong by 100 ms after some seconds when they came late.
+    fn clicks(&self) -> Vec<Instant> {
+        let progress = self.progress.lock();
+        let heard = |click: u64| {
+            let byte = (click * CLICKS * 8) as i64;
+            let mut before = progress.iter().rev();
+            before.find_map(|p| Some(p.heard(byte)).filter(|heard| *heard >= p.at))
+        };
+        let last = progress.last().map_or(0, |p| p.byte as u64 / 8 / CLICKS);
+        (1..=last).filter_map(heard).collect()
     }
 
     fn tone() -> Self {
@@ -293,14 +327,13 @@ impl Drop for Player {
 fn play(
     signal: fn(u64) -> f32,
     end: &AtomicBool,
-    clicks: &Mutex<Vec<Instant>>,
+    progress: &Mutex<Vec<Progress>>,
 ) -> crate::error::SystemResult<()> {
     const WHAT: &str = "play";
     let mut server = Connection::open()?;
     // Dropped before the connection.
     let mut stream = server.stream("Test", RATE as u32)?;
     let failed = |err| crate::error::SystemError::new(WHAT, err);
-    let flags = FlagSet::INTERPOLATE_TIMING | FlagSet::AUTO_TIMING_UPDATE;
     let buffers = libpulse_binding::def::BufferAttr {
         maxlength: u32::MAX,
         tlength: 48_000 / 10 * 8,
@@ -309,9 +342,11 @@ fn play(
         fragsize: u32::MAX,
     };
     stream
-        .connect_playback(None, Some(&buffers), flags, None, None)
+        .connect_playback(None, Some(&buffers), FlagSet::NOFLAGS, None, None)
         .map_err(failed)?;
-    let mut n = 0u64;
+    let (mut n, mut ask) = (0u64, Instant::now());
+    // libpulse has room for 32 questions, and a server that hangs answers none.
+    let mut asked = None;
     while !end.load(Ordering::Acquire) {
         server.turn(WHAT, Some(Instant::now() + ms(5)))?;
         match stream.get_state() {
@@ -319,16 +354,27 @@ fn play(
             State::Unconnected | State::Creating => continue,
             State::Failed | State::Terminated => return Err(server.error(WHAT)),
         }
+        let waits = |asked: &Operation<_>| asked.get_state() == operation::State::Running;
+        if Instant::now() >= ask && !asked.as_ref().is_some_and(waits) {
+            ask = Instant::now() + ms(50);
+            asked = Some(stream.update_timing_info(None));
+        }
+        if let Some(info) = stream.get_timing_info() {
+            let mut progress = progress.lock();
+            if progress
+                .last()
+                .is_none_or(|last| last.byte != info.read_index)
+            {
+                progress.push(Progress {
+                    at: Instant::now() - Duration::from_micros(info.timestamp.age().0),
+                    byte: info.read_index,
+                    later: Duration::from_micros(info.sink_usec.0),
+                });
+            }
+        }
         let frames = stream.writable_size().unwrap_or(0) as u64 / 8;
         if frames == 0 {
             continue;
-        }
-        if let Ok(Latency::Positive(latency)) = stream.get_latency() {
-            let now = Instant::now() + Duration::from_micros(latency.0);
-            let next = n.div_ceil(CLICKS) * CLICKS;
-            if next < n + frames && n > 0 {
-                (clicks.lock()).push(now + Duration::from_secs_f64((next - n) as f64 / RATE));
-            }
         }
         let data: Vec<u8> = (n..n + frames)
             .flat_map(|n| [signal(n); 2])
@@ -473,7 +519,7 @@ fn times(kind: Kind) {
     let heard = listener.heard.clone();
     drop(listener);
     let heard = heard.lock();
-    let clicks = player.clicks.lock().clone();
+    let clicks = player.clicks();
     let (mut errors, mut delays) = (Vec::new(), Vec::new());
     let mut quiet = 0;
     for (n, sample) in heard.samples.iter().enumerate() {

@@ -328,6 +328,8 @@ struct State {
 
     closed: bool,
     ever_active: bool,
+    /// Whether what is wished for now was seen or heard, and not only something before it.
+    wish_shown: bool,
     attempts: usize,
     /// Connecting or delivering.
     busy: bool,
@@ -493,6 +495,7 @@ impl Session {
                 media: None,
                 closed: false,
                 ever_active: false,
+                wish_shown: false,
                 attempts: 0,
                 busy: false,
                 force_reload: false,
@@ -601,6 +604,17 @@ impl Session {
         self.st.borrow().resuming
     }
 
+    /// It shows something, or takes that up again by itself. Not when the user has chosen this receiver
+    /// again and that did not work yet.
+    pub fn is_sending(&self) -> bool {
+        let st = self.st.borrow();
+        match st.state {
+            SessionState::Active | SessionState::Paused => true,
+            SessionState::Reconnecting => st.resuming || !st.working && st.last.is_none(),
+            _ => false,
+        }
+    }
+
     /// What to plan for the current wish; None for the queue. Taking up again what the user chose
     /// in the desktop's dialog is no reason to ask once more, however long the receiver was away.
     fn plan_source(&self) -> Option<PlanSource> {
@@ -615,6 +629,11 @@ impl Session {
 
     pub fn failed(&self) -> bool {
         self.st.borrow().state == SessionState::Error
+    }
+
+    /// Whether what the user wished for last was ever seen or heard.
+    pub fn was_shown(&self) -> bool {
+        self.st.borrow().wish_shown
     }
 
     pub fn connected(&self) -> bool {
@@ -675,6 +694,7 @@ impl Session {
                 return;
             }
             st.paused = false;
+            st.wish_shown &= st.desired.is_same(&source);
             st.desired = source;
             st.resuming = false;
             st.attempts = 0;
@@ -1188,7 +1208,29 @@ impl Session {
         } else {
             SessionState::Active
         };
+        #[cfg(target_os = "linux")]
+        self.forget_failure();
         self.set(state, None);
+    }
+
+    /// Errors stay until somebody closes them, also this one, which would say that a picture failed that
+    /// is there now.
+    #[cfg(target_os = "linux")]
+    fn forget_failure(&self) {
+        let st = self.st.borrow();
+        let shown = matches!(st.state, SessionState::Active | SessionState::Paused);
+        if shown || st.delivery.as_ref().is_none_or(|d| d.media.is_some()) {
+            return;
+        }
+        drop(st);
+        let notices = &self.svc.base.notices;
+        for notice in notices.list() {
+            if notice.level == NoticeLevel::Error
+                && notice.receiver_id.as_deref() == Some(&*self.receiver_id)
+            {
+                notices.dismiss(&notice.id);
+            }
+        }
     }
 
     fn on_stats(&self, stats: SessionStats) {
@@ -1593,6 +1635,7 @@ impl Session {
             let st = &mut *st;
             let Some(m) = st.media.as_mut() else { return };
             st.ever_active = true;
+            st.wish_shown = true;
             m.outcome = Outcome::Failed;
             m.status.state = PlaybackState::Error;
             m.status.error = Some(message.clone());

@@ -60,6 +60,9 @@ let barTimer = 0
 let offlineTimer = 0
 let troubleTimer = 0
 let toastText = ''
+/** A live picture has started, and for a while nothing of it came. */
+let opening = false
+let openingTimer = 0
 
 // ---- connection ---------------------------------------------------------------------------------
 
@@ -162,6 +165,8 @@ function reloadOnce(): void {
 /** Takes down whatever is on screen without changing the view yet. */
 function clear(): void {
   window.clearTimeout(troubleTimer)
+  window.clearTimeout(openingTimer)
+  opening = false
   toastText = ''
   senderPaused = false
   forcedMute = false
@@ -210,6 +215,13 @@ function startLive(sessionId: string, audio: boolean, hasVideo: boolean): void {
       },
     })
     link.send({ t: 'rtc.state', sessionId, state: 'connecting' })
+    // The computer may first ask somebody what to share.
+    if (hasVideo) {
+      openingTimer = window.setTimeout(() => {
+        opening = true
+        render()
+      }, 1500)
+    }
   } catch {
     link.send({ t: 'rtc.state', sessionId, state: 'failed' })
   }
@@ -333,7 +345,8 @@ function render(): void {
   unmuteButton.textContent = blocked ? 'Press to start' : 'Turn on sound'
   text('sound-title', file ? file.load.title : live ? `Sound from ${computer}` : '')
 
-  const toast = toastText || (!online && kind !== 'wait' ? `Connection to ${computer} lost. Reconnecting.` : '')
+  if (video.readyState >= 2) opening = false
+  const toast = toastText || (!online && kind !== 'wait' ? `Connection to ${computer} lost. Reconnecting.` : opening ? `Waiting for the picture from ${computer}.` : '')
   set('has-toast', toast !== '')
   text('toast', toast)
 
@@ -602,6 +615,7 @@ $('stage').addEventListener('click', () => {
   render()
 })
 $('stage').addEventListener('dblclick', () => (isFullscreen() ? leaveFullscreen() : enterFullscreen()))
+video.addEventListener('loadeddata', render)
 for (const event of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(event, render)
 
 render()

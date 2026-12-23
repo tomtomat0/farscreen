@@ -48,6 +48,9 @@ pub(crate) const TIMER_GONE: usize = 3;
 
 const TIMER_FOCUS: usize = 4;
 const FOCUS_AGAIN: Duration = Duration::from_millis(250);
+const TIMER_RAISE: usize = 5;
+/// How long a desktop may take to bring a window to the front that has asked for it.
+const RAISE_LIMIT: Duration = Duration::from_millis(400);
 
 const STAYING: (&str, &str) = (
     "Farscreen is still running",
@@ -343,7 +346,13 @@ impl Inner {
                 self.keep_token(token);
                 self.show_panel();
             }
-            Event::NoteQuit => self.choose(Action::Command(json!({ "type": "app.quit" }))),
+            Event::NoteQuit { token } => {
+                // GNOME takes the click for a start, and starts nothing again until that has ended.
+                if let Some(token) = token {
+                    display::end_start(&token);
+                }
+                self.choose(Action::Command(json!({ "type": "app.quit" })));
+            }
             Event::NoteFailed => self.tell_staying_in_a_window(),
             Event::Dark(dark) => {
                 self.system.dark.set(Some(dark));
@@ -360,6 +369,10 @@ impl Inner {
             }
             Event::HotkeyRefused { id, error } => {
                 self.handler.event(ShellEvent::HotkeyRefused { id, error })
+            }
+            Event::HotkeyWaits(id) => self.handler.event(ShellEvent::HotkeyWaits(id)),
+            Event::HotkeyWorks { id, keys } => {
+                self.handler.event(ShellEvent::HotkeyWorks { id, keys });
             }
         }
     }
@@ -456,6 +469,7 @@ impl Inner {
     pub(super) fn set_hotkeys(
         self: &Rc<Self>,
         hotkeys: Vec<(u16, Hotkey)>,
+        chosen: Vec<u16>,
     ) -> Vec<(u16, ShellError)> {
         match &self.system.link {
             Link::X11 { x, root } => {
@@ -466,7 +480,7 @@ impl Inner {
             }
             Link::Wayland(_) => {
                 if let Some(desktop) = &*self.system.desktop.borrow() {
-                    desktop.set_hotkeys(hotkeys);
+                    desktop.set_hotkeys(hotkeys, chosen);
                 }
                 Vec::new()
             }
@@ -523,7 +537,7 @@ impl Inner {
         dialog.connect_response(|dialog, response| {
             dialog.close();
             if response == gtk::ResponseType::Close {
-                with_shell(|s| s.desktop_event(Event::NoteQuit));
+                with_shell(|s| s.desktop_event(Event::NoteQuit { token: None }));
             }
         });
         dialog.show_all();
@@ -552,7 +566,7 @@ impl Inner {
             with_shell(|s| {
                 s.system.explaining.set(false);
                 if response == gtk::ResponseType::Close {
-                    s.desktop_event(Event::NoteQuit);
+                    s.desktop_event(Event::NoteQuit { token: None });
                 }
             });
         });
@@ -623,9 +637,31 @@ impl Inner {
         display::on_some_display(point)
     }
 
+    /// The panel was asked for while it is open, and should come to the front.
+    pub(super) fn raise_open(&self, page: &Page) {
+        if self.take_focus && !display::is_x11() && !page.window.gtk().is_active() {
+            match &*self.system.token.borrow() {
+                Some(_) => self.set_timer(TIMER_RAISE, RAISE_LIMIT),
+                None => self.show_anew(page),
+            }
+        }
+    }
+
+    /// On Wayland a window comes to the front only with a token of what the user has just done, and
+    /// neither a terminal nor the shortcuts of GNOME and Plasma give one. A window that opens needs
+    /// none.
+    fn show_anew(&self, page: &Page) {
+        let window = page.window.gtk();
+        if page.visible.get() && !window.is_active() {
+            window.hide();
+            window.show();
+        }
+    }
+
     pub(super) fn focus(&self, page: &Page) {
         let token = self.system.token.take();
-        if let Some(token) = &token {
+        // On Wayland it would be used up before the window needs it.
+        if let Some(token) = token.as_ref().filter(|_| display::is_x11()) {
             display::end_start(token);
         }
         if self.take_focus {
@@ -696,6 +732,11 @@ impl Inner {
                         }
                     }
                     TIMER_GONE => shell.look_for_processes(),
+                    TIMER_RAISE => {
+                        if let Some(page) = shell.page(WindowKind::Panel) {
+                            shell.show_anew(&page);
+                        }
+                    }
                     _ => {}
                 }
             });

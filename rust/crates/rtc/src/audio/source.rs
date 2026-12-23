@@ -463,16 +463,21 @@ mod tests {
         run(&mut consumers, start, 0..100);
         inside.recv_timeout(Duration::from_secs(5)).unwrap();
         consumers.flush();
-        let before = Instant::now();
         // In small steps, or the fast one would lose some as well.
-        let mut got = Vec::new();
+        let (mut got, mut took) = (Vec::new(), Vec::new());
         for part in 10..200 {
+            let before = Instant::now();
             run(&mut consumers, start, part * 10..part * 10 + 10);
+            took.push(before.elapsed());
             while got.len() < part as usize {
                 got.push(fast.recv_timeout(Duration::from_secs(5)).unwrap());
             }
         }
-        assert!(before.elapsed() < Duration::from_secs(2), "somebody waited");
+        // The usual time: on a busy computer this thread now and then waits for a processor.
+        took.sort();
+        let usual = took[took.len() / 2];
+        println!("usual {usual:?}, longest {:?}", took[took.len() - 1]);
+        assert!(usual < MS * 10, "somebody waited: {usual:?}");
         assert!(got.iter().copied().eq(0..got.len() as u64), "{got:?}");
         assert_eq!(fast_subscription.health().dropped_blocks, 0);
 

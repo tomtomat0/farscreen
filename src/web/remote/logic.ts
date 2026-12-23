@@ -4,6 +4,7 @@ import { portalSource } from '../../shared/model.ts'
 import type {
   CaptureSource, MediaItem, MediaKind, MediaQueueState, PlaybackStatus, Receiver, RepeatMode, Session, SourceSpec,
 } from '../../shared/model.ts'
+import { portalChoice } from '../../shared/sources.ts'
 import type { RemoteState } from '../../shared/web.ts'
 
 /** Limits the computer enforces on remote commands (src/main/server/validate.ts). */
@@ -108,7 +109,7 @@ export function sourcePhrase(source: SourceSpec | null, state: RemoteState): str
     return item ? item.title || item.name : 'files'
   }
   const portal = portalSource(source)
-  if (portal) return portal === 'virtual' ? 'an extra screen' : 'a screen or window'
+  if (portal) return portal === 'virtual' ? 'an extra screen' : `a ${portalChoice(state.sources)}`
   return findCapture(source, state.sources)?.name ?? (source.kind === 'display' ? 'a screen' : 'a window')
 }
 
@@ -120,9 +121,10 @@ export function displayLabel(source: CaptureSource, index: number, total: number
   return source.primary ? `Main screen` : `Screen ${index + 1}`
 }
 
-/** The computer's own dialog picks the screen or window, which nobody can answer from a phone. */
-export function choosesOnComputer(state: RemoteState): boolean {
-  return state.sources.some(s => portalSource(s))
+/** Said where the computer's own dialog picks what to share, which nobody can answer from a phone; else null. */
+export function dialogHint(state: RemoteState): string | null {
+  if (!state.sources.some(s => portalSource(s))) return null
+  return `The computer asks which ${portalChoice(state.sources)} to share when sending starts. Someone has to choose it there, not on this phone.`
 }
 
 /**

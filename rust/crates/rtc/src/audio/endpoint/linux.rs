@@ -8,7 +8,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use libpulse_binding::def::BufferAttr;
-use libpulse_binding::stream::{FlagSet, Latency, PeekResult, State, Stream};
+use libpulse_binding::stream::{FlagSet, PeekResult, State, Stream};
+use libpulse_binding::time::UnixTs;
 use parking_lot::Mutex;
 
 use super::super::format::{MixFormat, Sample};
@@ -25,6 +26,8 @@ const PIECE: Duration = Duration::from_millis(10);
 const SMOOTH: f64 = 16.0;
 /// Larger differences between hearing and capturing are mistakes of a driver.
 const MAX_AGE: f64 = 0.5;
+/// The server answers more often than this. An older answer means that the clock was set.
+const MAX_SINCE: Duration = Duration::from_secs(2);
 
 /// Shortest time between two looks at the devices.
 const PAUSE: Duration = Duration::from_millis(100);
@@ -151,6 +154,23 @@ impl Watched {
     }
 }
 
+/// When the server last said where it is, on a clock that nobody sets.
+#[derive(Default)]
+struct Answer(Option<(UnixTs, Option<Instant>)>);
+
+impl Answer {
+    /// How long ago that was. `age` is what the system clock says, which counts only when the
+    /// answer is new.
+    fn since(&mut self, at: UnixTs, age: Duration, now: Instant) -> Option<Duration> {
+        let known = self.0.filter(|(known, _)| *known == at);
+        let (_, taken) = *self.0.insert(known.unwrap_or_else(|| {
+            let taken = (age < MAX_SINCE).then(|| now.checked_sub(age));
+            (at, taken.flatten())
+        }));
+        taken.map(|taken| now.saturating_duration_since(taken))
+    }
+}
+
 pub(crate) struct Endpoint {
     /// Name of the output that was the default one when this was opened.
     pub id: String,
@@ -159,6 +179,7 @@ pub(crate) struct Endpoint {
     stream: Stream,
     server: Connection,
     moved: Rc<Cell<bool>>,
+    answer: Answer,
     age: Option<f64>,
 }
 
@@ -190,10 +211,7 @@ impl Endpoint {
             ..Default::default()
         };
         // Without DONT_MOVE, the server would go on with the microphone when the output is gone.
-        let flags = FlagSet::DONT_MOVE
-            | FlagSet::ADJUST_LATENCY
-            | FlagSet::INTERPOLATE_TIMING
-            | FlagSet::AUTO_TIMING_UPDATE;
+        let flags = FlagSet::DONT_MOVE | FlagSet::ADJUST_LATENCY | FlagSet::AUTO_TIMING_UPDATE;
         stream
             .connect_record(Some(monitor), Some(&buffers), flags)
             .map_err(|err| SystemError::new(WHAT, err))?;
@@ -217,6 +235,7 @@ impl Endpoint {
             stream,
             server,
             moved,
+            answer: Answer::default(),
             age: None,
         })
     }
@@ -251,11 +270,22 @@ impl Endpoint {
     }
 
     fn measure_age(&mut self) {
-        let age = match self.stream.get_latency() {
-            Ok(Latency::Positive(time)) => time.0 as f64 / 1e6,
-            Ok(Latency::Negative(time)) => time.0 as f64 / -1e6,
-            Ok(Latency::None) | Err(_) => return,
+        // From the last answer of the server. The latency that libpulse interpolates is wrong by up to
+        // 30 ms for seconds after an answer came late, as it guesses the speed of the clock from it.
+        let Some(info) = self.stream.get_timing_info() else {
+            return;
         };
+        if info.write_index_corrupt != 0 || info.read_index_corrupt != 0 {
+            return;
+        }
+        let bytes = f64::from(self.format.sample_rate) * self.format.frame_bytes() as f64;
+        let since = Duration::from_micros(info.timestamp.age().0);
+        let Some(since) = (self.answer).since(info.timestamp, since, Instant::now()) else {
+            return;
+        };
+        let age = (info.write_index - info.read_index) as f64 / bytes
+            + since.as_secs_f64()
+            + (info.source_usec.0 as f64 - info.sink_usec.0 as f64) / 1e6;
         let age = age.clamp(-MAX_AGE, MAX_AGE);
         self.age = Some(self.age.map_or(age, |old| old + (age - old) / SMOOTH));
     }
@@ -264,5 +294,29 @@ impl Endpoint {
     /// zero when it is still on its way to the loudspeaker.
     pub fn age(&self) -> f64 {
         self.age.unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libpulse_binding::time::MicroSeconds;
+
+    #[test]
+    fn setting_the_system_clock_does_not_make_an_answer_older() {
+        let ms = Duration::from_millis;
+        let (first, now) = (UnixTs::now(), Instant::now());
+        let second = first + MicroSeconds(1_500_000);
+        let mut answer = Answer::default();
+        assert_eq!(answer.since(first, ms(20), now), Some(ms(20)));
+        // The clock jumps by a second, or by an hour.
+        assert_eq!(answer.since(first, ms(1030), now + ms(10)), Some(ms(30)));
+        let hour = ms(3_600_000);
+        assert_eq!(answer.since(first, hour, now + ms(20)), Some(ms(40)));
+        // It jumped between an answer and the first look at it.
+        let now = now + ms(1500);
+        assert_eq!(answer.since(second, hour, now), None);
+        assert_eq!(answer.since(second, ms(10), now + ms(10)), None);
+        assert_eq!(answer.since(first, ms(5), now + ms(20)), Some(ms(5)));
     }
 }

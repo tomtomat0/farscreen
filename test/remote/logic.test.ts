@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import { InputBatcher, TrackpadGestures } from '../../src/web/remote/gestures.ts'
 import type { InputCommand, Timers } from '../../src/web/remote/gestures.ts'
 import {
-  choosesOnComputer, describeReceiver, displayLabel, effectiveSource, fitFor, formatTime, hasPicture, modifierLabel, moveCommand, nextRepeat, pictureUrl,
+  describeReceiver, dialogHint, displayLabel, effectiveSource, fitFor, formatTime, hasPicture, modifierLabel, moveCommand, nextRepeat, pictureUrl,
   positionAt, previewIds, sortReceivers, sourcePhrase, splitText,
 } from '../../src/web/remote/logic.ts'
 import { isKey, keyStore, normalizeCode, phoneName, readHashKey } from '../../src/web/remote/pairing.ts'
 import type { StorageLike } from '../../src/web/remote/pairing.ts'
+import { ONLY_SCREENS } from '../../src/shared/sources.ts'
 import { sampleState, waylandState } from './fake.ts'
 
 /** Timers driven by hand. */
@@ -124,8 +125,10 @@ test('state helpers: time, position, text, queue moves, previews, receivers', ()
 
 test('sources that the computer asks about: named, without a picture until sent, chosen on the computer', () => {
   const state = waylandState()
-  assert.equal(choosesOnComputer(state), true)
-  assert.equal(choosesOnComputer(sampleState()), false)
+  assert.match(dialogHint(state)!, /which screen or window to share/)
+  assert.equal(dialogHint(sampleState()), null)
+  // Some desktops share no windows.
+  assert.match(dialogHint({ ...state, sources: [{ ...state.sources[0]!, name: ONLY_SCREENS }] })!, /which screen to share/)
   // "Whole screen" or "Screen 2" would be a guess: only the dialog knows.
   assert.deepEqual(state.sources.map((s, i) => displayLabel(s, i, state.sources.length)), ['Shared screen or window', 'Choose another screen or window', 'Extra screen'])
   assert.equal(displayLabel(state.sources[0]!, 0, 1), 'Shared screen or window')

@@ -12,7 +12,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-use super::{ALT, CONTROL, F1, Hotkey, NUMPAD0, SHIFT, SUPER};
+use super::{ALT, CONTROL, F1, Hotkey, NUMPAD0, SHIFT, SUPER, named_key, parse};
 use crate::error::ShellError;
 
 const NUM_LOCK: Keysym = 0xff7f;
@@ -337,6 +337,86 @@ pub(crate) fn portal_trigger(hotkey: &Hotkey) -> String {
     text
 }
 
+/// The names of the settings for the keys that are no letter, digit or function key.
+const NAMES: &str = "Plus Space Tab Backspace Delete Insert Enter Up Down Left Right Home End PageUp \
+    PageDown Escape VolumeUp VolumeDown VolumeMute MediaNextTrack MediaPreviousTrack MediaStop \
+    MediaPlayPause PrintScreen numdec numadd numsub nummult numdiv num0 num1 num2 num3 num4 num5 num6 \
+    num7 num8 num9";
+
+/// As the settings write it, for example `CommandOrControl+Shift+F`.
+pub(crate) fn accelerator(hotkey: &Hotkey) -> String {
+    let names = [
+        (CONTROL, "CommandOrControl+"),
+        (ALT, "Alt+"),
+        (SHIFT, "Shift+"),
+        (SUPER, "Super+"),
+    ];
+    let held = names.iter().filter(|(bit, _)| hotkey.modifiers & bit != 0);
+    let mut text: String = held.map(|(_, name)| *name).collect();
+    match hotkey.key {
+        F1..=0x87 => text.push_str(&format!("F{}", hotkey.key - F1 + 1)),
+        key @ (0x30..=0x39 | 0x41..=0x5a) => text.push(char::from(key as u8)),
+        key => {
+            let is_it = |name: &&str| named_key(&name.to_ascii_lowercase()) == Some(key);
+            text.push_str(NAMES.split_whitespace().find(is_it).unwrap_or_default());
+        }
+    }
+    text
+}
+
+/// The keys in the text that a desktop shows for a shortcut: `Press <Control><Alt>g` in GNOME, also in
+/// other languages, and `Ctrl+Alt+G` in Plasma. `None` for what cannot be read, such as Plasma's names
+/// of keys in other languages, and keys that the settings do not take.
+pub(crate) fn read_trigger(text: &str) -> Option<Hotkey> {
+    let text = match text.find('<') {
+        Some(at) => {
+            let gtk = text[at..].split_whitespace().next()?;
+            gtk.replace("<Primary>", "<Control>")
+                .replace('<', "")
+                .replace('>', "+")
+        }
+        // The first of several, each a chord.
+        None => text
+            .split(", ")
+            .next()?
+            .split_whitespace()
+            .last()?
+            .to_owned(),
+    };
+    let (held, key) = match text.strip_suffix("++") {
+        Some(held) => (format!("{held}+"), "Plus"),
+        None => match text.rsplit_once('+') {
+            Some((held, key)) => (format!("{held}+"), key),
+            None => (String::new(), text.as_str()),
+        },
+    };
+    // Qt's names, and those of GTK that xkb writes in another way.
+    let known = [
+        ("PgUp", "PageUp"),
+        ("PgDown", "PageDown"),
+        ("Page_Up", "PageUp"),
+        ("Page_Down", "PageDown"),
+        ("Ins", "Insert"),
+        ("Del", "Delete"),
+        ("Print", "PrintScreen"),
+    ];
+    let name = known
+        .iter()
+        .find(|(shown, _)| *shown == key)
+        .map(|(_, name)| *name);
+    let by_xkb = || {
+        let is_it = |name: &&str| {
+            let number = named_key(&name.to_ascii_lowercase());
+            // GTK leaves the prefix out.
+            let bare = |name: &str| name.trim_start_matches("XF86").to_owned();
+            number.is_some_and(|number| bare(&named(number).1) == bare(key))
+        };
+        NAMES.split_whitespace().find(is_it)
+    };
+    let name = name.or_else(by_xkb).unwrap_or(key);
+    parse(&format!("{held}{name}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +446,40 @@ mod tests {
         ] {
             let key: Hotkey = text.parse().unwrap();
             assert_eq!(portal_trigger(&key), trigger);
+        }
+    }
+
+    #[test]
+    fn the_settings_can_take_every_key_that_a_desktop_shows() {
+        let keys = NAMES.split_whitespace().chain(["A", "7", "F1", "F24"]);
+        for text in keys.map(|name| format!("CommandOrControl+Alt+{name}")) {
+            let key: Hotkey = text.parse().unwrap();
+            assert_eq!(accelerator(&key), text);
+            let gnome = format!("<Control><Alt>{}", named(key.key).1);
+            assert_eq!(read_trigger(&gnome), Some(key), "{gnome}");
+            // GNOME writes the names of GTK, which are others here and there.
+            let gtk = gtk::gdk::keys::Key::from(symbols(key.key)[0]).name();
+            let gnome = format!("Press <Control><Alt>{}", gtk.unwrap());
+            assert_eq!(read_trigger(&gnome), Some(key), "{gnome}");
+        }
+        for (shown, keys) in [
+            ("Press <Control><Alt>g", Some("CommandOrControl+Alt+G")),
+            ("<Shift><Super>Prior drücken", Some("Shift+Super+PageUp")),
+            (
+                "Press <Control><Alt>Page_Up",
+                Some("CommandOrControl+Alt+PageUp"),
+            ),
+            ("Press AudioPlay", Some("MediaPlayPause")),
+            ("Press F9", Some("F9")),
+            ("Ctrl+Shift+F", Some("CommandOrControl+Shift+F")),
+            ("Meta+PgDown, Ctrl+K", Some("Super+PageDown")),
+            ("Ctrl++", Some("CommandOrControl+Plus")),
+            ("Strg+Umschalt+F", None),
+            ("Press <Control>eacute", None),
+            ("", None),
+        ] {
+            let read = read_trigger(shown);
+            assert_eq!(read.map(|k| accelerator(&k)).as_deref(), keys, "{shown}");
         }
     }
 

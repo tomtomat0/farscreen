@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+// @ts-expect-error a script without types
+import { drawMark } from '../../scripts/icons.mjs'
 import { emptyAppState } from '../../src/main/core/state-hub.ts'
 import { capabilities } from '../../src/main/core/types.ts'
 import { isValidShortcut } from '../../src/main/shell/settings.ts'
@@ -9,9 +11,10 @@ import { DEFAULT_SETTINGS, portalSource } from '../../src/shared/model.ts'
 import type { AppState, CaptureSource, MediaItem, PlaybackStatus, Receiver, Session } from '../../src/shared/model.ts'
 import {
   acceleratorFrom, addressParts, bluetoothNote, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, firewallCommands,
-  fitFor, formatSize, formatTime, groupReceivers, linuxUpdateHelp, playOnDrop, portalNote, positionAt, releasePage, shortcutLabel, showReachable, sourcePhrase, specOf,
+  fitFor, formatSize, formatTime, groupReceivers, linuxUpdateHelp, missingNote, playOnDrop, portalNote, positionAt, releasePage, remoteInputHelp, shortcutLabel, showReachable, sourcePhrase, specOf,
   targetPhrase,
 } from '../../src/ui/logic.ts'
+import { ONLY_SCREENS, portalChoice } from '../../src/shared/sources.ts'
 import { specOf as remoteSpecOf } from '../../src/web/remote/logic.ts'
 
 const root = join(import.meta.dirname, '..', '..')
@@ -265,4 +268,43 @@ test('Wayland: sources that the desktop picks are described by what will happen'
   assert.match(describeSession(connecting), /desktop may ask/)
   assert.equal(describeSession(session('tv', { state: 'connecting' })), 'Connecting…')
   assert.match(portalNote(chosen, { ...state, sessions: [{ ...connecting, state: 'active' }] })!, /What you chose/)
+})
+
+test('Wayland: nobody is offered windows where the desktop shares only screens', () => {
+  const portal = (id: string, name: string): CaptureSource => ({ kind: 'display', sourceId: `screen:${id}`, name, thumbVersion: 0 })
+  const only = [portal('portal', 'Shared screen'), portal('portal-new', 'Choose another screen')]
+  const state = { ...emptyAppState(), sources: only }
+  assert.equal(portalChoice(only), 'screen')
+  assert.equal(portalChoice([portal('portal', 'Shared screen or window')]), 'screen or window')
+  // Also while the dialog for another one is open, and after it was cancelled.
+  assert.equal(sourcePhrase({ kind: 'display', sourceId: 'screen:portal-new' }, state), 'a screen')
+  assert.match(readFileSync(join(root, 'rust/crates/video/src/sources/linux.rs'), 'utf8'), new RegExp(`"${ONLY_SCREENS}"`))
+})
+
+test('Wayland: no dialog for phones is promised, as some desktops have none', () => {
+  const state = emptyAppState()
+  assert.doesNotMatch(remoteInputHelp(state), /desktop/)
+  const sources: CaptureSource[] = [{ kind: 'display', sourceId: 'screen:portal', name: ONLY_SCREENS, thumbVersion: 0 }]
+  assert.match(remoteInputHelp({ ...state, sources }), /If your desktop offers this, it asks first/)
+})
+
+test('Linux: a window that is minimised is not called gone', () => {
+  const window = { kind: 'window', sourceId: 'window:9:0' } as const
+  const state = { ...emptyAppState(), platform: 'linux' as const }
+  // Some window managers hide it only from sight, and its capture goes on.
+  assert.match(missingNote(window, { ...state, sessions: [session('tv', { source: window })] }), /minimised or on another workspace\. .* still show it live/)
+  assert.match(missingNote(window, state), /closed, minimised or on another workspace/)
+  assert.match(missingNote({ kind: 'display', sourceId: 'screen:9:0' }, state), /is gone/)
+  assert.match(missingNote(window, { ...state, platform: 'win32' as const }), /is gone/)
+})
+
+test('Linux: nothing of the icons in the tray is cut off', () => {
+  for (const style of ['mono-dark', 'active', 'active-dark']) {
+    for (const size of [22, 48]) {
+      const picture = drawMark(size, style, true)
+      const alpha = (x: number, y: number): number => picture[(y * size + x) * 4 + 3]
+      const edge = [...Array(size).keys()].flatMap(i => [alpha(i, 0), alpha(i, size - 1), alpha(0, i), alpha(size - 1, i)])
+      assert.ok(edge.every(a => a < 128), `${style} ${size}: ${Math.max(...edge)}`)
+    }
+  }
 })

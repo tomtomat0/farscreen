@@ -27,7 +27,7 @@ const CALL_LIMIT: Duration = Duration::from_secs(20);
 const LOOK_WAIT: Duration = Duration::from_millis(300);
 /// How long an answer counts. After that it is still used until the next one is there.
 const LOOK_AGAIN: Duration = Duration::from_secs(60);
-/// The same for "there is no portal", which may only be starting.
+/// The same for "there is no portal" and for one that offers nothing, which may only be starting.
 const LOOK_AGAIN_SOON: Duration = Duration::from_secs(5);
 
 /// Bits of `AvailableSourceTypes` and `AvailableCursorModes`.
@@ -199,6 +199,11 @@ impl Offer {
         self.sources & (MONITOR | WINDOW) != 0
     }
 
+    /// The desktop's part of the portal says nothing.
+    pub fn is_empty(self) -> bool {
+        self.sources == 0
+    }
+
     pub fn has_virtual(self) -> bool {
         self.sources & VIRTUAL != 0
     }
@@ -288,8 +293,8 @@ pub(crate) fn offer() -> Option<Option<Offer>> {
     let now = Instant::now();
     let fresh = look.known.as_ref().is_some_and(|known| {
         let limit = match known.offer {
-            Some(_) => LOOK_AGAIN,
-            None => LOOK_AGAIN_SOON,
+            Some(offer) if !offer.is_empty() => LOOK_AGAIN,
+            _ => LOOK_AGAIN_SOON,
         };
         now.duration_since(known.at) < limit
     });
@@ -328,7 +333,7 @@ fn look_now() {
     let mut look = LOOK.lock();
     look.asking = None;
     look.known = Some(Known {
-        offer: offer.ok().filter(|offer| offer.sources != 0),
+        offer: offer.ok(),
         at: Instant::now(),
     });
     drop(look);

@@ -88,7 +88,7 @@ What works depends on the kind of session:
 | Shortcuts | yes | where the desktop has the GlobalShortcuts portal |
 | Mouse and keyboard from the phone | yes | after you allow it once in your desktop's dialog |
 
-GNOME shows no tray icons by itself: install the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/) (`gnome-shell-extension-appindicator`). Without it the panel is an ordinary window.
+GNOME shows no tray icons by itself: install the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/) (`gnome-shell-extension-appindicator`, in Ubuntu 26.04 part of `gnome-shell-ubuntu-extensions`). Without it the panel is an ordinary window.
 
 If devices cannot fetch the stream, the firewall may be blocking Farscreen's port, 4747 unless Settings → Network shows another:
 

@@ -123,7 +123,8 @@ impl Farscreen {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
             let left = end.saturating_duration_since(Instant::now());
-            let line = self.lines.recv_timeout(left).expect("an answer");
+            let line = (self.lines.recv_timeout(left))
+                .unwrap_or_else(|error| panic!("no answer to {kind}: {error}. {}", self.state));
             if line["farscreen"] == "result" && line["type"] == kind {
                 return line["result"].clone();
             }
@@ -152,7 +153,8 @@ impl Farscreen {
                 Ok(line) => self.keep(line),
                 Err(error) => {
                     let (sessions, notices) = (&self.state["sessions"], &self.state["notices"]);
-                    panic!("not {what} in {limit:?} ({error}): {sessions} {notices}")
+                    let port = &self.state["server"]["port"];
+                    panic!("not {what} in {limit:?} ({error}), port {port}: {sessions} {notices}")
                 }
             }
         }

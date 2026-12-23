@@ -191,8 +191,8 @@ impl Inner {
                 }
                 #[cfg(windows)]
                 Request::BrowserGone { run } => self.browser_gone(run),
-                Request::SetHotkeys(hotkeys) => {
-                    for (id, error) in self.set_hotkeys(hotkeys) {
+                Request::SetHotkeys { hotkeys, chosen } => {
+                    for (id, error) in self.set_hotkeys(hotkeys, chosen) {
                         self.handler.event(ShellEvent::HotkeyRefused { id, error });
                     }
                 }
@@ -316,6 +316,9 @@ impl Inner {
                 page.send(r#"{"t":"shown"}"#);
             }
             self.tell_panel_visible();
+        } else {
+            #[cfg(target_os = "linux")]
+            self.raise_open(&page);
         }
         self.focus(&page);
     }

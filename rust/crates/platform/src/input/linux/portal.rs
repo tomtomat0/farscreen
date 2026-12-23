@@ -1,13 +1,14 @@
 //! Remote input on Wayland: the RemoteDesktop portal.
 //!
 //! The first input opens a session. The desktop asks the user then, unless a token says that they
-//! allowed it before. A refusal, or the user ending it, ends remote input until the program starts
-//! again, so that nobody is asked twice.
+//! allowed it before. A refusal, or the user ending it, ends remote input until it is switched off and
+//! on again, so that nobody at a phone can make the desktop ask again and again.
 
 use super::chars::char_key;
 use super::events::{Event, events};
+use super::layout::Keyboard;
 use crate::input::map::Step;
-use crate::input::worker::Sink;
+use crate::input::worker::{Reports, Sink};
 use crate::linux::bus::{Bus, PORTAL, portal_version, watch_owner};
 use crate::linux::lock::{LOCKED, is_locked};
 use ashpd::PortalError;
@@ -16,6 +17,7 @@ use ashpd::desktop::{PersistMode, ResponseError, Session};
 use ashpd::enumflags2::BitFlags;
 use farscreen_model::PointerButton;
 use futures_util::StreamExt;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -25,14 +27,20 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
+use zbus::Connection;
 
-const REFUSED: &str =
-    "Remote control of this computer was not allowed. Farscreen asks again after it is restarted.";
-const ENDED: &str =
-    "The desktop ended remote control of this computer. Restart Farscreen to use it again.";
+const REFUSED: &str = "Remote control of this computer was not allowed. To be asked again, switch \
+                       \"Let phones move the pointer and type\" off and on.";
+const ENDED: &str = "The desktop ended remote control of this computer. To use it again, switch \
+                     \"Let phones move the pointer and type\" off and on.";
 const MISSING: &str = "This desktop does not let Farscreen control the pointer and the keyboard. It \
                        needs xdg-desktop-portal with a part for remote control.";
 
+const INTERFACE: &str = "org.freedesktop.portal.RemoteDesktop";
+/// Of the desktop file.
+const APP_ID: &str = "app.farscreen";
+/// Between the end of a dialog because the screen is locked and the news of that.
+const LOCKING: Duration = Duration::from_millis(500);
 const VERSION_WITH_TOKENS: u32 = 2;
 /// Batches of events that wait for the desktop.
 const QUEUE: usize = 256;
@@ -82,10 +90,9 @@ enum State {
         until: Instant,
         text: &'static str,
     },
-    /// For good. `told` once a sender was told.
+    /// Until the user switches remote input off and on.
     Over {
         text: &'static str,
-        told: bool,
     },
 }
 
@@ -98,6 +105,7 @@ enum Order {
 
 pub(crate) struct PortalSink {
     settings: Settings,
+    reports: Mutex<Option<Reports>>,
     state: Arc<Mutex<State>>,
 }
 
@@ -108,6 +116,8 @@ struct Settings {
     system: Bus,
     /// Keeps the permission. Only the user may read the file.
     token: Option<PathBuf>,
+    /// The desktop is GNOME, which does not say when it cannot type a character as it is.
+    gnome: bool,
     timing: PortalTiming,
 }
 
@@ -116,16 +126,29 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl PortalSink {
-    pub fn new(session: Bus, system: Bus, token: Option<PathBuf>, timing: PortalTiming) -> Self {
+    pub fn new(
+        session: Bus,
+        system: Bus,
+        token: Option<PathBuf>,
+        gnome: bool,
+        timing: PortalTiming,
+    ) -> Self {
         Self {
             settings: Settings {
                 session,
                 system,
                 token,
+                gnome,
                 timing,
             },
+            reports: Mutex::default(),
             state: Arc::new(Mutex::new(State::Closed)),
         }
+    }
+
+    fn reports(&self) -> Option<Reports> {
+        let reports = self.reports.lock().unwrap_or_else(PoisonError::into_inner);
+        reports.clone()
     }
 
     /// Starts the thread that owns the connection. It stays as long as the session, which is
@@ -133,14 +156,14 @@ impl PortalSink {
     fn start(&self) -> io::Result<Mailbox> {
         let (mailbox, orders) = mpsc::channel(QUEUE);
         let (settings, state) = (self.settings.clone(), self.state.clone());
-        let own = mailbox.clone();
+        let (own, reports) = (mailbox.clone(), self.reports());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         std::thread::Builder::new()
             .name("farscreen-input-portal".into())
             .spawn(move || {
-                let serve = || runtime.block_on(serve(&settings, orders, &state, &own));
+                let serve = || runtime.block_on(serve(&settings, orders, &state, &own, &reports));
                 let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(serve));
                 let next = end.unwrap_or_else(|_| {
                     tracing::error!("remote input through the portal broke");
@@ -152,6 +175,10 @@ impl PortalSink {
                 if let State::Opening(m) | State::Open(m) = &*state
                     && m.same_channel(&own)
                 {
+                    // At once: whoever has just pressed Cancel should not wonder.
+                    if let State::Over { text } | State::Failed { text, .. } = &next {
+                        report(&reports, (*text).into());
+                    }
                     *state = next;
                 }
             })?;
@@ -165,7 +192,13 @@ fn failed(retry: Duration, text: &'static str) -> State {
 }
 
 fn over(text: &'static str) -> State {
-    State::Over { text, told: false }
+    State::Over { text }
+}
+
+fn report(reports: &Option<Reports>, text: Cow<'static, str>) {
+    if let Some(reports) = reports {
+        let _ = reports.try_send(text);
+    }
 }
 
 impl Sink for PortalSink {
@@ -174,14 +207,7 @@ impl Sink for PortalSink {
         let mailbox = {
             let mut state = lock(&self.state);
             match &mut *state {
-                State::Over { told, .. } => {
-                    // Said once; after that remote input is simply off.
-                    return if std::mem::replace(told, true) {
-                        steps.len()
-                    } else {
-                        0
-                    };
-                }
+                State::Over { .. } => return 0,
                 State::Failed { until, .. } if Instant::now() < *until => return 0,
                 State::Closed | State::Failed { .. } => match self.start() {
                     Ok(mailbox) => {
@@ -212,8 +238,30 @@ impl Sink for PortalSink {
 
     fn blocked(&self) -> &'static str {
         match &*lock(&self.state) {
-            State::Over { text, .. } | State::Failed { text, .. } => text,
+            State::Over { text } | State::Failed { text, .. } => text,
             _ => MISSING,
+        }
+    }
+
+    fn report_to(&self, reports: Reports) {
+        *(self.reports.lock()).unwrap_or_else(PoisonError::into_inner) = Some(reports);
+    }
+
+    /// Opens nothing, so nobody is asked.
+    fn check(&self) {
+        let (settings, reports) = (self.settings.clone(), self.reports());
+        let check = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            let found = runtime.map(|runtime| runtime.block_on(settings.is_offered()));
+            if let Ok(false) = found {
+                report(&reports, MISSING.into());
+            }
+        };
+        let name = "farscreen-input-check".into();
+        if let Err(e) = std::thread::Builder::new().name(name).spawn(check) {
+            tracing::warn!("could not look for remote input: {e}");
         }
     }
 
@@ -224,6 +272,10 @@ impl Sink for PortalSink {
         if let State::Opening(mailbox) | State::Open(mailbox) = &*state {
             // When it is full, the thread sees that everybody has let go of the mailbox.
             let _ = mailbox.try_send(Order::Close);
+            *state = State::Closed;
+        }
+        // The user switched it off, and may be asked again when it comes on.
+        if let State::Over { .. } = &*state {
             *state = State::Closed;
         }
     }
@@ -252,6 +304,7 @@ async fn serve(
     mut orders: mpsc::Receiver<Order>,
     state: &Mutex<State>,
     own: &Mailbox,
+    reports: &Option<Reports>,
 ) -> State {
     let mut waiting = VecDeque::new();
     let opened = {
@@ -286,7 +339,7 @@ async fn serve(
         }
         Err(Failure::Refused) => {
             tracing::info!(
-                "the user did not allow remote input; not asking again before a restart"
+                "the user did not allow remote input; not asking again until it is switched off and on"
             );
             settings.forget_token();
             return over(REFUSED);
@@ -306,11 +359,11 @@ async fn serve(
     tracing::info!("the desktop allows remote input");
     waiting.retain(|(at, _)| at.elapsed() < settings.timing.fresh);
     loop {
-        let events = match waiting.pop_front() {
+        let mut events = match waiting.pop_front() {
             Some((_, events)) => events,
             None => tokio::select! {
                 biased;
-                () = &mut link.closed => break,
+                _ = &mut link.closed => break,
                 order = orders.recv() => match order {
                     Some(Order::Events(_, events)) => events,
                     Some(Order::Close) | None => {
@@ -320,6 +373,11 @@ async fn serve(
                 },
             },
         };
+        if let Some(keyboard) = &mut link.keyboard
+            && let Some(text) = keyboard.take_out(&mut events).await
+        {
+            report(reports, text.into());
+        }
         for event in events {
             if let Err(e) = link.send(event, settings.timing.event).await {
                 tracing::debug!("the desktop did not take {event:?}: {e}");
@@ -332,7 +390,7 @@ async fn serve(
         tracing::info!("remote input ended because the screen was locked");
         return State::Closed;
     }
-    tracing::info!("the desktop ended remote input; not opening it again before a restart");
+    tracing::info!("the desktop ended remote input; not opening it again by itself");
     over(ENDED)
 }
 
@@ -348,14 +406,25 @@ async fn ended(state: &Mutex<State>, own: &Mailbox) {
     }
 }
 
+/// Why a session is over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    /// The desktop closed it.
+    Closed,
+    /// The program behind the portal has gone.
+    Gone,
+}
+
+type Ending = Pin<Box<dyn Future<Output = End>>>;
+
 struct Link {
     portal: RemoteDesktop,
     session: Rc<Session<RemoteDesktop>>,
     devices: BitFlags<DeviceType>,
-    /// The session is over, or the portal has gone.
-    closed: Pin<Box<dyn Future<Output = ()>>>,
+    closed: Ending,
     /// The desktop gave a token.
     restorable: bool,
+    keyboard: Option<Keyboard>,
 }
 
 impl Link {
@@ -379,15 +448,23 @@ impl Link {
             }
         });
         let prepared = prepared.await;
-        let (portal, session, mut closed) = match prepared {
+        let (portal, session, mut closed, bus) = match prepared {
             Ok(prepared) => prepared.map_err(|e| early(&e))?,
             Err(_) => return Err(early(&"no answer in time")),
         };
         // Here the desktop shows its dialog.
         let start = portal.start(&session, None, Default::default());
         let answer = tokio::select! {
+            // GNOME 50 closes the session on Cancel, right before it says so.
+            biased;
             answer = tokio::time::timeout(timing.dialog, start) => answer,
-            () = &mut closed => return Err(late(&"the desktop ended the session")),
+            end = &mut closed => {
+                return Err(match end {
+                    _ if is_locked(&settings.system, LOCKING).await => Failure::Locked,
+                    End::Closed => Failure::Refused,
+                    End::Gone => late(&"the portal has gone"),
+                });
+            }
         };
         let answer = match answer {
             Ok(answer) => answer.and_then(|request| request.response()),
@@ -406,6 +483,7 @@ impl Link {
         Ok(Self {
             devices: answer.devices(),
             restorable: answer.restore_token().is_some(),
+            keyboard: settings.gnome.then(|| Keyboard::new(bus)),
             portal,
             session,
             closed,
@@ -489,16 +567,24 @@ impl Link {
 type Prepared = (
     RemoteDesktop,
     Rc<Session<RemoteDesktop>>,
-    Pin<Box<dyn Future<Output = ()>>>,
+    Ending,
+    Connection,
 );
 
 impl Settings {
     /// Everything before the dialog.
     async fn prepare(&self) -> ashpd::Result<Prepared> {
         let bus = self.session.connect().await?;
-        let version = portal_version(&bus, "org.freedesktop.portal.RemoteDesktop").await?;
+        // The dialog then names Farscreen. Older portals do not know this, and none takes a program
+        // that is not installed.
+        if let Ok(id) = APP_ID.parse()
+            && let Err(e) = ashpd::register_host_app_with_connection(bus.clone(), id).await
+        {
+            tracing::debug!("the portal does not register this program: {e}");
+        }
+        let version = portal_version(&bus, INTERFACE).await?;
         let gone = watch_owner(&bus, PORTAL).await?;
-        let portal = RemoteDesktop::with_connection(bus).await?;
+        let portal = RemoteDesktop::with_connection(bus.clone()).await?;
         let wanted = DeviceType::Pointer | DeviceType::Keyboard;
         let devices = portal.available_device_types().await? & wanted;
         let session = Rc::new(portal.create_session(Default::default()).await?);
@@ -511,7 +597,19 @@ impl Settings {
                 .set_restore_token(token.as_deref());
         }
         portal.select_devices(&session, options).await?.response()?;
-        Ok((portal, session, closed))
+        Ok((portal, session, closed, bus))
+    }
+
+    /// Whether the desktop has remote control at all. What cannot be found out counts as yes.
+    async fn is_offered(&self) -> bool {
+        let asked = async {
+            let bus = self.session.connect().await?;
+            portal_version(&bus, INTERFACE).await
+        };
+        !matches!(
+            tokio::time::timeout(self.timing.prepare, asked).await,
+            Ok(Err(zbus::Error::MethodError(..) | zbus::Error::FDO(_)))
+        )
     }
 
     fn read_token(&self) -> Option<String> {
@@ -540,27 +638,28 @@ impl Settings {
 async fn closed(
     session: Rc<Session<RemoteDesktop>>,
     portal: impl Future<Output = ()> + 'static,
-) -> ashpd::Result<Pin<Box<dyn Future<Output = ()>>>> {
+) -> ashpd::Result<Ending> {
     let (listening, ready) = oneshot::channel();
-    let mut closed: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
+    let mut closed: Ending = Box::pin(async move {
         let signal = match session.receive_closed().await {
             Ok(signal) => signal,
             Err(e) => {
                 let _ = listening.send(Err(e));
-                return;
+                return End::Gone;
             }
         };
         let _ = listening.send(Ok(()));
         tokio::pin!(signal);
         tokio::select! {
-            _ = signal.next() => {}
-            () = portal => {}
+            biased;
+            _ = signal.next() => End::Closed,
+            () = portal => End::Gone,
         }
     });
     tokio::select! {
         biased;
         ready = ready => ready.unwrap_or(Err(ashpd::Error::NoResponse))?,
-        () = &mut closed => return Err(ashpd::Error::NoResponse),
+        _ = &mut closed => return Err(ashpd::Error::NoResponse),
     }
     Ok(closed)
 }

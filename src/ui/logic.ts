@@ -1,5 +1,6 @@
 /** Everything the windows work out from the app state, kept free of the DOM so it can be tested. */
 import { portalSource, sameSource } from '../shared/model.ts'
+import { portalChoice } from '../shared/sources.ts'
 import type {
   AppState, CaptureSource, MediaItem, MediaQueueState, PlaybackStatus, Receiver, Session, SourceSpec, UpdateInfo, VirtualDisplayInfo,
 } from '../shared/model.ts'
@@ -61,7 +62,7 @@ export function sourcePhrase(source: SourceSpec | null, state: Pick<AppState, 's
     return count === 0 ? 'files' : count === 1 ? '1 file' : `${count} files`
   }
   const portal = portalSource(source)
-  if (portal) return portal === 'virtual' ? 'an extra screen' : portal === 'new' ? 'another screen or window' : 'a screen or window'
+  if (portal) return portal === 'virtual' ? 'an extra screen' : `a ${portalChoice(state.sources)}`
   return findCapture(source, state.sources)?.name ?? (source.kind === 'display' ? 'a screen' : 'a window')
 }
 
@@ -78,6 +79,27 @@ export function portalNote(source: SourceSpec | null, state: Pick<AppState, 'sou
   if (live) return 'What you chose in your desktop’s dialog'
   const again = portal === 'chosen' && state.sources.some(s => portalSource(s) === 'new')
   return again ? 'The one you chose last time' : 'Your desktop asks which one when sending starts'
+}
+
+/** What stands in place of the picture when the chosen screen or window is not listed. */
+export function missingNote(source: SourceSpec | null, state: Pick<AppState, 'platform' | 'sessions'>): string {
+  if (!source) return 'Choose a screen, a window, sound or files.'
+  if (state.platform === 'linux' && source.kind === 'window') {
+    // Minimised windows and those on other workspaces are not listed. Whether there are still pictures of
+    // them is up to the window manager: some take such a window away, others only cover it.
+    const sent = state.sessions.some(s => s.state !== 'error' && sameSource(s.source, source))
+    return sent
+      ? 'This window is minimised or on another workspace. Devices keep its last picture or still show it live.'
+      : 'This window is closed, minimised or on another workspace. Bring it back or choose something else.'
+  }
+  return 'This window or screen is gone. Choose something else.'
+}
+
+/** What it means when phones may control the computer. Not every Wayland desktop lets a program do that. */
+export function remoteInputHelp(state: Pick<AppState, 'sources'>): string {
+  const help = 'Anyone with a paired phone can then control this computer.'
+  if (!state.sources.some(s => portalSource(s))) return help
+  return `${help} If your desktop offers this, it asks first, when a phone does it: allow remote control or interaction there.`
 }
 
 // ---- extra screen ---------------------------------------------------------------------------

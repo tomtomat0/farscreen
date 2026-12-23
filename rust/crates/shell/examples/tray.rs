@@ -112,12 +112,16 @@ impl Script {
                 .open_settings(Some(rest.to_owned()).filter(|s| !s.is_empty())),
             "pin" => self.shell.set_pinned(true, false),
             "unpin" => self.shell.set_pinned(false, false),
-            // `hotkeys Ctrl+Alt+Shift+F24 Ctrl+Alt+Shift+F23`, numbered from 0
+            // `hotkeys Ctrl+Alt+Shift+F24 Ctrl+Alt+Shift+F23`, numbered from 0 and all chosen by the user
             "hotkeys" => {
                 let keys: Result<Vec<Hotkey>, _> =
                     rest.split_whitespace().map(str::parse).collect();
                 match keys {
-                    Ok(keys) => self.shell.set_hotkeys((0..).zip(keys).collect()),
+                    Ok(keys) => {
+                        let keys: Vec<(u16, Hotkey)> = (0..).zip(keys).collect();
+                        let chosen = keys.iter().map(|(id, _)| *id).collect();
+                        self.shell.choose_hotkeys(keys, chosen);
+                    }
                     Err(e) => println!("{e}"),
                 }
             }

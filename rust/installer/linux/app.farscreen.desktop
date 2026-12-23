@@ -12,4 +12,5 @@ Categories=AudioVideo;Video;
 Keywords=mirror;cast;screen;TV;AirPlay;Chromecast;DLNA;stream;
 StartupNotify=true
 StartupWMClass=app.farscreen
+X-GNOME-SingleWindow=true
 X-GNOME-UsesNotifications=true

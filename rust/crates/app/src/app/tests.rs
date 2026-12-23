@@ -291,22 +291,92 @@ async fn a_shortcut_that_does_not_work_is_told_with_what_helps() {
     );
 }
 
+/// A Wayland desktop may take the shortcut later, and with other keys.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn what_was_said_about_a_shortcut_goes_when_it_works() {
+    let w = world();
+    let texts = || -> Vec<String> {
+        let notices = w.app.base.notices.list();
+        notices.into_iter().map(|n| n.text).collect()
+    };
+    let refused = |id, reason: &str| AppEvent::HotkeyRefused {
+        id,
+        reason: Some(reason.to_owned()),
+    };
+    w.app.event(AppEvent::HotkeyWaits(PANEL_HOTKEY));
+    assert_eq!(
+        texts(),
+        [
+            "To open Farscreen with Ctrl+Shift+F, choose this shortcut in Settings. Your desktop then \
+          asks you to allow it."
+        ]
+    );
+    w.app.event(refused(PANEL_HOTKEY, "one."));
+    w.app.event(refused(STOP_HOTKEY, "other."));
+    w.app.event(refused(PANEL_HOTKEY, "two."));
+    w.app.event(refused(PANEL_HOTKEY, "two."));
+    let texts_now = texts();
+    assert_eq!(texts_now.len(), 2, "{texts_now:?}");
+    assert!(texts_now[0].ends_with("other.") && texts_now[1].ends_with("two."));
+    let keys = "CommandOrControl+Alt+J".to_owned();
+    w.app.event(AppEvent::HotkeyWorks {
+        id: PANEL_HOTKEY,
+        keys: keys.clone(),
+    });
+    assert_eq!(texts(), texts_now[..1]);
+    assert_eq!(w.app.base.store.settings().panel_shortcut, keys);
+}
+
 /// Choosing the same shortcut again is how somebody asks a Wayland desktop for it.
 #[tokio::test(flavor = "local")]
 async fn a_shortcut_that_is_chosen_again_is_noticed() {
     let w = world();
     let again = |key: &str, keys: &str| {
         let patch = SettingsPatch(serde_json::json!({ key: keys }));
-        w.app.repeats_a_shortcut(&patch)
+        w.app.repeated_shortcuts(&patch)
     };
-    assert!(again("panelShortcut", "CommandOrControl+Shift+F"));
-    assert!(!again("panelShortcut", "CommandOrControl+Shift+G"));
-    assert!(!again("panelShortcut", ""));
+    let panel = again("panelShortcut", "CommandOrControl+Shift+F");
+    assert_eq!(panel, [PANEL_HOTKEY]);
+    assert!(again("panelShortcut", "CommandOrControl+Shift+G").is_empty());
+    assert!(again("panelShortcut", "").is_empty());
     assert!(
-        !again("stopShortcut", ""),
+        again("stopShortcut", "").is_empty(),
         "none was set and none is chosen"
     );
-    assert!(!again("theme", "dark"));
+    assert!(again("theme", "dark").is_empty());
+}
+
+/// A desktop is asked only for what the user chose, and not when the settings follow it.
+#[tokio::test(flavor = "local")]
+async fn settings_that_follow_the_desktop_choose_no_shortcut() {
+    let w = world();
+    let both = [SettingsKey::PanelShortcut, SettingsKey::StopShortcut];
+    let choose = |key: &str, keys: &str| {
+        let patch = SettingsPatch(serde_json::json!({ key: keys }));
+        w.app.base.store.update_settings(patch).unwrap();
+    };
+    let works = |id, keys: &str| {
+        let keys = keys.to_owned();
+        w.app.event(AppEvent::HotkeyWorks { id, keys });
+    };
+    choose("stopShortcut", "Alt+H");
+    assert_eq!(w.app.chosen_shortcuts(&both[1..]), [STOP_HOTKEY]);
+
+    // One answer with other keys for both, before any word of the settings has arrived.
+    works(PANEL_HOTKEY, "Alt+J");
+    works(STOP_HOTKEY, "Alt+K");
+    assert_eq!(w.app.base.store.settings().stop_shortcut, "Alt+K");
+    assert!(w.app.chosen_shortcuts(&both[..1]).is_empty());
+    assert!(w.app.chosen_shortcuts(&both[1..]).is_empty());
+
+    choose("stopShortcut", "Alt+P");
+    assert_eq!(w.app.chosen_shortcuts(&both[1..]), [STOP_HOTKEY]);
+    // Not what the desktop has any more.
+    choose("stopShortcut", "Alt+K");
+    assert_eq!(w.app.chosen_shortcuts(&both[1..]), [STOP_HOTKEY]);
+    choose("panelShortcut", "");
+    assert_eq!(w.app.chosen_shortcuts(&both[..1]), [PANEL_HOTKEY]);
 }
 
 /// An update that is only told about needs no longer end.

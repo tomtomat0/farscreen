@@ -34,12 +34,16 @@ use crate::capture::next_id;
 use crate::clock::Timestamp;
 use crate::error::{Result, VideoError, catch};
 use crate::geometry::Size;
-use crate::portal::{Choice, PORTAL, connect, keep_token, look, runtime, token};
+use crate::portal::{Choice, Offer, PORTAL, connect, keep_token, look, runtime, token};
 
 /// How a desktop recognises this program: the name of its desktop file.
 const APP_ID: &str = "app.farscreen";
 /// For everything before the dialog. The portal may have to be started first.
 const PREPARE: Duration = Duration::from_secs(30);
+/// Nobody answers a dialog as fast as this.
+const AT_ONCE: Duration = Duration::from_millis(400);
+/// How long the desktop's part of the portal gets to say what it shares after it was started.
+const WAKE_UP: Duration = Duration::from_secs(3);
 /// For everything after the dialog, until the first picture can come.
 const OPEN: Duration = Duration::from_secs(20);
 /// For saying that nothing is wanted any more.
@@ -48,6 +52,8 @@ const CLOSE: Duration = Duration::from_secs(1);
 const KEEP: Duration = Duration::from_secs(10);
 /// The time between two pictures meanwhile.
 const IDLE_STEP: Duration = Duration::from_secs(1);
+/// The first picture usually comes at once. A window that is minimised may have none for long.
+const LATE: Duration = Duration::from_secs(5);
 /// How soon to look again when every buffer is in use.
 const RETRY_BUFFER: Duration = Duration::from_millis(4);
 
@@ -301,9 +307,9 @@ async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
         biased;
         // The portal ends what has begun when the connection goes away.
         () = cast.stopped() => return Ok(()),
-        prepared = tokio::time::timeout(PREPARE, Talk::prepare(choice)) => prepared,
+        prepared = Talk::prepare(choice, wished) => prepared,
     };
-    let mut talk = prepared.map_err(|_| failed("the portal does not answer"))??;
+    let mut talk = prepared?;
     let answer = tokio::select! {
         biased;
         () = cast.stopped() => {
@@ -361,6 +367,24 @@ fn refused(err: ashpd::Error, choice: Choice) -> VideoError {
     }
 }
 
+/// Whether a portal that is there did not answer in time, or not at all.
+fn is_slow(err: &zbus::Error) -> bool {
+    use zbus::fdo::Error::{NoReply, TimedOut, Timeout};
+    match err {
+        zbus::Error::InputOutput(err) => err.kind() == std::io::ErrorKind::TimedOut,
+        zbus::Error::FDO(err) => matches!(**err, NoReply(_) | TimedOut(_) | Timeout(_)),
+        zbus::Error::MethodError(name, ..) => ["NoReply", "TimedOut", "Timeout"]
+            .iter()
+            .any(|end| name.as_str().strip_prefix("org.freedesktop.DBus.Error.") == Some(end)),
+        _ => false,
+    }
+}
+
+async fn in_time<T>(work: impl Future<Output = T>) -> Result<T> {
+    let done = tokio::time::timeout(PREPARE, work).await;
+    done.map_err(|_| failed("the portal does not answer"))
+}
+
 /// Opening blocks until PipeWire answers, so it has a thread of its own.
 async fn open(remote: OwnedFd, node: u32, choice: Choice, wake: Arc<Notify>) -> Result<Stream> {
     let wanted = (choice == Choice::Virtual).then_some(EXTRA_SCREEN);
@@ -392,7 +416,12 @@ async fn show(
     let mut due = Timestamp::now();
     let mut waiting = None;
     let mut size = None;
+    let mut late = Some(Instant::now() + LATE);
     loop {
+        if size.is_none() && late.is_some_and(|late| Instant::now() > late) {
+            late = None;
+            tracing::warn!("the desktop shares the screen, but no picture has come yet");
+        }
         let rest = cast.rest();
         if rest == Some(Duration::ZERO) || cast.stop.load(Ordering::Acquire) {
             return Ok(());
@@ -401,7 +430,10 @@ async fn show(
         if now >= due {
             // While a buffer was missing, something newer may have come.
             waiting = stream.take().or(waiting);
-            match waiting.as_ref().map(|sample| copier.copy(sample)) {
+            match waiting
+                .as_ref()
+                .map(|sample| copier.copy(sample, stream.turn()))
+            {
                 Some(Taken::Picture(picture)) => {
                     waiting = None;
                     if size.replace(picture.size) != Some(picture.size) {
@@ -431,7 +463,9 @@ async fn show(
             return Err(why_gone(lost).await);
         }
         let next = (due > now).then(|| due.since(now));
-        let next = rest.into_iter().chain(next).min();
+        let first = late.filter(|_| size.is_none());
+        let first = first.map(|late| late.saturating_duration_since(Instant::now()));
+        let next = rest.into_iter().chain(next).chain(first).min();
         tokio::select! {
             biased;
             () = &mut lost => return Err(interrupted()),
@@ -473,24 +507,10 @@ struct Talk {
 }
 
 impl Talk {
-    async fn prepare(choice: Choice) -> Result<Self> {
-        let bus = connect().await.map_err(failed)?;
-        let offer = look(&bus).await.map_err(|err| {
-            tracing::warn!(%err, "no portal");
-            VideoError::Missing("xdg-desktop-portal with its part for this desktop")
-        })?;
-        if !offer.has(choice) {
-            return Err(VideoError::CaptureUnsupported);
-        }
-        // Newer desktops want to know who asks. Older ones find out by themselves or do not know
-        // this call, and none knows a program that is not installed.
-        if let Ok(id) = APP_ID.parse()
-            && let Err(err) = ashpd::register_host_app_with_connection(bus.clone(), id).await
-        {
-            tracing::debug!(%err, "the portal does not register this program");
-        }
-        let portal = Screencast::with_connection(bus).await.map_err(failed)?;
-
+    /// Everything up to [`Talk::answer`]. Where the desktop asks earlier than others, this waits for the
+    /// user too.
+    async fn prepare(choice: Choice, wished: bool) -> Result<Self> {
+        let (portal, offer) = in_time(meet(choice)).await??;
         let sources = match choice {
             Choice::Virtual => SourceType::Virtual.into(),
             _ => {
@@ -508,14 +528,15 @@ impl Talk {
                 .set_persist_mode(offer.has_tokens().then_some(PersistMode::ExplicitlyRevoked))
                 .set_restore_token(token.filter(|_| offer.has_tokens()))
         };
+        let select = |token: Option<&str>| select(&portal, options(token), choice, wished);
         let token = token(choice);
-        let mut session = select(&portal, options(token.as_deref())).await;
+        let mut session = select(token.as_deref()).await?;
         for _ in 0..RETRIES {
             let Err(ashpd::Error::Response(ResponseError::Other)) = &session else {
                 break;
             };
             tokio::time::sleep(RETRY).await;
-            session = select(&portal, options(token.as_deref())).await;
+            session = select(token.as_deref()).await?;
         }
         // A damaged token must not be an obstacle for ever. Nobody was asked yet.
         if let Err(ashpd::Error::Portal(PortalError::InvalidArgument(err))) = &session
@@ -523,11 +544,10 @@ impl Talk {
         {
             tracing::info!(err, "the portal does not take the kept permission");
             keep_token(choice, None);
-            session = select(&portal, options(None)).await;
+            session = select(None).await?;
         }
-        let session = Rc::new(session.map_err(failed)?);
-        let closed = watch(&portal, Rc::clone(&session)).await.map_err(failed)?;
-        let (handle, request) = request(&portal).await.map_err(failed)?;
+        let (session, closed) = session.map_err(|err| refused(err, choice))?;
+        let (handle, request) = in_time(request(&portal)).await?.map_err(failed)?;
         Ok(Self {
             portal,
             session,
@@ -582,20 +602,91 @@ impl Talk {
     }
 }
 
-/// A new session that knows what is wanted. Opens no dialog yet.
+/// The portal, if it can do this.
+async fn meet(choice: Choice) -> Result<(Screencast, Offer)> {
+    let bus = connect().await.map_err(failed)?;
+    let mut offer = look(&bus).await.map_err(|err| {
+        tracing::warn!(%err, "no portal");
+        match is_slow(&err) {
+            true => failed(err),
+            false => VideoError::Missing("xdg-desktop-portal with its part for this desktop"),
+        }
+    })?;
+    // Newer desktops want to know who asks. Older ones find out by themselves or do not know
+    // this call, and none knows a program that is not installed.
+    if let Ok(id) = APP_ID.parse()
+        && let Err(err) = ashpd::register_host_app_with_connection(bus.clone(), id).await
+    {
+        tracing::debug!(%err, "the portal does not register this program");
+    }
+    let portal = Screencast::with_connection(bus).await.map_err(failed)?;
+    if offer.is_empty() {
+        offer = woken(&portal).await.unwrap_or(offer);
+    }
+    match offer.has(choice) {
+        true => Ok((portal, offer)),
+        false => Err(VideoError::CaptureUnsupported),
+    }
+}
+
+/// The portal offers nothing while the desktop's part of it does not run, as after a crash. A session
+/// starts that part.
+async fn woken(portal: &Screencast) -> Option<Offer> {
+    let session = portal.create_session(Default::default()).await;
+    let session = session
+        .inspect_err(|err| tracing::info!(%err, "the desktop's part of the portal does not start"))
+        .ok()?;
+    let until = Instant::now() + WAKE_UP;
+    let mut offer = look(portal.connection()).await.ok()?;
+    while offer.is_empty() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        offer = look(portal.connection()).await.ok()?;
+    }
+    let _ = session.close().await;
+    Some(offer)
+}
+
+/// A new session that knows what is wanted. Most desktops open no dialog yet; those with wlroots do it
+/// here and not in "Start", so the answer may take as long as the user does. What ends with the session is
+/// watched from here on, as an answer never comes from a portal that has gone.
 async fn select(
     portal: &Screencast,
     options: SelectSourcesOptions,
-) -> Result<Session<Screencast>, ashpd::Error> {
-    let session = portal.create_session(Default::default()).await?;
-    let selected = portal.select_sources(&session, options).await;
-    match selected.and_then(|request| request.response()) {
-        Ok(()) => Ok(session),
-        Err(err) => {
-            let _ = session.close().await;
-            Err(err)
+    choice: Choice,
+    wished: bool,
+) -> Result<Result<(Rc<Session<Screencast>>, Closed), ashpd::Error>> {
+    let session = match in_time(portal.create_session(Default::default())).await? {
+        Ok(session) => Rc::new(session),
+        Err(err) => return Ok(Err(err)),
+    };
+    let closed = in_time(watch(portal, Rc::clone(&session))).await?;
+    let mut closed = closed.map_err(failed)?;
+    let asked = Instant::now();
+    let selecting = async { portal.select_sources(&session, options).await?.response() };
+    let selected = tokio::select! {
+        biased;
+        selected = selecting => selected,
+        () = &mut closed => return Err(failed("the desktop has closed the session")),
+        () = tokio::time::sleep(UNASKED), if !wished => {
+            tracing::info!(?choice, "the desktop asks what to share, but nobody has started it");
+            keep_token(choice, None);
+            let _ = tokio::time::timeout(CLOSE, session.close()).await;
+            return Err(VideoError::NeedsDialog);
         }
+    };
+    let Err(err) = selected else {
+        return Ok(Ok((session, closed)));
+    };
+    let _ = session.close().await;
+    if matches!(err, ashpd::Error::Response(ResponseError::Cancelled)) && asked.elapsed() < AT_ONCE
+    {
+        // The portal for wlroots runs a program for this and does not say when there is none.
+        tracing::warn!("the desktop asked nobody what to share");
+        return Err(VideoError::Missing(
+            "a program to choose the screen with, such as slurp,",
+        ));
     }
+    Ok(Err(err))
 }
 
 /// What ends together with the session. It listens already when this returns.

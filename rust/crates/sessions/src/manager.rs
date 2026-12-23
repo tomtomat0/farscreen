@@ -99,6 +99,8 @@ pub struct Sessions {
     ending: Cell<bool>,
     closed: Cell<bool>,
     checking: RefCell<HashSet<String>>,
+    /// The warning that what was sent has ended. It stays until something is sent again.
+    warned: RefCell<Option<String>>,
     recaptures: RefCell<HashMap<String, Vec<Instant>>>,
     events: Events<()>,
     listening: RefCell<Option<Lease>>,
@@ -143,6 +145,7 @@ impl Sessions {
             ending: Cell::new(false),
             closed: Cell::new(false),
             checking: RefCell::default(),
+            warned: RefCell::default(),
             recaptures: RefCell::default(),
             events: Events::new(),
             listening: RefCell::default(),
@@ -311,6 +314,22 @@ impl Sessions {
         })
     }
 
+    /// "Something new" was chosen once, for the sending that has ended. The next one shows the same
+    /// again, and does not ask each time.
+    fn settle_choice(&self, ended: &Session) {
+        let is_new = |s: &SourceSpec| s.portal() == Some(PortalSource::New);
+        if ended.was_shown()
+            && is_new(&ended.desired())
+            && self.selected.borrow().as_ref().is_some_and(is_new)
+            && !self.all_sessions().iter().any(|s| is_new(&s.desired()))
+        {
+            self.select(SourceSpec::Display {
+                source_id: PortalSource::Chosen.id().to_owned(),
+                display_id: None,
+            });
+        }
+    }
+
     /// Something sensible is always selected; a display that was unplugged is replaced.
     fn ensure_selection(&self) {
         let sources = self.svc.sources.list();
@@ -457,7 +476,12 @@ impl Sessions {
             session.show(source);
             let waiting = session.wait(true);
             me.notify();
-            me.settled(&session, waiting, origin).await
+            let warned = me.warned.borrow().clone();
+            let result = me.settled(&session, waiting, origin).await;
+            if let Some(id) = warned.filter(|_| result.is_ok()) {
+                me.base().notices.dismiss(&id);
+            }
+            result
         })
     }
 
@@ -582,7 +606,18 @@ impl Sessions {
                     if window { "window" } else { "screen" }
                 ),
             };
-            self.base().notices.add(NoticeLevel::Info, text, None);
+            // Info is for those who look at the panel. With the panel closed nothing would tell that
+            // sending has ended by itself, perhaps while it was being taken up again. Who declines the
+            // desktop's dialog knows it.
+            let ran = affected.iter().any(|s| s.is_sending());
+            let level = match cfg!(target_os = "linux") && ran {
+                true => NoticeLevel::Warning,
+                false => NoticeLevel::Info,
+            };
+            let id = self.base().notices.add(level, text, None);
+            if level == NoticeLevel::Warning {
+                *self.warned.borrow_mut() = Some(id);
+            }
         }
         for s in affected {
             drop(s.close());
@@ -974,6 +1009,7 @@ impl Host for Sessions {
         });
         let still = self.find(&id).is_some();
         self.svc.registry.set_in_use(&id, still);
+        self.settle_choice(session);
         if session.plays_queue() {
             let members = self.queue_members();
             let media = session.media();

@@ -922,6 +922,7 @@ dependencies = [
  "farscreen-core",
  "farscreen-model",
  "futures-util",
+ "libc",
  "serde_json",
  "tokio",
  "tracing",

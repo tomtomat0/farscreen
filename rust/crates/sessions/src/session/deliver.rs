@@ -92,6 +92,8 @@ impl Session {
         let attempts = {
             let mut st = self.st.borrow_mut();
             st.ever_active = true;
+            // Unless the user has wished for something else meanwhile.
+            st.wish_shown |= !st.apply;
             if st.attempts > 0 {
                 st.timers.healthy = Some(Instant::now() + self.svc.timeouts.healthy);
             }

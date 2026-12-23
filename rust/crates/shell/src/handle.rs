@@ -79,7 +79,10 @@ pub(crate) enum Request {
     BrowserGone {
         run: u64,
     },
-    SetHotkeys(Vec<(u16, Hotkey)>),
+    SetHotkeys {
+        hotkeys: Vec<(u16, Hotkey)>,
+        chosen: Vec<u16>,
+    },
     Notify {
         title: String,
         text: String,
@@ -273,12 +276,17 @@ impl ShellHandle {
     /// own and come back in [`ShellEvent::Hotkey`] when one is pressed, and in
     /// [`ShellEvent::HotkeyRefused`] when another program already uses the keys.
     ///
-    /// On Wayland the desktop decides, and may ask the user. So that no program start brings up a
-    /// dialog, the first hotkeys of a run are only asked for when the desktop has taken the same ones
-    /// before. Otherwise they are refused, once and not at every start. Later calls ask, so make them
-    /// only after the user has changed a shortcut.
+    /// On Wayland the desktop decides, and may ask the user. So that no dialog comes up by itself, this
+    /// asks only for what the desktop has taken before. The others wait for the user, who is told so
+    /// once ([`ShellEvent::HotkeyWaits`]), and [`choose_hotkeys`](Self::choose_hotkeys) asks for them.
     pub fn set_hotkeys(&self, hotkeys: Vec<(u16, Hotkey)>) {
-        self.0.push(Request::SetHotkeys(hotkeys));
+        self.choose_hotkeys(hotkeys, Vec::new());
+    }
+
+    /// The same after the user has chosen those with the ids in `chosen`, also the same keys again. A
+    /// Wayland desktop is asked for these. Of the others the keys that it has count, not the ones here.
+    pub fn choose_hotkeys(&self, hotkeys: Vec<(u16, Hotkey)>, chosen: Vec<u16>) {
+        self.0.push(Request::SetHotkeys { hotkeys, chosen });
     }
 
     /// Shows a notification without a sound. A click on it opens the panel. Whether the user wants

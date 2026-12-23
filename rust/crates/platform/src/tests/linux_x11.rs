@@ -504,6 +504,7 @@ async fn the_x_servers_screen_saver_waits_while_the_screen_must_stay_on() {
         session: no_bus(),
         system: no_bus(),
         x11: Some(Some(s.display.clone())),
+        notices: Rc::default(),
     };
     // One second until it starts.
     s.x11

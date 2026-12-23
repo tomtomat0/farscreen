@@ -119,6 +119,7 @@ fn inhibitors(bus: &PrivateBus) -> Inhibitors {
         session: bus.bus(),
         system: bus.bus(),
         x11: None,
+        notices: Rc::default(),
     }
 }
 
@@ -190,8 +191,19 @@ async fn staying_awake_falls_back_to_less_and_to_gnome() {
 #[tokio::test(flavor = "local")]
 async fn a_computer_without_any_of_the_services_goes_on() {
     let bus = PrivateBus::start();
-    let request = inhibitors(&bus).request(true).unwrap();
+    let power = inhibitors(&bus);
+    let (deps, _store, _clock) = fake_deps();
+    power.report_to(deps.notices.clone());
+    let said = || deps.notices.list().len();
+    // For sound and files the screen may go off.
+    drop(power.request(false).unwrap());
+    let request = power.request(true).unwrap();
+    until("the notice", || said() == 1).await;
+    drop(request);
+    deps.notices.dismiss(&deps.notices.list()[0].id);
+    let request = power.request(true).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(said(), 0, "once is enough");
     drop(request);
     // And without a bus at all.
     let nowhere = || crate::linux::bus::Bus::At("unix:path=/nonexistent/bus".into());
@@ -199,6 +211,7 @@ async fn a_computer_without_any_of_the_services_goes_on() {
         session: nowhere(),
         system: nowhere(),
         x11: Some(Some(":4999".into())),
+        notices: Rc::default(),
     };
     drop(power.request(true).unwrap());
     let started = std::time::Instant::now();

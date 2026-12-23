@@ -48,6 +48,24 @@ pub(crate) struct Area {
     pub size: Size,
 }
 
+impl Area {
+    /// The part of it that lies in `other`; without a size when there is none.
+    fn within(self, other: Self) -> Self {
+        let cut = |from: i32, size: u32, start: i32, length: u32| {
+            let end = (from + size as i32).min(start + length as i32);
+            let from = from.max(start);
+            (from, (end - from).max(0) as u32)
+        };
+        let (x, width) = cut(self.x, self.size.width, other.x, other.size.width);
+        let (y, height) = cut(self.y, self.size.height, other.y, other.size.height);
+        Self {
+            x,
+            y,
+            size: Size::new(width, height),
+        }
+    }
+}
+
 pub(crate) struct Monitor {
     /// The atom of its name; None for a server that does not know monitors.
     pub name: Atom,
@@ -99,6 +117,13 @@ impl Server {
     /// The monitors, or the whole screen where the server knows none.
     pub fn monitors(&self) -> Result<Vec<Monitor>> {
         const WHAT: &str = "list the monitors";
+        let root = self.conn.get_geometry(self.root()).context(WHAT)?;
+        let root = root.reply().context(WHAT)?;
+        let whole = Area {
+            x: 0,
+            y: 0,
+            size: Size::new(root.width.into(), root.height.into()),
+        };
         let version = self.conn.randr_query_version(1, 5);
         let version = version.ok().and_then(|cookie| cookie.reply().ok());
         let mut found = Vec::new();
@@ -107,11 +132,14 @@ impl Server {
             for monitor in reply.context(WHAT)?.reply().context(WHAT)?.monitors {
                 found.push(Monitor {
                     name: monitor.name,
+                    // Xvfb and `xrandr --setmonitor` have monitors that are larger than the
+                    // screen, and the server gives no picture of what is beyond its edge.
                     area: Area {
                         x: monitor.x.into(),
                         y: monitor.y.into(),
                         size: Size::new(monitor.width.into(), monitor.height.into()),
-                    },
+                    }
+                    .within(whole),
                     primary: monitor.primary,
                     outputs: monitor.outputs,
                 });
@@ -119,15 +147,9 @@ impl Server {
         }
         found.retain(|monitor| monitor.area.size.width > 0 && monitor.area.size.height > 0);
         if found.is_empty() {
-            let root = self.conn.get_geometry(self.root()).context(WHAT)?;
-            let root = root.reply().context(WHAT)?;
             found.push(Monitor {
                 name: 0,
-                area: Area {
-                    x: 0,
-                    y: 0,
-                    size: Size::new(root.width.into(), root.height.into()),
-                },
+                area: whole,
                 primary: true,
                 outputs: Vec::new(),
             });

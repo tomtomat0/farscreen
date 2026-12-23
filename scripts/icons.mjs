@@ -86,13 +86,14 @@ function sdRoundRect(px, py, cx, cy, hw, hh, r) {
 
 /**
  * Renders the mark into an RGBA buffer.
+ * whole: with room for the arcs of the beam, which otherwise leave the picture on the right.
  * style: 'app' (coloured tile), 'mono-light' (white glyph), 'mono-dark' (near-black glyph), 'active' (glyph with accent beam).
  */
-export function drawMark(size, style) {
+export function drawMark(size, style, whole = false) {
   const rgba = new Uint8Array(size * size * 4)
   const ss = size <= 32 ? 4 : 3 // supersampling per axis
   const tile = style === 'app'
-  const ink = style === 'mono-dark' ? [22, 24, 29] : [255, 255, 255]
+  const ink = style === 'mono-dark' || style === 'active-dark' ? [22, 24, 29] : [255, 255, 255]
   const accent = [255, 176, 46] // amber beam
   const bgTop = [35, 52, 110]
   const bgBottom = [20, 26, 58]
@@ -117,8 +118,8 @@ export function drawMark(size, style) {
           }
           // Glyph geometry lives in a box that is inset when drawn on the tile.
           const inset = tile ? 0.2 : 0.04
-          const gu = (u - inset) / (1 - 2 * inset)
-          const gv = (v - inset) / (1 - 2 * inset)
+          const gu = whole ? u * 1.26 - 0.038 : (u - inset) / (1 - 2 * inset)
+          const gv = whole ? v * 1.26 - 0.22 : (v - inset) / (1 - 2 * inset)
           // Screen: outline of a rounded rectangle in the lower-left.
           const scr = sdRoundRect(gu, gv, 0.4, 0.6, 0.4, 0.3, 0.1)
           const stroke = size <= 20 ? 0.085 : 0.07
@@ -131,7 +132,7 @@ export function drawMark(size, style) {
           const arc = Math.abs(dist - 0.33) < stroke * 0.62 && bx > -0.02 && by < 0.02 && !(bx < 0 && by > 0)
           const arcOutside = Math.abs(dist - 0.33) < stroke * 0.62 && (bx >= 0 || by <= 0)
           if (inScreenRing && !gap) over(ink, 1)
-          const beamCol = style === 'active' || tile ? accent : ink
+          const beamCol = style.startsWith('active') || tile ? accent : ink
           if (beamDot) over(beamCol, 1)
           if (arc || arcOutside) over(beamCol, 1)
           r += cr; g += cg; b += cb; a += ca
@@ -162,6 +163,13 @@ export async function writeIcons(outDir) {
     'tray-light.ico': encodeIco([16, 20, 24, 32, 48].map(size => ({ size, png: png(size, 'mono-light') }))),
     'tray-dark.ico': encodeIco([16, 20, 24, 32, 48].map(size => ({ size, png: png(size, 'mono-dark') }))),
     'tray-active.ico': encodeIco([16, 20, 24, 32, 48].map(size => ({ size, png: png(size, 'active') }))),
+    // Panels of Linux desktops show the picture alone, and light ones exist while sending too.
+    ...Object.fromEntries(
+      [['light', 'mono-light'], ['dark', 'mono-dark'], ['active-light', 'active'], ['active-dark', 'active-dark']].map(([name, style]) => [
+        `tray-linux-${name}.ico`,
+        encodeIco([16, 22, 24, 32, 48].map(size => ({ size, png: encodePng(size, size, drawMark(size, style, true)) }))),
+      ]),
+    ),
     'tray-light.png': png(32, 'mono-light'),
     'tray-dark.png': png(32, 'mono-dark'),
     'tray-active.png': png(32, 'active'),

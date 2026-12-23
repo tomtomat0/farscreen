@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use support::Farscreen;
 use support::peers::{Peer, TestWindow, alone, memory, mkv, movie, panel_and_focus, program, tone};
-use support::steps::{SOON, add_by_address, leave, receiver, seed, start};
+use support::steps::{SOON, add_by_address, leave, port, receiver, seed, start};
 
 /// Time for a state to settle before it is measured.
 const SETTLED: Duration = Duration::from_secs(12);
@@ -174,7 +174,8 @@ fn tray_panel_and_browser(table: &mut Table) {
     let idle = table.measure(&mut app, "Tray only", settle, limit(Some(8.0), Some(10.0)));
     assert_eq!(page_processes(&idle), 0);
 
-    let args = ["--connect", "4830", "--viewer", viewer.to_str().unwrap()];
+    let port = port(&app);
+    let args = ["--connect", &port, "--viewer", viewer.to_str().unwrap()];
     let mut peer = Peer::start("browser", out.path(), &args);
     let id = peer.listening()["receiverId"].as_str().unwrap().to_owned();
     app.until("known", SOON, |s| receiver(s, "browser").is_some());
@@ -345,11 +346,12 @@ fn film_for_a_browser_that_cannot_open_it(table: &mut Table) {
     seed(data.path(), &[]);
     let viewer = program("viewer");
     let mut app = start(data.path(), 4836, IN_THE_TRAY);
+    let port = port(&app);
     let convert = cfg!(target_os = "linux");
     app.must(json!({ "type": "settings.update", "patch": { "convertUnsupportedMedia": convert } }));
     let args = [
         "--connect",
-        "4836",
+        &port,
         "--viewer",
         viewer.to_str().unwrap(),
         "--no-mkv",
@@ -396,7 +398,8 @@ fn memory_after_sessions_does_not_pile_up() {
     let viewer = program("viewer");
     let window = TestWindow::open(&["--seconds", "900"]);
     let mut app = start(data.path(), 4837, IN_THE_TRAY);
-    let args = ["--connect", "4837", "--viewer", viewer.to_str().unwrap()];
+    let port = port(&app);
+    let args = ["--connect", &port, "--viewer", viewer.to_str().unwrap()];
     let mut peer = Peer::start("browser", out.path(), &args);
     let id = peer.listening()["receiverId"].as_str().unwrap().to_owned();
     app.until("known", SOON, |s| receiver(s, "browser").is_some());

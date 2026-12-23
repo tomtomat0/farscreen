@@ -15,21 +15,44 @@ mod support;
 use farscreen_core::testing::TempFolder;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::peers::{Peer, TestWindow, alone, movie, program, tone};
-use support::steps::{SOON, add_by_address, leave, receiver, seed, start};
+use support::steps::{SOON, add_by_address, leave, port, receiver, seed, start};
 use support::{Farscreen, log};
 
 /// Long enough for several key frames and HLS segments.
 const LIVE: Duration = Duration::from_secs(6);
 const FILE_SECONDS: u32 = 5;
 
-/// Sends the test window to `id` for [`LIVE`] and returns the session at the end.
+/// Goes on for `time`, and longer until `pictures` were sent by the app's own count. A computer
+/// that is busy encodes fewer pictures a second, which the app is meant to do then.
+fn send(app: &mut Farscreen, time: Duration, pictures: u32) {
+    let began = Instant::now();
+    let (mut last, mut sent) = (began, 0.0);
+    while began.elapsed() < time || sent < f64::from(pictures) {
+        assert!(
+            began.elapsed() < 4 * time,
+            "{sent:.0} pictures: {}",
+            app.state["sessions"]
+        );
+        app.watch(Duration::from_millis(500));
+        let fps = app.state["sessions"][0]["stats"]["fps"]
+            .as_f64()
+            .unwrap_or(0.0);
+        sent += fps * last.elapsed().as_secs_f64();
+        last = Instant::now();
+    }
+}
+
+/// Sends the test window to `id` for [`LIVE`] or longer, see [`send`], and returns the session at the
+/// end.
 fn show_window(app: &mut Farscreen, window: &TestWindow, id: &str) -> Value {
     app.must(json!({ "type": "source.select", "source": window.source() }));
     app.must(json!({ "type": "receiver.connect", "receiverId": id }));
     app.until("active", SOON, |s| s["sessions"][0]["state"] == "active");
-    app.watch(LIVE);
+    let transport = &app.state["sessions"][0]["transport"];
+    let pictures = if transport == "pcm" { 0 } else { 130 };
+    send(app, LIVE, pictures);
     let session = app.state["sessions"][0].clone();
     println!("live: {session}");
     assert_eq!(session["state"], "active", "{session}");
@@ -231,7 +254,7 @@ fn an_airplay_receiver_that_refuses_mirroring_gets_hls() {
         s["sessions"][0]["state"] == "active" && s["sessions"][0]["transport"] == "hls"
     });
     peer.event("playing", SOON);
-    app.watch(Duration::from_secs(10));
+    send(&mut app, Duration::from_secs(10), 260);
     println!(
         "live: {} {}",
         app.state["sessions"][0], app.state["notices"]
@@ -297,7 +320,8 @@ fn a_browser_shows_the_window_and_plays_a_file() {
     let viewer = program("viewer");
     let window = TestWindow::open(&["--tone"]);
     let mut app = start(data.path(), 4825, &["--headless"]);
-    let args = ["--connect", "4825", "--viewer", viewer.to_str().unwrap()];
+    let port = port(&app);
+    let args = ["--connect", &port, "--viewer", viewer.to_str().unwrap()];
     let mut peer = Peer::start("browser", out.path(), &args);
     let id = peer.listening()["receiverId"].as_str().unwrap().to_owned();
     app.until("known", SOON, |s| receiver(s, "browser").is_some());
@@ -332,7 +356,7 @@ fn a_real_browser_shows_the_window_and_plays_a_file() {
     seed(data.path(), &[]);
     let window = TestWindow::open(&["--tone"]);
     let mut app = start(data.path(), 4826, &["--headless"]);
-    let mut peer = Peer::start("chrome", out.path(), &["--connect", "4826"]);
+    let mut peer = Peer::start("chrome", out.path(), &["--connect", &port(&app)]);
     peer.listening();
     let state = app.until("known", SOON, |s| receiver(s, "browser").is_some());
     let id = receiver(&state, "browser").unwrap()["id"]
@@ -380,7 +404,8 @@ fn a_phone_starts_sending_and_moves_the_pointer() {
     let mut app = start(data.path(), 4827, &["--headless"]);
     app.must(json!({ "type": "source.select", "source": window.source() }));
     let viewer = program("viewer");
-    let args = ["--connect", "4827", "--viewer", viewer.to_str().unwrap()];
+    let port = port(&app);
+    let args = ["--connect", &port, "--viewer", viewer.to_str().unwrap()];
     let mut screen = Peer::start("browser", &out.path().join("screen"), &args);
     screen.listening();
     let state = app.until("a remote address", SOON, |s| {
@@ -388,7 +413,7 @@ fn a_phone_starts_sending_and_moves_the_pointer() {
     });
     let key = state["server"]["remoteUrl"].as_str().unwrap();
     let key = key.split_once('#').expect("the key of the QR code").1;
-    let address = format!("http://127.0.0.1:4827/remote#{key}");
+    let address = format!("http://127.0.0.1:{port}/remote#{key}");
     let mut phone = Peer::start("chrome", &out.path().join("phone"), &["--remote", &address]);
     phone.listening();
     app.until("paired", SOON, |s| s["remotes"] == 1);

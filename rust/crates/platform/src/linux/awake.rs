@@ -7,9 +7,12 @@
 use super::bus::Bus;
 use crate::on_thread;
 use crate::seams::Power;
-use farscreen_core::spawn_logged;
+use farscreen_core::{Notices, spawn_logged};
+use farscreen_model::NoticeLevel;
 use std::any::Any;
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 use tokio::sync::oneshot;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::screensaver::{self, ConnectionExt as _};
@@ -29,7 +32,12 @@ pub(crate) struct Inhibitors {
     /// The X server whose screen saver and power saving stop as well: `Some(None)` is the one of
     /// `DISPLAY`, `None` is no X server.
     pub x11: Option<Option<String>>,
+    /// Until the user was told that the screen may go off.
+    pub notices: Rc<RefCell<Option<Rc<Notices>>>>,
 }
+
+const NO_SCREEN_SERVICE: &str = "This desktop gives programs no way to keep the screen on. If it goes off \
+                                 while you send, change that in the settings of the desktop.";
 
 impl Power for Inhibitors {
     /// Takes effect a moment later; what a service refuses goes to the log.
@@ -37,6 +45,7 @@ impl Power for Inhibitors {
         let (held, mut dropped) = oneshot::channel::<()>();
         let (session, system) = (self.session.clone(), self.system.clone());
         let x11 = self.x11.clone().filter(|_| display);
+        let notices = self.notices.clone();
         spawn_logged("keeping the computer awake", async move {
             let screen = async {
                 match display {
@@ -53,6 +62,9 @@ impl Power for Inhibitors {
             };
             if display && screen.is_none() && x11.is_none() {
                 tracing::warn!("no service of this desktop keeps the screen on");
+                if let Some(notices) = notices.take() {
+                    notices.add(NoticeLevel::Info, NO_SCREEN_SERVICE, None);
+                }
             }
             let _ = dropped.await;
             drop((computer, x11));
@@ -62,6 +74,10 @@ impl Power for Inhibitors {
             Ok(())
         });
         Ok(Box::new(held))
+    }
+
+    fn report_to(&self, notices: Rc<Notices>) {
+        self.notices.replace(Some(notices));
     }
 }
 

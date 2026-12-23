@@ -4,16 +4,24 @@
 use super::SENDER;
 use super::map::{Action, MAX_MOVE, MAX_WHEEL, Step, steps};
 use farscreen_model::{PointerAction, PointerButton};
+use std::borrow::Cow;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+/// Texts for the user.
+pub(crate) type Reports = tokio::sync::mpsc::Sender<Cow<'static, str>>;
+
 /// Hands steps to the system.
 pub(crate) trait Sink: Send + Sync {
     /// Returns how many were delivered.
     fn send(&self, steps: &[Step]) -> usize;
+    /// Where to say what the user should know besides that.
+    fn report_to(&self, _: Reports) {}
+    /// Remote input was switched on. Says so when it cannot work here. Called on the core thread.
+    fn check(&self) {}
     /// What the user reads when some were not.
     fn blocked(&self) -> &'static str {
         super::BLOCKED
@@ -56,7 +64,7 @@ struct Pending {
 
 struct Worker {
     sink: Arc<dyn Sink>,
-    blocked: tokio::sync::mpsc::Sender<&'static str>,
+    blocked: Reports,
     pending: Pending,
     held: [bool; 3],
 }
@@ -67,7 +75,7 @@ pub(crate) fn run(
     inbox: Receiver<Msg>,
     sink: Arc<dyn Sink>,
     timing: ThreadTiming,
-    blocked: tokio::sync::mpsc::Sender<&'static str>,
+    blocked: Reports,
     off: &AtomicBool,
 ) {
     let mut w = Worker {
@@ -177,7 +185,7 @@ impl Worker {
         if sent < steps.len() {
             tracing::debug!("{SENDER} delivered {sent} of {}", steps.len());
             // Full means a report is already waiting.
-            let _ = self.blocked.try_send(self.sink.blocked());
+            let _ = self.blocked.try_send(self.sink.blocked().into());
         }
     }
 }

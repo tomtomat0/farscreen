@@ -102,7 +102,7 @@ pub(super) fn sources() -> Vec<SourceInfo> {
     if Backend::choose() == Backend::Portal {
         let offer = portal::offer().flatten();
         return listed(offer, portal::has_last())
-            .map(describe_choice)
+            .map(|choice| describe_choice(choice, offer))
             .collect();
     }
     let Some(server) = server() else {
@@ -129,15 +129,23 @@ fn listed(offer: Option<Offer>, chosen: bool) -> impl Iterator<Item = Choice> {
 /// and what was dismissed can be asked for again.
 pub(super) fn displays() -> Vec<SourceInfo> {
     if Backend::choose() == Backend::Portal {
-        let possible = |choice: &Choice| match portal::offer() {
-            Some(offer) => offer.is_some_and(|offer| offer.has(*choice)),
-            None => true,
-        };
-        return (Choice::ALL.into_iter().filter(possible))
-            .map(describe_choice)
+        let offer = portal::offer();
+        return (Choice::ALL.into_iter())
+            .filter(|choice| is_possible(*choice, offer))
+            .map(|choice| describe_choice(choice, offer.flatten()))
             .collect();
     }
     server().map_or_else(Vec::new, |server| displays_of(&server))
+}
+
+/// A portal whose part for this desktop has ended offers nothing, for ever if nobody uses it. Starting
+/// a capture wakes that part up.
+fn is_possible(choice: Choice, offer: Option<Option<Offer>>) -> bool {
+    match offer {
+        Some(Some(offer)) => offer.has(choice) || offer.is_empty() && choice != Choice::Virtual,
+        Some(None) => false,
+        None => true,
+    }
 }
 
 pub(super) fn is_open(handle: isize) -> bool {
@@ -184,9 +192,14 @@ fn server() -> Option<Server> {
     server.ok()
 }
 
-fn describe_choice(choice: Choice) -> SourceInfo {
+fn describe_choice(choice: Choice, offer: Option<Offer>) -> SourceInfo {
+    // Desktops with wlroots share no single windows.
+    let only_screens = offer.is_some_and(|offer| offer.has_monitors() && !offer.has_windows());
+    // The first name is ONLY_SCREENS of src/shared/sources.ts.
     let (id, name) = match choice {
+        Choice::Last if only_screens => ("portal", "Shared screen"),
         Choice::Last => ("portal", "Shared screen or window"),
+        Choice::New if only_screens => ("portal-new", "Choose another screen"),
         Choice::New => ("portal-new", "Choose another screen or window"),
         Choice::Virtual => ("portal-virtual", "Extra screen"),
     };
@@ -392,7 +405,7 @@ mod tests {
     #[test]
     fn there_is_always_a_way_to_send_the_screen() {
         let ids = |offer, chosen| -> Vec<String> {
-            let sources = listed(offer, chosen).map(describe_choice);
+            let sources = listed(offer, chosen).map(|choice| describe_choice(choice, offer));
             sources.map(|source| source.id).collect()
         };
         let (last, new, extra) = (
@@ -407,6 +420,24 @@ mod tests {
         assert_eq!(ids(Some(offer_of(3)), false), [last]);
         assert_eq!(ids(Some(offer_of(3)), true), [last, new]);
         assert_eq!(ids(Some(offer_of(7)), true), [last, new, extra]);
+    }
+
+    #[test]
+    fn a_portal_that_offers_nothing_now_can_still_be_asked() {
+        let possible = |offer| Choice::ALL.map(|choice| is_possible(choice, offer));
+        assert_eq!(possible(None), [true; 3]);
+        assert_eq!(possible(Some(None)), [false; 3]);
+        assert_eq!(possible(Some(Some(offer_of(0)))), [true, true, false]);
+        assert_eq!(possible(Some(Some(offer_of(3)))), [true, true, false]);
+        assert_eq!(possible(Some(Some(offer_of(7)))), [true; 3]);
+    }
+
+    #[test]
+    fn a_desktop_that_shares_only_screens_offers_no_windows() {
+        let name = |choice, sources| describe_choice(choice, Some(offer_of(sources))).name;
+        assert_eq!(name(Choice::Last, 1), "Shared screen");
+        assert_eq!(name(Choice::New, 1), "Choose another screen");
+        assert_eq!(name(Choice::Last, 3), "Shared screen or window");
     }
 
     #[test]

@@ -3,9 +3,11 @@
 //! The connection is there from the start, long before GTK: it shows a missing display at once, it
 //! carries the hotkeys on X11, and its end is the end of the session.
 
+mod startup;
+
 use std::{
     env,
-    ffi::{CStr, c_int, c_uint, c_ulong, c_void},
+    ffi::{CStr, OsString, c_int, c_uint, c_ulong, c_void},
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::PathBuf,
 };
@@ -46,18 +48,24 @@ pub(crate) enum Link {
     Wayland(UnixStream),
 }
 
+fn set(name: &str) -> Option<OsString> {
+    env::var_os(name).filter(|v| !v.is_empty())
+}
+
+fn wayland_socket() -> Option<PathBuf> {
+    let name = match set("WAYLAND_DISPLAY") {
+        Some(name) => Some(name),
+        None => set("XDG_SESSION_TYPE")
+            .filter(|kind| kind == "wayland")
+            .map(|_| "wayland-0".into()),
+    };
+    // An absolute name replaces the folder.
+    Some(PathBuf::from(set("XDG_RUNTIME_DIR").unwrap_or_default()).join(name?))
+}
+
 impl Link {
     pub fn connect() -> Result<Self> {
-        let set = |name: &str| env::var_os(name).filter(|v| !v.is_empty());
-        let wayland = match set("WAYLAND_DISPLAY") {
-            Some(name) => Some(name),
-            None => set("XDG_SESSION_TYPE")
-                .filter(|kind| kind == "wayland")
-                .map(|_| "wayland-0".into()),
-        };
-        if let Some(name) = wayland {
-            // An absolute name replaces the folder.
-            let socket = PathBuf::from(set("XDG_RUNTIME_DIR").unwrap_or_default()).join(name);
+        if let Some(socket) = wayland_socket() {
             match UnixStream::connect(&socket) {
                 Ok(stream) => return Ok(Self::Wayland(stream)),
                 Err(e) if set("DISPLAY").is_none() => return Err(ShellError::system(NONE, e)),
@@ -324,12 +332,16 @@ pub(crate) fn xid(window: &gtk::Window) -> Option<isize> {
 }
 
 /// Whoever started a second copy shows a busy pointer until somebody says that this is done. On
-/// Wayland using the token says it.
+/// Wayland using the token for a window says it too.
 pub(crate) fn end_start(token: &str) {
-    if is_x11()
-        && let Some(display) = gdk::Display::default()
+    if is_x11() {
+        if let Some(display) = gdk::Display::default() {
+            display.notify_startup_complete(token);
+        }
+    } else if let Some(socket) = wayland_socket()
+        && let Err(e) = startup::end(&socket, token)
     {
-        display.notify_startup_complete(token);
+        tracing::debug!(%e, "the desktop was not told that the start has ended");
     }
 }
 

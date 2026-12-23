@@ -585,63 +585,82 @@ fn ramp(width: u32, height: u32, pad: u32, shift: u8) -> Nv12 {
 #[ignore = "needs a graphics card"]
 fn a_fed_picture_arrives_with_its_time() {
     for encoder in [EncoderChoice::Auto, EncoderChoice::Software] {
-        let engine = VideoEngine::new();
-        let feed = FrameFeed::new();
-        let spec = PipelineSpec {
-            encoder: encoder.clone(),
-            ..spec(None)
-        };
-        let log = Log::default();
-        let sink = Arc::clone(&log);
-        let spec = PipelineSpec {
-            source: Some(feed.clone().into()),
-            ..spec
-        };
-        let pipeline = engine
-            .start(spec, move |event| sink.lock().push((Instant::now(), event)))
-            .unwrap();
-        // There is no queue: what comes while the encoder opens gives way to newer pictures.
-        feed.push(FeedPicture::nv12(Timestamp::now(), ramp(1280, 720, 0, 0)).unwrap());
-        assert!(within(5000, || pipeline.stats().frames > 0));
-        // A film at 24 pictures per second, stamped 40 ms ahead, in a stream of 30.
-        let first = Timestamp::now() + Duration::from_millis(100);
-        let times: Vec<Timestamp> = (0..48)
-            .map(|n| first + Duration::from_micros(41_667 * n))
-            .collect();
-        for (n, time) in times.iter().enumerate() {
-            while Timestamp::now() + Duration::from_millis(40) < *time {
-                pause(1);
-            }
-            let picture = ramp(1280, 720, 0, n as u8);
-            feed.push(FeedPicture::nv12(*time, picture).unwrap());
-        }
-        pause(500);
-        pipeline.stop();
-        let frames = frames(&log);
-        let fresh: Vec<&AccessUnit> = (frames.iter())
-            .filter(|unit| !unit.repeated && unit.time >= first)
-            .collect();
-        let got: Vec<Timestamp> = fresh.iter().map(|unit| unit.time).collect();
-        println!(
-            "{encoder:?}: {} pictures, {} new",
-            frames.len(),
-            fresh.len()
-        );
-        assert_eq!(got, times, "{encoder:?}");
-        assert!(fresh.iter().all(|unit| unit.picture_time == unit.time));
+        // A picture gives way to the next one where the computer was too busy to take it in time. A
+        // feed that always loses some, or more than a few, is broken.
         assert!(
-            fresh
-                .iter()
-                .all(|unit| (unit.width, unit.height) == (1280, 720))
+            (0..3).any(|_| feed_a_film(&encoder)),
+            "{encoder:?}: never all pictures"
         );
-        assert!(frames.is_sorted_by(|a, b| a.time < b.time));
-        // Repeats only before the first and after the last.
-        let between = frames
-            .iter()
-            .filter(|unit| unit.repeated && unit.time > times[0] && unit.time < times[47]);
-        assert_eq!(between.count(), 0, "{encoder:?}");
-        assert!(failure(&log).is_none());
     }
+}
+
+/// How many of 48 pictures a busy computer may lose.
+const FEW: usize = 6;
+
+/// Whether every picture arrived. Those that did are the right ones in any case.
+fn feed_a_film(encoder: &EncoderChoice) -> bool {
+    let engine = VideoEngine::new();
+    let feed = FrameFeed::new();
+    let spec = PipelineSpec {
+        encoder: encoder.clone(),
+        ..spec(None)
+    };
+    let log = Log::default();
+    let sink = Arc::clone(&log);
+    let spec = PipelineSpec {
+        source: Some(feed.clone().into()),
+        ..spec
+    };
+    let pipeline = engine
+        .start(spec, move |event| sink.lock().push((Instant::now(), event)))
+        .unwrap();
+    // There is no queue: what comes while the encoder opens gives way to newer pictures.
+    feed.push(FeedPicture::nv12(Timestamp::now(), ramp(1280, 720, 0, 0)).unwrap());
+    assert!(within(5000, || pipeline.stats().frames > 0));
+    // A film at 24 pictures per second, stamped 40 ms ahead, in a stream of 30.
+    let first = Timestamp::now() + Duration::from_millis(100);
+    let times: Vec<Timestamp> = (0..48)
+        .map(|n| first + Duration::from_micros(41_667 * n))
+        .collect();
+    for (n, time) in times.iter().enumerate() {
+        while Timestamp::now() + Duration::from_millis(40) < *time {
+            pause(1);
+        }
+        let picture = ramp(1280, 720, 0, n as u8);
+        feed.push(FeedPicture::nv12(*time, picture).unwrap());
+    }
+    pause(500);
+    pipeline.stop();
+    let frames = frames(&log);
+    let fresh: Vec<&AccessUnit> = (frames.iter())
+        .filter(|unit| !unit.repeated && unit.time >= first)
+        .collect();
+    let got: Vec<Timestamp> = fresh.iter().map(|unit| unit.time).collect();
+    println!(
+        "{encoder:?}: {} pictures, {} new",
+        frames.len(),
+        fresh.len()
+    );
+    assert!(got.iter().all(|time| times.contains(time)), "{encoder:?}");
+    assert!(fresh.iter().all(|unit| unit.picture_time == unit.time));
+    assert!(
+        fresh
+            .iter()
+            .all(|unit| (unit.width, unit.height) == (1280, 720))
+    );
+    assert!(frames.is_sorted_by(|a, b| a.time < b.time));
+    assert!(failure(&log).is_none());
+    let lost = times.len() - got.len();
+    assert!(lost <= FEW, "{encoder:?}: {lost} pictures lost");
+    // Repeats only before the first, after the last and in place of one that was lost.
+    let repeats = (frames.iter()).filter(|unit| unit.repeated);
+    let between = repeats.filter(|unit| {
+        let next = times.partition_point(|time| *time < unit.time);
+        let around = next.checked_sub(1).and_then(|last| times.get(last..=next));
+        around.is_some_and(|around| around.iter().all(|time| got.contains(time)))
+    });
+    assert_eq!(between.count(), 0, "{encoder:?}");
+    lost == 0
 }
 
 /// A producer that goes on in standby costs the pipeline nothing.

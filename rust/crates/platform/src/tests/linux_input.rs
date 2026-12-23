@@ -16,6 +16,42 @@ struct Desktop {
     session: Arc<Mutex<String>>,
 }
 
+/// Instead of an answer, the desktop ends the session.
+const CLOSES: u32 = 99;
+
+type Sources = Vec<(&'static str, &'static str)>;
+
+/// The settings of GNOME about keyboard layouts.
+#[derive(Default)]
+struct Layouts {
+    sources: Sources,
+    /// Those that were used last, as GNOME last wrote them down.
+    used: Sources,
+    per_window: bool,
+    hangs: bool,
+}
+
+struct Settings(Arc<Mutex<Layouts>>);
+
+#[interface(name = "org.freedesktop.portal.Settings")]
+impl Settings {
+    async fn read_all(
+        &self,
+        _names: Vec<String>,
+    ) -> HashMap<String, HashMap<String, Value<'static>>> {
+        if self.0.lock().unwrap().hangs {
+            std::future::pending().await
+        }
+        let layouts = self.0.lock().unwrap();
+        let sources = HashMap::from([
+            ("sources".to_owned(), Value::from(layouts.sources.clone())),
+            ("mru-sources".to_owned(), Value::from(layouts.used.clone())),
+            ("per-window".to_owned(), Value::from(layouts.per_window)),
+        ]);
+        HashMap::from([("org.gnome.desktop.input-sources".to_owned(), sources)])
+    }
+}
+
 fn text(options: &Options, key: &str) -> String {
     let value = options.get(key).and_then(|v| <&str>::try_from(v).ok());
     value.unwrap_or("-").to_owned()
@@ -87,6 +123,11 @@ impl Desktop {
         ]);
         match code {
             Some(0) => answer(bus, &path, 0, results),
+            // As GNOME 50 does after Cancel.
+            Some(CLOSES) => {
+                let session = self.session.lock().unwrap().clone();
+                emit_closed(bus, &session).await;
+            }
             Some(code) => answer(bus, &path, code, HashMap::new()),
             // The user does not answer.
             None => {}
@@ -185,6 +226,7 @@ struct Setup {
     code: Arc<Mutex<Option<u32>>>,
     session: Arc<Mutex<String>>,
     locked: Arc<Mutex<bool>>,
+    gnome: bool,
     folder: TempFolder,
 }
 
@@ -200,6 +242,7 @@ impl Setup {
             code: Arc::new(Mutex::new(code)),
             session: Arc::default(),
             locked: Arc::default(),
+            gnome: false,
             folder: TempFolder::new(),
         };
         let server = setup.services.object_server();
@@ -213,6 +256,20 @@ impl Setup {
         setup.services.request_name(name).await.unwrap();
         serve_session(&setup.services, &setup.locked).await;
         setup
+    }
+
+    /// Makes this desktop GNOME, with these layouts.
+    async fn gnome(&mut self, sources: &[&'static str]) -> Arc<Mutex<Layouts>> {
+        self.gnome = true;
+        let layouts = Layouts {
+            sources: sources.iter().map(|name| ("xkb", *name)).collect(),
+            ..Layouts::default()
+        };
+        let layouts = Arc::new(Mutex::new(layouts));
+        let settings = Settings(layouts.clone());
+        let server = self.services.object_server();
+        server.at(PORTAL_PATH, settings).await.unwrap();
+        layouts
     }
 
     fn token(&self) -> PathBuf {
@@ -233,7 +290,7 @@ impl Setup {
 
     fn input_with(&self, timing: PortalTiming) -> (Rc<Input>, farscreen_core::BaseDeps) {
         let (session, system) = (self.bus.bus(), self.bus.bus());
-        let sink = PortalSink::new(session, system, Some(self.token()), timing);
+        let sink = PortalSink::new(session, system, Some(self.token()), self.gnome, timing);
         let (deps, _store, _clock) = fake_deps();
         let timing = quick(10_000, 10_000, 100.0);
         let input = Input::new(Arc::new(sink), timing, deps.notices.clone());
@@ -303,8 +360,7 @@ async fn the_first_input_opens_one_session_and_everything_arrives_in_order() {
     assert_eq!(std::fs::read_to_string(s.token()).unwrap(), "token-0");
 
     // Switched off and on: the token opens it again.
-    input.stop();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    switch_off(&input).await;
     input.handle(&key(RemoteKey::Enter));
     until("the key", || s.sent().len() == 2).await;
     assert!(calls(&s.calls).contains(&"select 3 2 token-0".into()));
@@ -335,9 +391,6 @@ async fn a_refusal_ends_input_with_one_notice_and_no_second_question() {
         input.handle(&key(RemoteKey::Enter));
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    input.stop();
-    input.handle(&key(RemoteKey::Enter));
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(s.count("start"), 1);
     assert!(s.sent().is_empty());
     let notices = deps.notices.list();
@@ -347,6 +400,174 @@ async fn a_refusal_ends_input_with_one_notice_and_no_second_question() {
         "{}",
         notices[0].text
     );
+}
+
+/// The input thread closes the session when it ends, which comes a moment later.
+async fn switch_off(input: &Input) {
+    input.stop();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+/// Only the user can switch it, which is as good as a wish to be asked.
+#[tokio::test(flavor = "local")]
+async fn cancel_in_gnome_is_a_refusal_and_switching_off_and_on_asks_again() {
+    let s = Setup::new(Some(CLOSES)).await;
+    let (input, deps) = s.input();
+    let said = || {
+        deps.notices
+            .list()
+            .iter()
+            .any(|n| n.text.contains("not allowed"))
+    };
+    input.handle(&key(RemoteKey::Enter));
+    // Without another input.
+    until("the notice", said).await;
+    for notice in deps.notices.list() {
+        deps.notices.dismiss(&notice.id);
+    }
+    switch_off(&input).await;
+    input.handle(&key(RemoteKey::Enter));
+    until("the second question", || s.count("start") == 2).await;
+    until("the notice again", said).await;
+    *s.code.lock().unwrap() = Some(0);
+    switch_off(&input).await;
+    input.handle(&key(RemoteKey::Enter));
+    until("the key", || s.sent().len() == 2).await;
+    drop(input.close());
+}
+
+/// What pressing and letting go of these keys looks like.
+fn pressed(keys: &[&str]) -> Vec<String> {
+    let press = |key: &&str| [format!("key {key} 1"), format!("key {key} 0")];
+    keys.iter().flat_map(press).collect()
+}
+
+/// Types on this desktop, waits for the last of these keys, and expects no others since the last
+/// time.
+async fn type_and_expect(s: &Setup, input: &Input, text: &str, keys: &[&str]) {
+    let before = s.sent().len();
+    input.handle(&Command::InputText { text: text.into() });
+    let keys = pressed(keys);
+    until(text, || s.sent().len() >= before + keys.len()).await;
+    assert_eq!(s.sent()[before..], keys, "{text}");
+}
+
+#[tokio::test(flavor = "local")]
+async fn characters_that_gnome_cannot_type_are_left_out_and_named() {
+    let mut s = Setup::new(Some(0)).await;
+    let layouts = s.gnome(&["us"]).await;
+    let (input, deps) = s.input();
+    let said = |text: &str| {
+        let notices = deps.notices.list();
+        notices.iter().any(|n| n.text.ends_with(text))
+    };
+    type_and_expect(
+        &s,
+        &input,
+        "a{é ß éb\n",
+        &["61", "7b", "20", "20", "62", "ff0d"],
+    )
+    .await;
+    until("the notice", || said("computer: é ß")).await;
+    layouts.lock().unwrap().sources = vec![("xkb", "de")];
+    type_and_expect(&s, &input, "ß é.", &["df", "20", "2e"]).await;
+    until("the other notice", || said("computer: é")).await;
+    type_and_expect(&s, &input, "ß €", &["df", "20", "20ac"]).await;
+    assert_eq!(deps.notices.list().len(), 2);
+    // GNOME would type an l and a z.
+    layouts.lock().unwrap().sources = vec![("xkb", "pl")];
+    type_and_expect(&s, &input, "ŁódźŻ!", &["f3", "64", "1bc", "21"]).await;
+    until("the third notice", || said("computer: Ł Ż")).await;
+    drop(input.close());
+}
+
+#[tokio::test(flavor = "local")]
+async fn the_layout_is_one_that_the_user_still_has() {
+    let mut s = Setup::new(Some(0)).await;
+    let layouts = s.gnome(&["us"]).await;
+    let (input, deps) = s.input();
+    let (us, de) = (("xkb", "us"), ("xkb", "de"));
+    let japanese = ("ibus", "anthy");
+    let (both, y) = (vec![us, de], "79");
+    for (text, sources, used, per_window, keys) in [
+        ("yä", both.clone(), vec![de, us], false, &[y, "e4"][..]),
+        ("yä", both.clone(), vec![us, de], false, &[y]),
+        // German was removed.
+        ("yä", vec![us], vec![de, us], false, &[y]),
+        ("yä", vec![de], vec![us, de], false, &[y, "e4"]),
+        (
+            "yä",
+            vec![us, japanese],
+            vec![japanese, us],
+            false,
+            &[y, "e4"],
+        ),
+        ("yä", vec![us], vec![japanese, us], false, &[y]),
+        // Each window has its own, so nobody knows.
+        ("yä", both, vec![us, de], true, &[y, "e4"]),
+        ("yä", vec![us], vec![us], true, &[y]),
+    ] {
+        *layouts.lock().unwrap() = Layouts {
+            sources,
+            used,
+            per_window,
+            hangs: false,
+        };
+        type_and_expect(&s, &input, text, keys).await;
+        // The next one asks anew, and what should not come would come before it.
+        type_and_expect(&s, &input, "y", &[y]).await;
+    }
+    assert_eq!(deps.notices.list().len(), 1);
+    drop(input.close());
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_desktop_that_does_not_name_its_layout_delays_input_once_and_briefly() {
+    let mut s = Setup::new(Some(0)).await;
+    let layouts = s.gnome(&["us"]).await;
+    let (input, _deps) = s.input();
+    type_and_expect(&s, &input, "aß.", &["61", "2e"]).await;
+    layouts.lock().unwrap().hangs = true;
+    let started = std::time::Instant::now();
+    for _ in 0..4 {
+        // The last layout still counts.
+        type_and_expect(&s, &input, "aß.", &["61", "2e"]).await;
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    drop(input.close());
+}
+
+/// Nobody was asked, or nobody answered.
+#[tokio::test(flavor = "local")]
+async fn a_portal_that_goes_away_while_it_opens_is_no_refusal() {
+    let s = Setup::new(None).await;
+    std::fs::write(s.token(), "kept").unwrap();
+    let (input, deps) = s.input();
+    input.handle(&key(RemoteKey::Enter));
+    until("the start", || s.count("start") == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let name = "org.freedesktop.portal.Desktop";
+    s.services.release_name(name).await.unwrap();
+    until("the notice", || !deps.notices.list().is_empty()).await;
+    let notices = deps.notices.list();
+    assert!(notices[0].text.contains("ended"), "{}", notices[0].text);
+    assert_eq!(std::fs::read_to_string(s.token()).unwrap(), "kept");
+    drop(input.close());
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_desktop_without_the_portal_is_told_when_it_is_switched_on() {
+    let s = Setup::new(Some(0)).await;
+    let (input, deps) = s.input();
+    input.switched_on();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(deps.notices.list().is_empty() && calls(&s.calls).is_empty());
+    let server = s.services.object_server();
+    server.remove::<Desktop, _>(PORTAL_PATH).await.unwrap();
+    input.switched_on();
+    until("the notice", || deps.notices.list().len() == 1).await;
+    assert!(deps.notices.list()[0].text.contains("does not let"));
 }
 
 #[tokio::test(flavor = "local")]

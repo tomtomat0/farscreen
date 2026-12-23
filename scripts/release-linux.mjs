@@ -100,7 +100,8 @@ export const DEB_RUNTIME = [
 // The extension shows the tray icon in GNOME. Only a suggestion: apt installs recommendations, and
 // this one would bring GNOME's shell to a KDE or Xfce computer.
 export const DEB_RECOMMENDS = ['xdg-desktop-portal', 'xdg-utils']
-export const DEB_SUGGESTS = ['gnome-shell-extension-appindicator', 'gstreamer1.0-vaapi']
+// Ubuntu 26.04 has it in a package with others.
+export const DEB_SUGGESTS = ['gnome-shell-extension-appindicator | gnome-shell-ubuntu-extensions', 'gstreamer1.0-vaapi']
 
 // Fedora's names, and those of openSUSE where they differ. x264 (in plugins-ugly) and the full
 // ffmpeg are in RPM Fusion or Packman, which not everybody has, so they are weak: openh264 from

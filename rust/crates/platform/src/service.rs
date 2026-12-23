@@ -116,6 +116,7 @@ impl Platform {
     pub(crate) fn with_seams(deps: PlatformDeps, seams: Seams, login_allowed: bool) -> Rc<Self> {
         let PlatformDeps { base, hold } = deps;
         let input = Input::new(seams.sink.clone(), seams.input, base.notices.clone());
+        seams.power.report_to(base.notices.clone());
         let settings = watch_settings(&base, Rc::downgrade(&input));
         let me = Rc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -234,9 +235,12 @@ fn watch_settings(base: &BaseDeps, input: Weak<Input>) -> Lease {
     spawn_scoped("remote input setting", async move {
         while let Some(change) = changes.recv().await {
             let switched = change.changed.contains(&SettingsKey::RemoteInputEnabled);
-            if switched && !change.settings.remote_input_enabled {
+            if switched {
                 let Some(input) = input.upgrade() else { break };
-                input.stop();
+                match change.settings.remote_input_enabled {
+                    true => input.switched_on(),
+                    false => input.stop(),
+                }
             }
         }
         Ok(())

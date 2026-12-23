@@ -2,8 +2,10 @@
 import type { JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import { portalSource, sameSource } from '../shared/model.ts'
+import { portalChoice } from '../shared/sources.ts'
 import type { AuthPrompt, CaptureSource, SourceSpec } from '../shared/model.ts'
-import { effectiveSource, extendedDisplayNote, extendedDisplayWarning, specOf } from './logic.ts'
+import { effectiveSource, extendedDisplayNote, extendedDisplayWarning, remoteInputHelp, specOf } from './logic.ts'
+import { NoticeList } from './panel.tsx'
 import { CopyText, FirewallUnread, FirewallWarning, Icon, IconButton, Qr, Sheet, Switch, Thumb, useApp } from './parts.tsx'
 
 // ---- what to send ---------------------------------------------------------------------------
@@ -57,8 +59,8 @@ export function SourceSheet({ onClose }: { onClose(): void }): JSX.Element {
         </li>
       </ul>
 
-      <h3>{asks ? 'Screens and windows' : 'Screens'}</h3>
-      {asks && <p class="muted">Your desktop asks which screen or window to share when sending starts.</p>}
+      <h3>{asks && portalChoice(displays) !== 'screen' ? 'Screens and windows' : 'Screens'}</h3>
+      {asks && <p class="muted">Your desktop asks which {portalChoice(displays)} to share when sending starts.</p>}
       {displays.length > 0 ? <ul class="tiles">{displays.map(tile)}</ul> : <p class="muted">No screens were found.</p>}
       {!displays.some(s => portalSource(s) === 'virtual') && <ExtendedDisplay />}
 
@@ -249,6 +251,8 @@ export function RemoteSheet({ onClose }: { onClose(): void }): JSX.Element {
       <p class="muted">Choose what to send and where, and control playback from your phone.</p>
       <RemoteCard />
       {state.settings.remoteEnabled && <RemoteOptions />}
+      {/* What the desktop says to the switch above. */}
+      {state.sources.some(s => portalSource(s)) && <div class="notices" aria-live="polite"><NoticeList /></div>}
     </Sheet>
   )
 }
@@ -260,7 +264,7 @@ export function RemoteOptions(): JSX.Element {
       <div class="setting">
         <div>
           <span class="setting-name">Let phones move the pointer and type</span>
-          <span class="setting-help" id="remote-input-help">Anyone with a paired phone can then control this computer.</span>
+          <span class="setting-help" id="remote-input-help">{remoteInputHelp(state)}</span>
         </div>
         <Switch
           checked={state.settings.remoteInputEnabled} label="Let phones move the pointer and type" describedBy="remote-input-help"

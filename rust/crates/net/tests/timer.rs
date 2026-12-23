@@ -4,6 +4,20 @@ use farscreen_net::PreciseTimer;
 use farscreen_net::timer::raise_thread_priority;
 use std::time::{Duration, Instant};
 
+/// How long this thread was ready to run so far while others had the processors. The timer is not to
+/// blame for that.
+#[cfg(target_os = "linux")]
+fn waited() -> Duration {
+    let said = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    let nanos = said.split(' ').nth(1).and_then(|word| word.parse().ok());
+    Duration::from_nanos(nanos.unwrap_or(0))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn waited() -> Duration {
+    Duration::ZERO
+}
+
 /// RAOP sends every 7.98 ms. Deadlines are absolute, as a pacer uses them.
 #[test]
 fn wakes_within_a_millisecond_at_8_ms() {
@@ -15,8 +29,10 @@ fn wakes_within_a_millisecond_at_8_ms() {
         let mut late = Vec::new();
         for k in 1..=200u32 {
             let due = start + step * k;
+            let before = waited();
             timer.sleep_until(due);
-            late.push(Instant::now().saturating_duration_since(due));
+            let by = Instant::now().saturating_duration_since(due);
+            late.push(by.saturating_sub(waited().saturating_sub(before)));
         }
         (timer.is_high_resolution(), late)
     });

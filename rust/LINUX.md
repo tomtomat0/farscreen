@@ -38,11 +38,11 @@ named here. The rules in "Port rules" bind everybody who changes a crate that ha
 | Conversions | ffmpeg; order: nvenc, qsv, vaapi, amf, libx264, libopenh264, and one counts only after a test encode. The files are in `$XDG_CACHE_HOME/farscreen/convert` (else `~/.cache`), mode 0700, not in `/tmp`, which is often in memory |
 | Silence this computer | On PipeWire the mute switch of the output, as its monitor is taken before that. On PulseAudio, whose monitor follows the switch, an output of our own that leads nowhere (`farscreen_silent`) becomes the default. A marker file says which, so that the next start can undo it after a crash |
 | Clock | `CLOCK_MONOTONIC` for `Timestamp`, the same clock as `Instant` |
-| Tray | StatusNotifierItem over D-Bus (`ksni`). GNOME shows it only with an extension; without a tray host the panel opens as an ordinary window and closing it does not quit without saying so |
+| Tray | StatusNotifierItem over D-Bus (`ksni`). GNOME shows it only with an extension; without a tray host the panel opens as an ordinary window and closing it does not quit without saying so. It has pictures of its own (`tray-linux-*.ico`), for light and dark panels |
 | Windows and pages | GTK 3 and WebKitGTK 4.1. WebKitGTK is loaded when the first window opens, ended some time after the last one is hidden. Through GModule and not `dlopen`: that and GStreamer's loading of plugins would wait for each other for ever. Where it is missing, a GTK dialog names the package. Where the panel has a title bar, its page leaves out the pin and its own close button |
-| Hotkeys | X11: `XGrabKey`. Wayland: the GlobalShortcuts portal where it exists. A portal that comes later is asked then. `shell/desktop-shortcuts` keeps what the desktop took and what the user was told |
-| Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once. Refused while logind says that the screen is locked |
-| Keep awake | `org.freedesktop.ScreenSaver.Inhibit` and logind `Inhibit` |
+| Hotkeys | X11: `XGrabKey`. Wayland: the GlobalShortcuts portal where it exists. A portal that comes later is asked then. `shell/desktop-shortcuts` keeps what the desktop took and what the user was told. See "Shortcuts on Wayland" |
+| Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once. Refused while logind says that the screen is locked. GNOME drops characters that the keyboard layout has no key for and types another one for those that need Shift with AltGr, so there both are left out and named on the phone and in the panel (`input/linux/layout.rs`) |
+| Keep awake | `org.freedesktop.ScreenSaver.Inhibit` and logind `Inhibit`. The panel says once that the screen may go off where no service keeps it on (wlroots) |
 | Sign-in entry | `~/.config/autostart/app.farscreen.desktop` |
 | File dialog, links | FileChooser portal (GTK dialog as fallback), `xdg-open` |
 | Firewall hint | looks at ufw and firewalld without root. The rules of ufw can usually not be read; then the panel says that ufw is on and how to allow the port (`firewall_unread`), and never that devices can reach Farscreen |
@@ -60,8 +60,8 @@ On Wayland `video::sources::sources()` returns, in this order, all as displays:
 
 | Id | Name | Meaning |
 |---|---|---|
-| `screen:portal` | "Shared screen or window" | what the user chose in the desktop's dialog last time (restore token), else the dialog. Always listed; without a portal, starting it says what to install |
-| `screen:portal-new` | "Choose another screen or window" | always the dialog; only listed once something was chosen before |
+| `screen:portal` | "Shared screen or window", "Shared screen" where the desktop shares no windows | what the user chose in the desktop's dialog last time (restore token), else the dialog. Always listed; without a portal, starting it says what to install |
+| `screen:portal-new` | "Choose another screen or window", "Choose another screen" where the desktop shares no windows | always the dialog; only listed once something was chosen before |
 | `screen:portal-virtual` | "Extra screen" | the portal's virtual monitor, `is_virtual`; only where the portal offers it |
 
 The dialog opens when a pipeline starts, never when sources are listed or thumbnails are made, and
@@ -69,14 +69,41 @@ engine's 62 s capture limit already allows for it. Only a wish of the user may o
 a portal source for the user calls `portal::may_ask` first. Any other start that would need the dialog,
 such as a recovery without a usable token, ends with `VideoError::NeedsDialog`. When the user cancels
 "Choose another" or does not answer while something is sent, the pipeline goes back to what it showed.
+"Choose another" counts once: when its last session has ended, `screen:portal` is selected again.
 One portal session per id is kept while a
 pipeline uses it and ten seconds longer, so that a recovery never asks again. A refusal is
 `VideoError::Refused`, and is not retried. The restore token is kept in the file that app sets with
 `farscreen_video::portal::set_token_file`.
 
+What desktops do differently: wlroots opens its chooser in `SelectSources`, not in `Start`, so both wait
+for a person. Its portal may start with a picture without a time, from which GStreamer worked out a start
+far in the future; the pipeline therefore has no clock. It tags a rotated screen instead of turning the
+picture. `AvailableSourceTypes` is 0 for as long as that portal does not run, and only a session starts it,
+so 0 is no refusal.
+
+While any dialog is open, the end of the session or of the portal ends the wait, as no answer would come.
+
 When PipeWire ends, `pipewiresrc` does not say so, so the capture watches the connection itself. The
 end is then `VideoError::Interrupted` and not `SourceGone`: nobody has stopped anything, so engine
 reports it as `Internal`, sessions try again, and the restore token opens the share without a dialog.
+
+### Shortcuts on Wayland
+
+A desktop remembers a shortcut by its id. GNOME and Plasma both answer a known id at once with the keys they
+have for it, without a dialog and without regard to the wanted keys, and Plasma also after a refusal, then
+without any keys. So the ids are "1" for the panel and "2" for stopping, and "1.<time>" once the plain one
+is used up: a new id is what makes the desktop ask. Ids that a session leaves out are forgotten, so every bind
+names all of them. The keys in the answer count, not the ones that were asked for, and Settings follows
+them. GNOME reports its Cancel button as a failure without a reason; after a time in which only a person
+answers, that is taken as "no". Every session is closed, also after a refusal, else Plasma calls it as well.
+Hyprland shows no keys; people bind the plain id there.
+
+A window without an activation token may not come to the front. A panel that is open but covered is therefore
+hidden and shown again, which the desktops allow.
+
+GNOME takes the click on a button of a notification for a start of Farscreen, and starts nothing again until
+that has ended, or 15 seconds have passed. A window ends it. "Quit Farscreen" opens none, and GTK 3 cannot
+say it otherwise on Wayland, so `shell/src/display/startup.rs` sends the one request itself.
 
 ### The process
 

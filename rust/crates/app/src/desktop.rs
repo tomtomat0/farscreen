@@ -103,6 +103,8 @@ impl ShellHandler for Desktop {
                 let reason = refusal(&error);
                 AppEvent::HotkeyRefused { id, reason }
             }
+            ShellEvent::HotkeyWaits(id) => AppEvent::HotkeyWaits(id),
+            ShellEvent::HotkeyWorks { id, keys } => AppEvent::HotkeyWorks { id, keys },
             ShellEvent::Problem(error) => {
                 tracing::warn!("shell: {error}");
                 return;
