@@ -213,23 +213,94 @@ fn lightness(h264: Vec<u8>) -> Vec<u8> {
     ffmpeg(&arguments, h264)
 }
 
-/// How often a stereo signal swings, in Hz, over the part that is not silent.
-fn pitch(samples: &[i16]) -> f64 {
+/// What of a tone arrived in stereo samples.
+struct Pitch {
+    /// Swings a second, from the usual distance between two of them. Counting all of them would also
+    /// count the faint noise that AAC puts into a gap.
+    hz: f64,
+    /// The share of the time between its first and its last sound in which nothing was heard.
+    missing: f64,
+}
+
+fn pitch(samples: &[i16]) -> Pitch {
     let left: Vec<i16> = samples.iter().step_by(2).copied().collect();
     let loud = |s: &i16| s.unsigned_abs() > 1000;
     let (Some(first), Some(last)) = (left.iter().position(loud), left.iter().rposition(loud))
     else {
-        return 0.0;
+        return Pitch {
+            hz: 0.0,
+            missing: 1.0,
+        };
     };
     let heard = &left[first..=last];
-    let swings = heard.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0));
-    swings.count() as f64 / 2.0 / (heard.len() as f64 / 48_000.0)
+    // Where it rises again after it was clearly below zero.
+    let (mut below, mut rises) = (false, Vec::new());
+    for (at, sample) in heard.iter().enumerate() {
+        if *sample < -1000 {
+            below = true;
+        } else if *sample > 1000 && below {
+            below = false;
+            rises.push(at);
+        }
+    }
+    let mut periods: Vec<usize> = rises.windows(2).map(|w| w[1] - w[0]).collect();
+    periods.sort_unstable();
+    // The mean of the middle half: a single period is a whole number of samples.
+    let middle = &periods[periods.len() / 4..periods.len() - periods.len() / 4];
+    let period = middle.iter().sum::<usize>() as f64 / middle.len().max(1) as f64;
+    // In 2 ms the tone swings twice.
+    let parts = heard.chunks(96);
+    let (all, silent) = (parts.len(), parts.filter(|part| !part.iter().any(loud)));
+    Pitch {
+        hz: if period > 0.0 { 48_000.0 / period } else { 0.0 },
+        missing: silent.count() as f64 / all as f64,
+    }
+}
+
+/// The PipeWire 0.3 of Ubuntu 22.04 interrupts a sound now and then.
+fn server_interrupts() -> bool {
+    let info = Command::new("pactl")
+        .arg("info")
+        .env("LC_ALL", "C")
+        .output();
+    String::from_utf8_lossy(&info.expect("pactl").stdout).contains("on PipeWire 0.")
 }
 
 fn assert_tone(what: &str, samples: &[i16]) {
-    let heard = pitch(samples);
-    println!("{what}: {heard:.0} Hz in {} frames", samples.len() / 2);
-    assert!((heard - TONE).abs() < 20.0, "{what}: {heard} Hz");
+    let Pitch { hz, missing } = pitch(samples);
+    println!(
+        "{what}: {hz:.0} Hz in {} frames, {:.1}% missing",
+        samples.len() / 2,
+        missing * 100.0
+    );
+    assert!((hz - TONE).abs() < 20.0, "{what}: {hz} Hz");
+    let allowed = if server_interrupts() { 0.1 } else { 0.02 };
+    assert!(missing <= allowed, "{what}: {missing} is missing");
+}
+
+/// A gap does not change the pitch, and does not go unnoticed.
+#[test]
+fn a_gap_in_a_tone_is_told_from_another_pitch() {
+    let tone = |hz: f64, gap: std::ops::Range<usize>| -> Vec<i16> {
+        let at = |n: usize| (n as f64 * hz * std::f64::consts::TAU / 48_000.0).sin();
+        // In the gap, noise that changes its sign with every sample.
+        let faint = |n: usize| if n.is_multiple_of(2) { 90 } else { -90 };
+        (0..48_000)
+            .map(|n| match gap.contains(&n) {
+                true => faint(n),
+                false => (at(n) * 20_000.0) as i16,
+            })
+            .flat_map(|sample| [sample, sample])
+            .collect()
+    };
+    let whole = pitch(&tone(TONE, 0..0));
+    assert!((whole.hz - TONE).abs() < 2.0 && whole.missing == 0.0);
+    let broken = pitch(&tone(TONE, 20_000..22_400));
+    assert!((broken.hz - TONE).abs() < 2.0, "{}", broken.hz);
+    assert!((0.04..0.06).contains(&broken.missing), "{}", broken.missing);
+    let faster = pitch(&tone(TONE * 1.04, 0..0));
+    assert!((faster.hz - TONE * 1.04).abs() < 4.0, "{}", faster.hz);
+    assert_eq!(pitch(&[0; 960]).hz, 0.0);
 }
 
 /// A tone in the default output, heard by nobody.
