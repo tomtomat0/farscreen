@@ -249,7 +249,7 @@ function asUser(t, script, home, uid = 1000) {
   const bin = temp(t)
   writeFileSync(join(bin, 'id'), `#!/bin/sh\necho ${uid}\n`)
   chmodSync(join(bin, 'id'), 0o755)
-  const env = { PATH: `${bin}${delimiter}${process.env.PATH}`, HOME: home, GST_REGISTRY: join(bin, 'registry') } // GStreamer's own cache
+  const env = { PATH: `${bin}${delimiter}${process.env.PATH}`, HOME: home, GST_REGISTRY: join(bin, 'registry'), XDG_CACHE_HOME: join(bin, 'cache') } // caches of GStreamer and fontconfig
   return spawnSync('sh', [script], { encoding: 'utf8', env })
 }
 

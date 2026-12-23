@@ -111,7 +111,16 @@ test('folder check: follows DLLs beside the exe, reports missing, unused and wro
   }
 })
 
-test('staging fails on a normal import of Media Foundation', () => {
+// Cargo downloads the crate with this DLL only for a Windows build.
+function hasLoader() {
+  try {
+    return Boolean(findWebView2Loader())
+  } catch {
+    return false
+  }
+}
+
+test('staging fails on a normal import of Media Foundation', { skip: process.platform !== 'win32' && !hasLoader() && 'needs WebView2Loader.dll' }, () => {
   const dir = temp()
   try {
     const exe = join(dir, 'exe')
