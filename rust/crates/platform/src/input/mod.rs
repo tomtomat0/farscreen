@@ -24,8 +24,10 @@ use worker::{Msg, Reports, Sink, ThreadTiming};
 /// Actions waiting for the thread. Motion beyond that is dropped: the thread is behind.
 const QUEUE: usize = 256;
 /// The same notice about ignored input comes at most this often. On Linux it says what to do or which
-/// text was lost, so it comes again as soon as the last one has gone.
-const BLOCKED_EVERY: Duration = Duration::from_secs(if cfg!(windows) { 300 } else { 10 });
+/// text was lost, so it is there each time: one that is still shown stays for longer.
+const BLOCKED_EVERY: Duration = Duration::from_secs(if cfg!(windows) { 300 } else { 1 });
+/// Reports that wait for their notice. One text can have several.
+const REPORTS: usize = 8;
 #[cfg(windows)]
 pub(crate) const BLOCKED: &str = "Windows ignored input from the remote for the window in front. Programs running as administrator do not accept remote input.";
 #[cfg(target_os = "linux")]
@@ -93,7 +95,7 @@ pub(crate) struct Input {
 
 impl Input {
     pub fn new(sink: Arc<dyn Sink>, timing: InputTiming, notices: Rc<Notices>) -> Rc<Self> {
-        let (blocked, mut reports) = tokio::sync::mpsc::channel::<Cow<'static, str>>(1);
+        let (blocked, mut reports) = tokio::sync::mpsc::channel::<Cow<'static, str>>(REPORTS);
         sink.report_to(blocked.clone());
         let shown = Shown::default();
         let reports = spawn_scoped("input reports", {

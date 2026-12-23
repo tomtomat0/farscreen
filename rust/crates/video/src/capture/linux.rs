@@ -60,6 +60,11 @@ trait Grabber: Send + Sync {
     /// The shortest time between two pictures from now on. Without a change of the source no
     /// picture is needed at all.
     fn set_step(&self, step: Duration);
+
+    /// For what the desktop shares.
+    fn share(&self) -> Option<portal::Share> {
+        None
+    }
 }
 
 /// Where a [`Grabber`] leaves its pictures.
@@ -225,6 +230,10 @@ impl Capture {
                 let (board, portal) = portal::start(choice)?;
                 (board, Box::new(portal))
             }
+            CaptureTarget::Shared(id) => {
+                let (board, portal) = portal::go_on(id)?;
+                (board, Box::new(portal))
+            }
             target => {
                 let board = Arc::new(Board::default());
                 let grabber = x11::start(target, Arc::clone(&board))?;
@@ -262,6 +271,11 @@ impl Capture {
     /// The desktop asks somebody what to show, which can take a minute.
     pub fn is_asking(&self) -> bool {
         self.board.is_asking()
+    }
+
+    /// What the desktop shares for this, to come back to it.
+    pub fn share(&self) -> Option<portal::Share> {
+        self.grabber.share()
     }
 
     /// Goes on for those who have it, but whoever starts now gets another one.

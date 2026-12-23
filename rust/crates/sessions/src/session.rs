@@ -17,7 +17,8 @@ use farscreen_core::{
     BaseDeps, ConnectionEvent, Drivers, EngineClient, Event, EventSender, EventStream, Lease,
     LiveStreamEvent, LiveStreamService, LoadRequest, MediaLibrary, MediaSink, MirrorFormat, Opened,
     Pipeline, PipelineEvent, PlayerAction, PlayerStatus, ReceiverConnection, ReceiverRegistry,
-    Result, RtcChannel, RtcChannelEvent, RtcLink, SourcesService, Task, events, ids, spawn_logged,
+    Result, RtcChannel, RtcChannelEvent, RtcLink, Shown, SourcesService, Task, events, ids,
+    spawn_logged,
 };
 use farscreen_model::{
     AuthPrompt, AuthPromptKind, ErrorCode, FarscreenError, LatencyClass, MediaItem, NoticeLevel,
@@ -143,8 +144,11 @@ pub(crate) trait Host {
     /// A receiver finished, failed or was stopped.
     fn media_progress(&self);
     fn changed(&self);
-    /// The captured window or screen is gone.
-    fn source_ended(&self, source: SourceSpec, reason: &str);
+    /// What `session` captured is gone, or could not even be started: then it was not `running`.
+    fn source_ended(&self, session: &Rc<Session>, source: SourceSpec, reason: &str, running: bool);
+    /// This session shows something else than the user wished for with `wish`. `declined`: because the
+    /// desktop's dialog was closed without that choice, or nobody answered it.
+    fn shows_instead(&self, wish: &SourceSpec, declined: bool);
     /// The session is over, closed here or by the receiver.
     fn removed(&self, session: &Rc<Session>);
 }
@@ -238,6 +242,16 @@ impl Kind {
         }
     }
 
+    fn plan_mut(&mut self) -> Option<&mut LivePlan> {
+        match self {
+            Self::Rtc { plan, .. }
+            | Self::Pcm { plan, .. }
+            | Self::Mirror { plan, .. }
+            | Self::Stream { plan, .. } => Some(plan),
+            Self::Url { .. } => None,
+        }
+    }
+
     fn pipeline(&self) -> Option<Rc<dyn Pipeline>> {
         match self {
             Self::Rtc { pipeline, .. }
@@ -308,6 +322,11 @@ impl Timers {
 
 struct State {
     desired: SourceSpec,
+    /// What the desktop shared last for this receiver, while `desired` was not shown yet. The receiver
+    /// still gets it as long as there is a delivery.
+    before: Option<SourceSpec>,
+    /// The delivery was switched to `desired`, and the desktop may still ask about that.
+    asked: bool,
     /// `desired` was shown, and this only takes it up again after a failure.
     resuming: bool,
     state: SessionState,
@@ -330,6 +349,8 @@ struct State {
     ever_active: bool,
     /// Whether what is wished for now was seen or heard, and not only something before it.
     wish_shown: bool,
+    /// The receiver gets only sound, which says nothing about what the desktop shares.
+    only_sound: bool,
     attempts: usize,
     /// Connecting or delivering.
     busy: bool,
@@ -354,6 +375,24 @@ struct State {
     wanted_muted: Option<bool>,
     volume_waiters: Vec<Reply>,
     timers: Timers,
+}
+
+impl State {
+    /// What to plan for the current wish; None for the queue. Taking up again what the user chose
+    /// in the desktop's dialog is no reason to ask once more, however long the receiver was away.
+    fn plan_source(&self) -> Option<PlanSource> {
+        if self.resuming && self.desired.portal() == Some(PortalSource::New) {
+            return Some(PlanSource::Desktop {
+                source_id: PortalSource::Chosen.id().to_owned(),
+            });
+        }
+        PlanSource::of(&self.desired)
+    }
+
+    /// What the receiver still gets, if that is not `desired`.
+    fn still_shown(&self) -> Option<&SourceSpec> {
+        self.before.as_ref().filter(|_| self.delivery.is_some())
+    }
 }
 
 /// Mailbox of a session task.
@@ -479,6 +518,8 @@ impl Session {
             host,
             st: RefCell::new(State {
                 desired: source,
+                before: None,
+                asked: false,
                 resuming: false,
                 state: SessionState::Connecting,
                 transport: None,
@@ -496,6 +537,7 @@ impl Session {
                 closed: false,
                 ever_active: false,
                 wish_shown: false,
+                only_sound: false,
                 attempts: 0,
                 busy: false,
                 force_reload: false,
@@ -581,7 +623,7 @@ impl Session {
         farscreen_model::Session {
             id: self.id.clone(),
             receiver_id: self.receiver_id.clone(),
-            source: st.desired.clone(),
+            source: st.still_shown().unwrap_or(&st.desired).clone(),
             state: st.state,
             transport: st.transport,
             latency: st.latency,
@@ -597,6 +639,50 @@ impl Session {
 
     pub fn desired(&self) -> SourceSpec {
         self.st.borrow().desired.clone()
+    }
+
+    /// What the desktop shares for this receiver now, whatever is wished for.
+    pub fn shared(&self) -> Option<SourceSpec> {
+        let st = self.st.borrow();
+        let plan = st.delivery.as_ref().and_then(|d| d.kind.plan());
+        // Without a picture nothing of the source is sent.
+        plan?.portal()?;
+        let shown = st.wish_shown.then_some(&st.desired);
+        st.still_shown().or(shown).cloned()
+    }
+
+    /// The receiver still gets something else than the current wish, about which the desktop may ask.
+    pub fn is_changing(&self) -> bool {
+        self.st.borrow().still_shown().is_some()
+    }
+
+    /// What was shown last, when the current wish never was.
+    pub fn before(&self) -> Option<SourceSpec> {
+        self.st.borrow().before.clone()
+    }
+
+    /// Something running waits for the desktop's answer.
+    pub fn is_asked(&self) -> bool {
+        self.st.borrow().asked
+    }
+
+    /// Sound alone is the same for every screen. Calls it by the name of the one that is shown elsewhere.
+    pub fn rename_sound(&self, wish: &SourceSpec, shown: &SourceSpec) {
+        let mut st = self.st.borrow_mut();
+        if st.desired.is_same(wish) && st.only_sound {
+            st.desired = shown.clone();
+            st.resuming = false;
+        }
+    }
+
+    /// The receiver got only sound so far, whatever screen is wished for.
+    pub fn only_sound(&self) -> bool {
+        self.st.borrow().only_sound
+    }
+
+    /// The receiver gets something now, and does not wait to be tried again.
+    pub fn is_delivering(&self) -> bool {
+        self.st.borrow().delivery.is_some()
     }
 
     /// The current wish was shown before, and a failure interrupted it since.
@@ -615,16 +701,8 @@ impl Session {
         }
     }
 
-    /// What to plan for the current wish; None for the queue. Taking up again what the user chose
-    /// in the desktop's dialog is no reason to ask once more, however long the receiver was away.
     fn plan_source(&self) -> Option<PlanSource> {
-        let st = self.st.borrow();
-        if st.resuming && st.desired.portal() == Some(PortalSource::New) {
-            return Some(PlanSource::Desktop {
-                source_id: PortalSource::Chosen.id().to_owned(),
-            });
-        }
-        PlanSource::of(&st.desired)
+        self.st.borrow().plan_source()
     }
 
     pub fn failed(&self) -> bool {
@@ -694,7 +772,13 @@ impl Session {
                 return;
             }
             st.paused = false;
+            let shown = (st.wish_shown && st.delivery.is_some()).then(|| st.desired.clone());
+            let asks = |s: &SourceSpec| s.portal().is_some();
+            // Everything else shows up at once.
+            st.before = (st.before.take().or(shown)).filter(|s| asks(s) && asks(&source));
             st.wish_shown &= st.desired.is_same(&source);
+            // Of a file, that says nothing about a screen.
+            st.only_sound &= asks(&st.desired);
             st.desired = source;
             st.resuming = false;
             st.attempts = 0;
@@ -1100,8 +1184,9 @@ impl Session {
                 "{}: the source ended while starting: {error}",
                 self.receiver_id
             );
+            self.st.borrow_mut().asked = false;
             if let Some(host) = self.host() {
-                host.source_ended(desired, &error.message);
+                host.source_ended(self, desired, &error.message, false);
             }
         } else {
             self.handle_failure(&error);
@@ -1140,8 +1225,9 @@ impl Session {
             {
                 let mut st = self.st.borrow_mut();
                 st.timers.healthy = None;
-                // A wish that never came true begins from the start.
-                st.resuming |= !st.working && st.last.is_none();
+                // A wish that never came true begins from the start. Taking it up as something that was
+                // chosen would send what was chosen before it.
+                st.resuming |= st.wish_shown && !st.working && st.last.is_none();
                 st.timers.retry = Some(Instant::now() + backoff[st.attempts]);
                 st.attempts += 1;
             }
@@ -1263,6 +1349,7 @@ impl Session {
             Some(PipelineEvent::Link(link)) => self.on_rtc_state(id, link),
             Some(PipelineEvent::Stats(stats)) => self.on_stats(stats),
             Some(PipelineEvent::Player(status)) => self.on_player(id, status),
+            Some(PipelineEvent::Shows(shown)) => self.on_shown(id, &shown),
             Some(PipelineEvent::Stopped(error)) => self.capture_ended(id, error.as_deref()),
             None => {
                 let error = failure(ErrorCode::Internal, "The capture stopped unexpectedly.");
@@ -1335,6 +1422,7 @@ impl Session {
             }
             Some(LiveStreamEvent::Stats(stats)) => self.on_stats(stats),
             Some(LiveStreamEvent::Player(status)) => self.on_player(id, status),
+            Some(LiveStreamEvent::Shows(shown)) => self.on_shown(id, &shown),
             Some(LiveStreamEvent::Ended(error)) => self.capture_ended(id, error.as_deref()),
             None => {
                 let error = failure(ErrorCode::Internal, "The live stream stopped.");
@@ -1393,6 +1481,51 @@ impl Session {
         self.on_media_status(media, shifted);
     }
 
+    /// The desktop has its answer, and this is what the delivery `id` shows from now on. Whatever is
+    /// said about the session follows that, and not what was wished for.
+    fn on_shown(self: &Rc<Self>, id: u64, shown: &Shown) {
+        let now = SourceSpec::Display {
+            source_id: shown.source_id.clone(),
+            display_id: None,
+        };
+        let mut state = self.st.borrow_mut();
+        let st = &mut *state;
+        let wanted = match st.plan_source() {
+            Some(PlanSource::Desktop { source_id }) => Some(source_id),
+            _ => None,
+        };
+        let asked = st.asked;
+        let Some(d) = st.delivery.as_mut().filter(|d| d.id == id) else {
+            return;
+        };
+        let Some(plan) = d.kind.plan_mut() else {
+            return;
+        };
+        let planned = plan.source_id().map(str::to_owned);
+        let followed = plan.follow(shown, asked);
+        let mut instead = None;
+        if followed {
+            st.asked = false;
+        }
+        if followed && wanted.as_ref() == Some(&shown.source_id) {
+            st.before = None;
+            st.wish_shown = true;
+        } else if followed && wanted == planned {
+            instead = Some(std::mem::replace(&mut st.desired, now));
+            st.before = None;
+            st.resuming = false;
+            st.wish_shown = true;
+        } else if st.desired.portal().is_some() {
+            // Another change is under way already.
+            st.before = Some(now);
+        }
+        drop(state);
+        match (instead, self.host()) {
+            (Some(wish), Some(host)) => host.shows_instead(&wish, shown.instead_of.is_some()),
+            _ => self.changed(),
+        }
+    }
+
     fn capture_ended(self: &Rc<Self>, id: u64, error: Option<&FarscreenError>) {
         if let Some(media) = self.delivery_media(id) {
             let text = error.map_or("The capture stopped.", |e| e.message.as_str());
@@ -1411,6 +1544,7 @@ impl Session {
             self.on_media_status(media, status);
             return;
         }
+        self.st.borrow_mut().asked = false;
         let desired = self.desired();
         let desktop = matches!(
             desired,
@@ -1419,7 +1553,7 @@ impl Session {
         match error {
             Some(e) if e.code == ErrorCode::SourceGone && desktop => {
                 if let Some(host) = self.host() {
-                    host.source_ended(desired, &e.message);
+                    host.source_ended(self, desired, &e.message, true);
                 }
             }
             _ => {
@@ -1675,7 +1809,12 @@ impl Session {
     // ---- deliveries -----------------------------------------------------------------------------
 
     fn install(&self, d: Delivery) {
-        let old = self.st.borrow_mut().delivery.replace(d);
+        let old = {
+            let mut st = self.st.borrow_mut();
+            // It has started, so the desktop shares the source already.
+            (st.before, st.asked) = (None, false);
+            st.delivery.replace(d)
+        };
         if let Some(old) = old {
             self.dispose(old);
         }
@@ -1683,7 +1822,11 @@ impl Session {
 
     /// Ends what the receiver gets now. Returns whether the receiver fetched it.
     fn release_delivery(&self) -> bool {
-        let old = self.st.borrow_mut().delivery.take();
+        let old = {
+            let mut st = self.st.borrow_mut();
+            st.asked = false;
+            st.delivery.take()
+        };
         let fetched = old.as_ref().is_some_and(|d| d.kind.is_fetched());
         if let Some(old) = old {
             self.dispose(old);

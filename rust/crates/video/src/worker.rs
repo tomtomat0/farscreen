@@ -145,6 +145,9 @@ pub(crate) struct Worker {
     last: Option<(Timestamp, Timestamp)>,
     source_since: Timestamp,
     source_closed: bool,
+    /// The desktop shares the source of now, and that has been reported.
+    #[cfg(target_os = "linux")]
+    source_shared: bool,
     /// The user has ended the source or did not allow it, and is not asked again.
     dismissed: bool,
     blocked_since: Option<Timestamp>,
@@ -201,6 +204,8 @@ impl Worker {
             last: None,
             source_since: now,
             source_closed: false,
+            #[cfg(target_os = "linux")]
+            source_shared: false,
             dismissed: false,
             blocked_since: None,
             starved_since: None,
@@ -475,9 +480,17 @@ impl Worker {
             }
             if capture.is_closed() {
                 self.report_source_closed(capture.failure());
-            } else if now.since(self.rate_checked) > CHECK_RATE {
-                self.rate_checked = now;
-                capture.limit_rate();
+            } else {
+                #[cfg(target_os = "linux")]
+                if !asking && !self.source_shared {
+                    let share = capture.share();
+                    self.source_shared = true;
+                    self.report_source_shared(share);
+                }
+                if now.since(self.rate_checked) > CHECK_RATE {
+                    self.rate_checked = now;
+                    capture.limit_rate();
+                }
             }
         }
         if let Some(err) = route.encoder.as_ref().and_then(Encoder::take_failure) {
@@ -786,6 +799,10 @@ impl Worker {
         self.counters.asking.store(false, Ordering::Relaxed);
         // What was dismissed has been reported.
         self.source_closed = self.dismissed;
+        #[cfg(target_os = "linux")]
+        {
+            self.source_shared = false;
+        }
         self.unusable = None;
         let fed = matches!(self.spec.source, Some(PipelineSource::Frames(_)));
         self.pacer.follow_producer(fed, now);
@@ -828,11 +845,20 @@ impl Worker {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn report_source_shared(&self, share: Option<crate::portal::Share>) {
+        let choice = self.target().and_then(CaptureTarget::choice);
+        // Without a share it has just ended, which is reported next.
+        if let Some((choice, share)) = choice.zip(share) {
+            self.emit(VideoEvent::SourceShared(choice, share));
+        }
+    }
+
     /// `failure` is the error of a capture that the system refused, `None` when the source is gone.
     fn report_source_closed(&mut self, failure: Option<VideoError>) {
         // Opening it again after a failure of the encoder could ask the user once more.
         #[cfg(target_os = "linux")]
-        if let Some(CaptureTarget::Portal(_)) = self.target() {
+        if self.target().and_then(CaptureTarget::choice).is_some() {
             self.dismissed = true;
         }
         *self.counters.capture_failure.lock() = failure;

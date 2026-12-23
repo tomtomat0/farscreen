@@ -14,7 +14,7 @@ use farscreen_model::{
     validate::saved_source,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::{pending, ready};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -27,6 +27,9 @@ const STORE_KEY: &str = "selectedSource";
 /// A source that ends again right after each new capture is not captured again for ever.
 const RECAPTURE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RECAPTURES: usize = 3;
+/// After the desktop's dialog was closed without the choice that it was opened for.
+pub(crate) const WENT_BACK: &str = "The change was not confirmed in your desktop's dialog. Farscreen still sends \
+                         the same as before.";
 
 /// What the sessions use. The network and the HTTP server of `wiring.ts` are not needed here:
 /// streams and the media library publish what receivers fetch.
@@ -73,6 +76,13 @@ fn still_listed(source: &SourceSpec, sources: &[CaptureSource]) -> bool {
     }
 }
 
+fn portal(which: PortalSource) -> SourceSpec {
+    SourceSpec::Display {
+        source_id: which.id().to_owned(),
+        display_id: None,
+    }
+}
+
 /// Runs the same wish on several receivers; fails only when it worked nowhere.
 async fn all(tasks: Vec<Task<Result<()>>>) -> Result<()> {
     let count = tasks.len();
@@ -87,6 +97,9 @@ async fn all(tasks: Vec<Task<Result<()>>>) -> Result<()> {
     Ok(())
 }
 
+/// The sessions that said that their source has ended, and whether they were running.
+type Reporters = Vec<(Rc<Session>, bool)>;
+
 /// Every session that plays the queue, or sends something.
 pub struct Sessions {
     me: Weak<Self>,
@@ -98,9 +111,13 @@ pub struct Sessions {
     selected: RefCell<Option<SourceSpec>>,
     ending: Cell<bool>,
     closed: Cell<bool>,
-    checking: RefCell<HashSet<String>>,
+    /// Sources that have ended.
+    checking: RefCell<HashMap<String, Reporters>>,
     /// The warning that what was sent has ended. It stays until something is sent again.
     warned: RefCell<Option<String>>,
+    /// The warning that a change did not happen. It stays until the next choice, or until nothing is
+    /// sent any more.
+    went_back: RefCell<Option<String>>,
     recaptures: RefCell<HashMap<String, Vec<Instant>>>,
     events: Events<()>,
     listening: RefCell<Option<Lease>>,
@@ -146,6 +163,7 @@ impl Sessions {
             closed: Cell::new(false),
             checking: RefCell::default(),
             warned: RefCell::default(),
+            went_back: RefCell::default(),
             recaptures: RefCell::default(),
             events: Events::new(),
             listening: RefCell::default(),
@@ -199,9 +217,39 @@ impl Sessions {
         self.all_sessions().iter().map(|s| s.view()).collect()
     }
 
-    /// The source the user chose last, if any.
+    /// The source the user chose last, if any. While the desktop may ask about it and something else is
+    /// still sent, that is named.
     pub fn selected_source(&self) -> Option<SourceSpec> {
+        let wish = self.wish()?;
+        let changes = |s: &Rc<Session>| s.is_changing() && s.desired().is_same(&wish);
+        let changing = self.all_sessions().iter().any(changes);
+        let shared = if changing { self.shared() } else { None };
+        Some(shared.unwrap_or(wish))
+    }
+
+    /// The source the user chose last, also while the desktop asks about it.
+    fn wish(&self) -> Option<SourceSpec> {
         self.selected.borrow().clone()
+    }
+
+    /// One name for everything that the desktop shares now. Where receivers get different things, it is
+    /// the one with which the desktop asks each time, so that the next start sends nothing unasked.
+    fn shared(&self) -> Option<SourceSpec> {
+        let shared: Vec<_> = (self.all_sessions().iter())
+            .filter_map(|s| s.shared())
+            .collect();
+        let first = shared.first()?;
+        if shared.iter().all(|s| s.is_same(first)) {
+            return Some(first.clone());
+        }
+        let extra = |s: &SourceSpec| s.portal() == Some(PortalSource::Virtual);
+        let new = PortalSource::New.id();
+        // It is missing only where there is nothing yet that could be sent unasked.
+        let listed = self.svc.sources.list().iter().any(|s| s.source_id == new);
+        Some(portal(match shared.iter().any(extra) && listed {
+            true => PortalSource::New,
+            false => PortalSource::Chosen,
+        }))
     }
 
     /// The queue's playback, put together from every receiver that plays it.
@@ -316,29 +364,48 @@ impl Sessions {
 
     /// "Something new" was chosen once, for the sending that has ended. The next one shows the same
     /// again, and does not ask each time.
+    ///
+    /// Whoever stops while the desktop still asks about the change from the extra screen to a real one
+    /// has not made it. The next start could send a screen that was chosen some time ago.
+    ///
+    /// Receivers that only get sound do not count: nobody was asked for them.
     fn settle_choice(&self, ended: &Session) {
-        let is_new = |s: &SourceSpec| s.portal() == Some(PortalSource::New);
-        if ended.was_shown()
-            && is_new(&ended.desired())
-            && self.selected.borrow().as_ref().is_some_and(is_new)
-            && !self.all_sessions().iter().any(|s| is_new(&s.desired()))
+        if ended.only_sound() {
+            return;
+        }
+        let wish = ended.desired();
+        let extra = ended.before().and_then(|s| s.portal()) == Some(PortalSource::Virtual);
+        let next = match wish.portal() {
+            Some(PortalSource::New) if ended.was_shown() => PortalSource::Chosen,
+            Some(PortalSource::Chosen) if !ended.was_shown() && extra => PortalSource::Virtual,
+            _ => return,
+        };
+        if same_source(self.wish().as_ref(), Some(&wish))
+            && !(self.all_sessions().iter()).any(|s| s.desired().is_same(&wish) && !s.only_sound())
         {
-            self.select(SourceSpec::Display {
-                source_id: PortalSource::Chosen.id().to_owned(),
-                display_id: None,
-            });
+            let next = portal(next);
+            self.select(next.clone());
+            for s in self.all_sessions() {
+                s.rename_sound(&wish, &next);
+            }
         }
     }
 
     /// Something sensible is always selected; a display that was unplugged is replaced.
+    ///
+    /// Not so what the desktop's dialog picks: it is not listed while the desktop's portal starts, or
+    /// after a crash. In its place, what was chosen some time ago would be sent, and nobody would be asked.
     fn ensure_selection(&self) {
         let sources = self.svc.sources.list();
         if sources.is_empty() {
             return;
         }
-        let selected = self.selected_source();
-        let stale = (selected.as_ref())
-            .is_some_and(|s| matches!(s, SourceSpec::Display { .. }) && !still_listed(s, &sources));
+        let selected = self.wish();
+        let asks = |s: &CaptureSource| PortalSource::of(&s.source_id).is_some();
+        let waits = |s: &SourceSpec| s.portal().is_some() && sources.iter().any(asks);
+        let stale = (selected.as_ref()).is_some_and(|s| {
+            matches!(s, SourceSpec::Display { .. }) && !still_listed(s, &sources) && !waits(s)
+        });
         if selected.is_some() && !stale {
             return;
         }
@@ -417,11 +484,11 @@ impl Sessions {
             }
             let source = match wanted {
                 None => {
-                    if me.selected_source().is_none() && me.svc.sources.list().is_empty() {
+                    if me.wish().is_none() && me.svc.sources.list().is_empty() {
                         me.svc.sources.refresh().await;
                     }
                     me.ensure_selection();
-                    let Some(selected) = me.selected_source() else {
+                    let Some(selected) = me.wish() else {
                         let text = "Choose what to send first.";
                         return Err(FarscreenError::new(ErrorCode::Invalid, text));
                     };
@@ -434,7 +501,7 @@ impl Sessions {
                             "This cannot be sent.",
                         ));
                     };
-                    if me.selected_source().is_none() {
+                    if me.wish().is_none() {
                         me.select(source.clone());
                     }
                     source
@@ -464,6 +531,7 @@ impl Sessions {
                         && s.desired().is_same(&source)
                         && !s.failed()
                         && !s.resuming()
+                        && !s.only_sound()
                 });
             if !shown {
                 me.svc.engine.source_chosen(&source);
@@ -525,6 +593,7 @@ impl Sessions {
             let error = FarscreenError::new(ErrorCode::Invalid, "This cannot be sent.");
             return Box::pin(ready(Err(error)));
         };
+        self.forget_went_back();
         self.select(source.clone());
         let targets = self.reachable();
         if source == SourceSpec::Media {
@@ -558,8 +627,15 @@ impl Sessions {
         self.player.borrow().position(&members, self.svc.now())
     }
 
-    /// `reason` is what the engine said about the end.
-    async fn source_ended(self: Rc<Self>, source: SourceSpec, reason: String) {
+    /// `reason` is what the engine said to `session` about the end, which was `running` until then or had
+    /// just been started.
+    async fn source_ended(
+        self: Rc<Self>,
+        session: Rc<Session>,
+        source: SourceSpec,
+        reason: String,
+        running: bool,
+    ) {
         let id = match &source {
             SourceSpec::Display { source_id, .. } | SourceSpec::Window { source_id } => {
                 source_id.clone()
@@ -567,14 +643,25 @@ impl Sessions {
             _ => return,
         };
         // Every session that shows it reports the same event.
-        if !self.checking.borrow_mut().insert(id.clone()) {
-            return;
+        {
+            let mut checking = self.checking.borrow_mut();
+            let first = !checking.contains_key(&id);
+            let told = checking.entry(id.clone()).or_default();
+            told.push((session, running));
+            if !first {
+                return;
+            }
         }
         let sources = self.svc.sources.refresh().await;
-        self.checking.borrow_mut().remove(&id);
+        let told = (self.checking.borrow_mut().remove(&id)).unwrap_or_default();
         let affected: Vec<Rc<Session>> = (self.all_sessions().into_iter())
-            .filter(|s| s.desired().is_same(&source))
+            // Those that wait for the desktop hear its answer themselves, and may go on.
+            .filter(|s| s.desired().is_same(&source) && !s.is_asked())
             .collect();
+        let affected = match source.portal() {
+            Some(_) => Self::unshared(affected, &told),
+            None => affected,
+        };
         let now = Instant::now();
         let recent: Vec<Instant> = (self.recaptures.borrow().get(&id).into_iter().flatten())
             .filter(|t| now.duration_since(**t) < RECAPTURE_WINDOW)
@@ -626,6 +713,33 @@ impl Sessions {
             *self.selected.borrow_mut() = None;
             self.ensure_selection();
             self.notify();
+        }
+    }
+
+    /// Which of the sessions with one name for what the desktop shares end when it has ended for those that
+    /// have `told` so. The name can stand for several shares, and each receiver may have its own.
+    fn unshared(sessions: Vec<Rc<Session>>, told: &[(Rc<Session>, bool)]) -> Vec<Rc<Session>> {
+        let has_told = |s: &Rc<Session>| told.iter().any(|(other, _)| Rc::ptr_eq(s, other));
+        // Without that, somebody has only declined to share something more.
+        let ended = told.iter().any(|(_, running)| *running);
+        let goes_on = |s: &Rc<Session>| !has_told(s) && !s.only_sound() && s.is_delivering();
+        let shared = sessions.iter().any(goes_on);
+        let ends = |s: &Rc<Session>| {
+            let with_it = match s.only_sound() {
+                // It goes with the last picture.
+                true => !shared,
+                // Trying again would share what the user has just stopped.
+                false => !s.is_delivering(),
+            };
+            has_told(s) || s.failed() || ended && with_it
+        };
+        sessions.into_iter().filter(ends).collect()
+    }
+
+    fn forget_went_back(&self) {
+        let told = self.went_back.borrow_mut().take();
+        if let Some(id) = told {
+            self.base().notices.dismiss(&id);
         }
     }
 
@@ -987,10 +1101,31 @@ impl Host for Sessions {
         self.notify();
     }
 
-    fn source_ended(&self, source: SourceSpec, reason: &str) {
+    fn source_ended(&self, session: &Rc<Session>, source: SourceSpec, reason: &str, running: bool) {
         if let Some(me) = self.me.upgrade() {
-            tokio::task::spawn_local(me.source_ended(source, reason.to_owned()));
+            let ended = me.source_ended(session.clone(), source, reason.to_owned(), running);
+            tokio::task::spawn_local(ended);
         }
+    }
+
+    fn shows_instead(&self, wish: &SourceSpec, declined: bool) {
+        // What the pages name, and what the next start sends, is what is sent now.
+        if let Some(shared) = self.shared() {
+            if same_source(self.wish().as_ref(), Some(wish)) {
+                self.select(shared.clone());
+            }
+            for s in self.all_sessions() {
+                s.rename_sound(wish, &shared);
+            }
+        }
+        if declined {
+            // Info goes away by itself, and whoever left the dialog alone would not see it. What is
+            // sent still is perhaps what was meant to end.
+            let notices = &self.base().notices;
+            let id = notices.add(NoticeLevel::Warning, WENT_BACK, None);
+            *self.went_back.borrow_mut() = Some(id);
+        }
+        self.notify();
     }
 
     fn removed(&self, session: &Rc<Session>) {
@@ -1010,6 +1145,9 @@ impl Host for Sessions {
         let still = self.find(&id).is_some();
         self.svc.registry.set_in_use(&id, still);
         self.settle_choice(session);
+        if self.sessions.borrow().is_empty() {
+            self.forget_went_back();
+        }
         if session.plays_queue() {
             let members = self.queue_members();
             let media = session.media();

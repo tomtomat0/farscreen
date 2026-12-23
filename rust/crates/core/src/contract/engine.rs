@@ -248,6 +248,15 @@ pub enum RtcLink {
     Closed,
 }
 
+/// What a running pipeline shows, from the moment on when the dialog of a Linux desktop is over in
+/// which the user could choose something else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub source_id: String,
+    /// The user did not choose this after all, so the pipeline goes on with what it showed before.
+    pub instead_of: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum PipelineEvent {
     /// Media flows. Comes again when the size changes, or when sound is lost or returns.
@@ -261,6 +270,9 @@ pub enum PipelineEvent {
     /// Complete every time: what is `None` is not known, also when it was before.
     Stats(SessionStats),
     Player(PlayerStatus),
+    /// Follows a change of the input to a source that the desktop's own dialog picks. Until then
+    /// the pipeline repeats the last picture of the source before.
+    Shows(Shown),
     /// The last event. `None` after `stop`, `SourceGone` when the captured window or screen is
     /// gone, and any other error is a failure. A file that is over does not stop its pipeline;
     /// `Player` tells that.

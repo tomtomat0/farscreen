@@ -85,6 +85,8 @@ export class RemoteController {
   private wantPreviews: string[] = []
   private visible = true
   private lastPlayback = ''
+  /** When the notices were made that were dismissed here. */
+  private readonly dismissedAt = new Map<string, number>()
   private disposed = false
 
   constructor(env: ControllerEnv) {
@@ -230,6 +232,8 @@ export class RemoteController {
 
   dismissNotice(id: string): void {
     if (this.view.dismissed.indexOf(id) >= 0) return
+    const notice = (this.view.state?.notices ?? []).find(n => n.id === id)
+    if (notice) this.dismissedAt.set(id, notice.at)
     this.set({ dismissed: this.view.dismissed.concat(id).slice(-200) })
   }
 
@@ -305,9 +309,11 @@ export class RemoteController {
       this.lastPlayback = stamp
       fields.playbackSeenAt = this.now()
     }
-    // Forget dismissals of notices the computer no longer has.
-    const ids = new Set((state.notices ?? []).map(n => n.id))
-    const dismissed = this.view.dismissed.filter(id => ids.has(id))
+    // Forget dismissals of notices the computer no longer has, or that it has made again since: more
+    // text was not typed, for example.
+    const times = new Map((state.notices ?? []).map(n => [n.id, n.at]))
+    const dismissed = this.view.dismissed.filter(id => times.has(id) && times.get(id) === this.dismissedAt.get(id))
+    for (const id of [...this.dismissedAt.keys()]) if (dismissed.indexOf(id) < 0) this.dismissedAt.delete(id)
     if (dismissed.length !== this.view.dismissed.length) fields.dismissed = dismissed
     return fields
   }

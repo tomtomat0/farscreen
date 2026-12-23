@@ -2,11 +2,13 @@ use super::Answers;
 use crate::{
     AudioParams, EncodedPicture, EngineCapabilities, EngineClient, EngineInput, EventSender,
     Events, Opened, PcmBlock, PcmTarget, PcmWriter, Pipeline, PipelineChange, PipelineEvent,
-    PipelineOutput, PipelineSpec, PlayerAction, PreviewReady, Result, SourcesService, Task,
+    PipelineOutput, PipelineSpec, PlayerAction, PreviewReady, Result, Shown, SourcesService, Task,
     VideoParams, VideoWriter, events,
 };
 use bytes::Bytes;
-use farscreen_model::{CaptureSource, ErrorCode, FarscreenError, RtcSignal, SourceSpec};
+use farscreen_model::{
+    CaptureSource, ErrorCode, FarscreenError, PortalSource, RtcSignal, SourceSpec,
+};
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -117,6 +119,7 @@ impl EngineClient for FakeEngine {
                 output: RefCell::new(spec.output),
                 calls: RefCell::default(),
                 stopped: Cell::new(false),
+                asks: Cell::new(false),
                 events: send,
             });
             me.pipelines.borrow_mut().push(pipeline.clone());
@@ -163,6 +166,9 @@ pub struct FakePipeline {
     pub output: RefCell<PipelineOutput>,
     pub calls: RefCell<Vec<PipelineCall>>,
     pub stopped: Cell<bool>,
+    /// The desktop's dialog stays open after a change of the input, and the test sends the answer.
+    /// Otherwise the user agrees at once.
+    pub asks: Cell<bool>,
     pub events: EventSender<PipelineEvent>,
 }
 
@@ -172,6 +178,20 @@ impl FakePipeline {
             self.events.send(PipelineEvent::Stopped(None));
         }
     }
+}
+
+/// What the engine says about a change to something that the desktop's own dialog picks, once the user
+/// has agreed.
+pub(super) fn shown_after(old: &EngineInput, new: &EngineInput) -> Option<Shown> {
+    let source = |input: &EngineInput| match input {
+        EngineInput::Desktop { source_id, .. } => Some(source_id.clone()),
+        _ => None,
+    };
+    let source_id = source(new).filter(|id| PortalSource::of(id).is_some())?;
+    (source(old).as_ref() != Some(&source_id)).then_some(Shown {
+        source_id,
+        instead_of: None,
+    })
 }
 
 /// Stops the pipeline when dropped, like the real one.
@@ -186,7 +206,10 @@ impl PipelineHandle {
 impl Pipeline for PipelineHandle {
     fn update(&self, change: PipelineChange) {
         if let Some(input) = &change.input {
-            *self.0.input.borrow_mut() = input.clone();
+            let old = self.0.input.replace(input.clone());
+            if let Some(shown) = shown_after(&old, input).filter(|_| !self.0.asks.get()) {
+                self.0.events.send(PipelineEvent::Shows(shown));
+            }
         }
         if let Some(video) = change.video {
             self.0.video.set(video);

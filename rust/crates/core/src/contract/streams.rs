@@ -3,8 +3,8 @@
 use super::newer_player;
 use crate::{
     AudioParams, EngineCapabilities, EngineInput, Event, Events, FileInput, Lease, LiveFormat,
-    LoadRequest, Opened, PipelineChange, PlayerAction, PlayerStatus, ReceiverDriver, Result, Task,
-    VideoParams,
+    LoadRequest, Opened, PipelineChange, PlayerAction, PlayerStatus, ReceiverDriver, Result, Shown,
+    Task, VideoParams,
 };
 use farscreen_model::{
     FarscreenError, MediaItem, MediaQueueState, Receiver, RepeatMode, SessionStats, ToolsInfo,
@@ -33,6 +33,8 @@ pub enum LiveStreamEvent {
     /// Complete every time: what is `None` is not known, also when it was before.
     Stats(SessionStats),
     Player(PlayerStatus),
+    /// The same as [`PipelineEvent::Shows`](crate::PipelineEvent).
+    Shows(Shown),
     /// The last event, with the same meaning as [`PipelineEvent::Stopped`](crate::PipelineEvent):
     /// `None` after `stop`, `SourceGone` when the captured window or screen is gone, and any other
     /// error is a failure. A file that is over does not end the stream; `Player` tells that.

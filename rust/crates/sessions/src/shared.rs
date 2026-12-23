@@ -42,6 +42,8 @@ struct Entry {
     holders: RefCell<Vec<(u64, Holder)>>,
     paused: Cell<bool>,
     stopped: Cell<bool>,
+    /// The desktop may still ask whether the stream shall show what `plan` says.
+    asked: Cell<bool>,
     /// The last event, once it came.
     end: RefCell<Option<LiveStreamEvent>>,
     events: Events<LiveStreamEvent>,
@@ -120,6 +122,8 @@ impl SharedStreams {
                     && *e.key.borrow() == plan.key
                     && !e.paused.get()
                     && !e.stopped.get()
+                    // It repeats the last picture of another source until the desktop has its answer.
+                    && !e.asked.get()
             })
             .cloned();
         if let Some(entry) = found {
@@ -141,6 +145,7 @@ impl SharedStreams {
             holders: RefCell::default(),
             paused: Cell::new(false),
             stopped: Cell::new(false),
+            asked: Cell::new(false),
             end: RefCell::default(),
             events: Events::new(),
             work: RefCell::default(),
@@ -233,6 +238,13 @@ async fn pump(
             entry.stopped.set(true);
             return;
         }
+        if let LiveStreamEvent::Shows(shown) = &event {
+            let mut plan = entry.plan.borrow_mut();
+            if plan.follow(shown, entry.asked.get()) {
+                entry.asked.set(false);
+            }
+            entry.key.borrow_mut().clone_from(&plan.key);
+        }
         entry.events.emit(event);
     }
 }
@@ -271,6 +283,11 @@ impl StreamLease {
         holders.iter().all(|(_, h)| h.id == self.holder)
     }
 
+    /// The stream was switched, and its desktop has not said yet that it shows the new source.
+    pub fn asked(&self) -> bool {
+        self.entry.asked.get()
+    }
+
     /// Switches the stream to another plan without a new one. Possible when the format stays and
     /// everybody who uses the stream wants the same change.
     pub fn retarget(&self, plan: &LivePlan) -> bool {
@@ -303,7 +320,10 @@ impl StreamLease {
             return false;
         }
         *entry.key.borrow_mut() = plan.key.clone();
-        *entry.plan.borrow_mut() = plan.clone();
+        let old = entry.plan.replace(plan.clone());
+        if old.source_id() != plan.source_id() {
+            entry.asked.set(plan.portal().is_some());
+        }
         if let Some(stream) = self.stream() {
             stream.update(PipelineChange {
                 input: Some(plan.input.clone()),

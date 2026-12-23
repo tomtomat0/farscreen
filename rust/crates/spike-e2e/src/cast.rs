@@ -351,6 +351,8 @@ impl Cast {
                 height,
             } => print(json!({ "encoder": encoder.name, "width": width, "height": height })),
             VideoEvent::SourceClosed => print(json!({ "source": "closed" })),
+            #[cfg(target_os = "linux")]
+            VideoEvent::SourceShared(..) => {}
             VideoEvent::Failed(err) => print(json!({ "failed": err.to_string() })),
         })?);
         Ok(())

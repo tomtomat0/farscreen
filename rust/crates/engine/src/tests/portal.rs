@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use farscreen_core::testing::drain;
 use farscreen_core::{
-    ANSWER_LIMIT, EngineClient, Opened, Pipeline, PipelineEvent, PipelineOutput, PipelineSpec,
-    Result, RtcLink, SourcesService,
+    ANSWER_LIMIT, EngineClient, EngineInput, EventStream, Opened, Pipeline, PipelineChange,
+    PipelineEvent, PipelineOutput, PipelineSpec, Result, RtcLink, SourcesService,
 };
 use farscreen_model::{ErrorCode, PortalSource, SourceSpec};
 use farscreen_video::portal::Choice;
@@ -77,12 +77,17 @@ fn text(options: &Options, name: &str) -> String {
 struct Screencast {
     answer: Arc<Mutex<Answer>>,
     tell: UnboundedSender<&'static str>,
-    /// Who shares now, and the session.
-    session: Arc<Mutex<(String, String)>>,
-    /// What was shared last, for who shows the token for it.
-    last: Mutex<Option<u32>>,
+    /// Who has asked, and the sessions, the last one at the end.
+    sessions: Arc<Mutex<Vec<(String, String)>>>,
+    /// What was shared last, for who shows the token for it: a screen or window, and the extra screen.
+    last: Mutex<[Option<u32>; 2]>,
     has_token: AtomicBool,
+    /// Who asks wants the extra screen.
+    extra: Arc<AtomicBool>,
 }
+
+/// The type of source that the desktop makes for this.
+const VIRTUAL: u32 = 4;
 
 /// The open dialog.
 struct Request(UnboundedSender<&'static str>);
@@ -140,7 +145,7 @@ impl Screencast {
         let own = sender.trim_start_matches(':').replace('.', "_");
         let session = text(&options, "session_handle_token");
         let session = format!("{ROOT}/session/{own}/{session}");
-        *self.session.lock() = (sender, session.clone());
+        self.sessions.lock().push((sender, session.clone()));
         let ends = Session(self.tell.clone());
         server.at(session.as_str(), ends).await.unwrap();
         let results = HashMap::from([("session_handle", Value::from(session))]);
@@ -156,6 +161,8 @@ impl Screencast {
     ) -> OwnedObjectPath {
         let token = options.contains_key("restore_token");
         self.has_token.store(token, Ordering::Relaxed);
+        let types = u32::try_from(options["types"].clone()).unwrap();
+        self.extra.store(types == VIRTUAL, Ordering::Relaxed);
         respond(bus, &header, &options, Some((0, HashMap::new()))).await
     }
 
@@ -168,7 +175,8 @@ impl Screencast {
         #[zbus(connection)] bus: &Connection,
         #[zbus(object_server)] server: &ObjectServer,
     ) -> OwnedObjectPath {
-        let last = (self.last.lock()).filter(|_| self.has_token.load(Ordering::Relaxed));
+        let kind = usize::from(self.extra.load(Ordering::Relaxed));
+        let last = self.last.lock()[kind].filter(|_| self.has_token.load(Ordering::Relaxed));
         let what = if last.is_some() {
             "shared again"
         } else {
@@ -182,7 +190,7 @@ impl Screencast {
             Answer::Yes(node) => {
                 let about = HashMap::from([("source_type", Value::from(1u32))]);
                 let streams = Value::from(vec![(node, about)]);
-                *self.last.lock() = Some(node);
+                self.last.lock()[kind] = Some(node);
                 let token = Value::from("the same");
                 Some((
                     0,
@@ -220,7 +228,8 @@ impl Screencast {
 
 struct Desktop {
     answer: Arc<Mutex<Answer>>,
-    session: Arc<Mutex<(String, String)>>,
+    sessions: Arc<Mutex<Vec<(String, String)>>>,
+    extra: Arc<AtomicBool>,
     heard: UnboundedReceiver<&'static str>,
     bus: Connection,
 }
@@ -228,20 +237,23 @@ struct Desktop {
 impl Desktop {
     async fn start() -> Self {
         let (tell, heard) = unbounded_channel();
-        let (answer, session) = Default::default();
+        let (answer, sessions) = Default::default();
+        let extra = Arc::<AtomicBool>::default();
         let screencast = Screencast {
             answer: Arc::clone(&answer),
-            session: Arc::clone(&session),
+            sessions: Arc::clone(&sessions),
             tell,
             last: Mutex::default(),
             has_token: AtomicBool::default(),
+            extra: Arc::clone(&extra),
         };
         let bus = connection::Builder::session().unwrap();
         let bus = bus.serve_at(ROOT, screencast).unwrap();
         let bus = bus.name("org.freedesktop.portal.Desktop").unwrap();
         Self {
             answer,
-            session,
+            sessions,
+            extra,
             heard,
             bus: bus.build().await.unwrap(),
         }
@@ -264,7 +276,33 @@ impl Desktop {
 
     /// "Stop sharing" in the desktop's panel.
     async fn stops_sharing(&self) {
-        let (owner, session) = self.session.lock().clone();
+        let last = self.sessions.lock().last().cloned();
+        self.closes(last.unwrap()).await;
+    }
+
+    /// At the end of a test. Memory of a program that is killed goes away under who still reads it, unlike
+    /// what a real desktop shares.
+    async fn ends(&self) {
+        let sessions = std::mem::take(&mut *self.sessions.lock());
+        for session in sessions {
+            self.closes(session).await;
+        }
+        let shares = || {
+            let threads = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+            let names = threads.filter_map(|t| std::fs::read_to_string(t.path().join("comm")).ok());
+            // Longer names are cut off.
+            names
+                .into_iter()
+                .any(|name| name.starts_with("farscreen-porta"))
+        };
+        let limit = Instant::now() + Duration::from_secs(5);
+        while shares() {
+            assert!(Instant::now() < limit, "it still shares");
+            sleep(20).await;
+        }
+    }
+
+    async fn closes(&self, (owner, session): (String, String)) {
         let name = "org.freedesktop.portal.Session";
         let about = (HashMap::<&str, Value<'_>>::new(),);
         (self.bus)
@@ -448,11 +486,17 @@ struct Shared(Child);
 
 impl Shared {
     async fn start() -> (Self, u32) {
+        Self::of("farscreen-share", 640, 360).await
+    }
+
+    async fn of(name: &str, width: u32, height: u32) -> (Self, u32) {
+        let about = format!("stream-properties=p,node.name={name},media.class=Video/Source");
+        let size = format!("width={width},height={height}");
         let child = Command::new("gst-launch-1.0")
             .args(["-q", "videotestsrc", "is-live=true", "pattern=ball", "!"])
-            .arg("video/x-raw,format=RGBx,width=640,height=360,framerate=30/1")
+            .arg(format!("video/x-raw,format=RGBx,{size},framerate=30/1"))
             .args(["!", "pipewiresink", "mode=provide", "sync=false"])
-            .arg("stream-properties=p,node.name=farscreen-share,media.class=Video/Source")
+            .arg(about)
             .stdout(Stdio::null())
             .spawn()
             .expect("gst-launch-1.0 is installed (package gstreamer1.0-tools)");
@@ -465,7 +509,7 @@ impl Shared {
             for line in list.lines().map(str::trim) {
                 if let Some(line) = line.strip_prefix("id ") {
                     node = line.split(',').next().and_then(|id| id.parse().ok());
-                } else if line == "node.name = \"farscreen-share\"" {
+                } else if line == format!("node.name = \"{name}\"") {
                     return (shared, node.unwrap());
                 }
             }
@@ -482,6 +526,184 @@ impl Drop for Shared {
     }
 }
 
+fn to(which: PortalSource) -> PipelineChange {
+    PipelineChange {
+        input: Some(EngineInput::Desktop {
+            source_id: which.id().into(),
+            audio: false,
+        }),
+        ..PipelineChange::default()
+    }
+}
+
+/// The user chooses something else for a pipeline that runs.
+fn change(engine: &Rc<Engine>, pipeline: &Rc<dyn Pipeline>, which: PortalSource) {
+    engine.source_chosen(&source(which));
+    pipeline.update(to(which));
+}
+
+/// What the pipeline says next about its source.
+async fn shown(events: &mut EventStream<PipelineEvent>) -> (String, Option<String>) {
+    let next = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Some(PipelineEvent::Shows(shown)) => return (shown.source_id, shown.instead_of),
+                Some(PipelineEvent::Stopped(error)) => panic!("it stopped: {error:?}"),
+                None => panic!("it is gone"),
+                _ => {}
+            }
+        }
+    });
+    next.await.expect("what is shown now")
+}
+
+fn shows(now: PortalSource, declined: Option<PortalSource>) -> (String, Option<String>) {
+    (now.id().into(), declined.map(|which| which.id().into()))
+}
+
+/// As if the user had left the dialog alone for too long.
+async fn nobody_answers(engine: &Rc<Engine>) {
+    for seconds in [Duration::ZERO, ANSWER_LIMIT + Duration::from_secs(1)] {
+        let tick = move |backend: &mut crate::RealBackend| backend.tick(Instant::now() + seconds);
+        engine.client.inspect(tick).await.unwrap();
+    }
+}
+
+/// From the extra screen to a real one and back again, with every answer. Sessions name what is said here.
+#[tokio::test(flavor = "local")]
+#[ignore = "needs PipeWire, see tests/desktop.sh"]
+async fn a_pipeline_tells_what_it_shows_after_each_answer() {
+    if !inside("a_pipeline_tells_what_it_shows_after_each_answer") {
+        return;
+    }
+    use PortalSource::{Chosen, New, Virtual};
+    let mut desktop = Desktop::start().await;
+    let (_shared, node) = Shared::start().await;
+    let engine = engine();
+    for start in [begin, begin_rtc] {
+        desktop.answers(Answer::Yes(node));
+        let opened = start(&engine, Virtual).await.unwrap().expect("a pipeline");
+        let (pipeline, mut events) = (opened.handle, opened.events);
+
+        desktop.answers(Answer::Refused);
+        change(&engine, &pipeline, New);
+        assert_eq!(shown(&mut events).await, shows(Virtual, Some(New)));
+        assert_eq!(shown(&mut events).await, shows(Virtual, None));
+
+        // A second wish while the desktop asks about the first. Neither was ever shown.
+        desktop.answers(Answer::None);
+        while desktop.heard.try_recv().is_ok() {}
+        change(&engine, &pipeline, New);
+        while desktop.heard.recv().await != Some("dialog") {}
+        engine.source_chosen(&source(New));
+        while desktop.heard.recv().await != Some("dialog") {}
+        nobody_answers(&engine).await;
+        assert_eq!(shown(&mut events).await, shows(Virtual, Some(New)));
+        assert_eq!(shown(&mut events).await, shows(Virtual, None));
+
+        desktop.answers(Answer::Yes(node));
+        change(&engine, &pipeline, New);
+        assert_eq!(shown(&mut events).await, shows(New, None));
+        // What was new is what was chosen last from then on.
+        desktop.answers(Answer::Refused);
+        engine.source_chosen(&source(New));
+        assert_eq!(shown(&mut events).await, shows(Chosen, Some(New)));
+        assert_eq!(shown(&mut events).await, shows(Chosen, None));
+        pipeline.stop().await;
+    }
+    engine.stop_all().await;
+    desktop.ends().await;
+}
+
+/// The user makes a wish while the dialog is still open for another one, and answers neither.
+#[tokio::test(flavor = "local")]
+#[ignore = "needs PipeWire, see tests/desktop.sh"]
+async fn two_open_wishes_lead_back_to_what_was_shown() {
+    if !inside("two_open_wishes_lead_back_to_what_was_shown") {
+        return;
+    }
+    use PortalSource::{Chosen, New, Virtual};
+    let mut desktop = Desktop::start().await;
+    let (_shared, node) = Shared::start().await;
+    desktop.answers(Answer::Yes(node));
+    let engine = engine();
+    let opened = begin(&engine, Virtual).await.unwrap().expect("a pipeline");
+    let (pipeline, mut events) = (opened.handle, opened.events);
+    desktop.hears("dialog").await;
+    assert!(desktop.extra.load(Ordering::Relaxed));
+    desktop.answers(Answer::None);
+    for wish in [New, Chosen] {
+        change(&engine, &pipeline, wish);
+        while desktop.heard.recv().await != Some("dialog") {}
+    }
+    nobody_answers(&engine).await;
+    assert_eq!(shown(&mut events).await, shows(Virtual, Some(Chosen)));
+    assert_eq!(shown(&mut events).await, shows(Virtual, None));
+    engine.stop_all().await;
+    desktop.ends().await;
+}
+
+/// Two receivers in one unit wait for the same dialog. Only one of them has shown something before, which is
+/// not for the other.
+#[tokio::test(flavor = "local")]
+#[ignore = "needs PipeWire, see tests/desktop.sh"]
+async fn who_joins_an_open_dialog_never_gets_the_picture_before_it() {
+    if !inside("who_joins_an_open_dialog_never_gets_the_picture_before_it") {
+        return;
+    }
+    use PortalSource::{Chosen, Virtual};
+    let mut desktop = Desktop::start().await;
+    let (_shared, node) = Shared::start().await;
+    desktop.answers(Answer::Yes(node));
+    let engine = engine();
+    let opened = begin(&engine, Chosen).await.unwrap().expect("a pipeline");
+    let (pipeline, mut events) = (opened.handle, opened.events);
+    desktop.hears("dialog").await;
+    desktop.answers(Answer::None);
+    change(&engine, &pipeline, Virtual);
+    desktop.hears("dialog").await;
+    let joined = begin(&engine, Virtual);
+    sleep(500).await;
+    let units = engine.client.inspect(|backend| backend.units()).await;
+    assert_eq!(units.unwrap().len(), 1, "they share a unit");
+    nobody_answers(&engine).await;
+    let (code, text) = error_of(joined).await;
+    assert_eq!(code, ErrorCode::SourceGone);
+    assert!(text.contains("Nobody chose"), "{text}");
+    assert_eq!(shown(&mut events).await, shows(Chosen, Some(Virtual)));
+    engine.stop_all().await;
+    desktop.ends().await;
+}
+
+/// The same where the unit runs on and repeats its last picture meanwhile.
+#[tokio::test(flavor = "local")]
+#[ignore = "needs PipeWire, see tests/desktop.sh"]
+async fn a_start_waits_while_the_desktop_asks_once_more() {
+    if !inside("a_start_waits_while_the_desktop_asks_once_more") {
+        return;
+    }
+    use PortalSource::{Chosen, New};
+    let mut desktop = Desktop::start().await;
+    let (_shared, node) = Shared::start().await;
+    desktop.answers(Answer::Yes(node));
+    let engine = engine();
+    let opened = begin(&engine, New).await.unwrap().expect("a pipeline");
+    let (_pipeline, mut events) = (opened.handle, opened.events);
+    desktop.hears("dialog").await;
+    desktop.answers(Answer::None);
+    engine.source_chosen(&source(New));
+    while desktop.heard.recv().await != Some("dialog") {}
+    let joined = begin_again(&engine, New);
+    sleep(1000).await;
+    assert!(!joined.is_finished(), "it got what was shown before");
+    nobody_answers(&engine).await;
+    let (code, _) = error_of(joined).await;
+    assert_eq!(code, ErrorCode::SourceGone);
+    assert_eq!(shown(&mut events).await, shows(Chosen, Some(New)));
+    engine.stop_all().await;
+    desktop.ends().await;
+}
+
 /// Somebody wants to choose something else while it runs, and then does not.
 #[tokio::test(flavor = "local")]
 #[ignore = "needs PipeWire, see tests/desktop.sh"]
@@ -494,7 +716,10 @@ async fn whoever_chooses_nothing_else_keeps_what_was_shown() {
     desktop.answers(Answer::Yes(node));
     let engine = engine();
     let new = PortalSource::New;
-    let mut opened = begin(&engine, new).await.unwrap().expect("a pipeline");
+    let Opened {
+        handle: pipeline,
+        mut events,
+    } = begin(&engine, new).await.unwrap().expect("a pipeline");
     desktop.hears("dialog").await;
     engine.set_preview_sources(&[new.id().into()], Duration::from_millis(100), 320);
 
@@ -506,29 +731,29 @@ async fn whoever_chooses_nothing_else_keeps_what_was_shown() {
             sleep(50).await;
         }
         let stopped = |event: &PipelineEvent| matches!(event, PipelineEvent::Stopped(_));
-        assert!(!drain(&mut opened.events).iter().any(stopped));
-    };
-    let asked = async |desktop: &mut Desktop| {
-        engine.source_chosen(&source(new));
-        while desktop.heard.recv().await != Some("dialog") {}
+        assert!(!drain(&mut events).iter().any(stopped));
     };
     desktop.answers(Answer::Refused);
-    asked(&mut desktop).await;
-    let again = tokio::time::timeout(Duration::from_secs(10), async {
-        while desktop.heard.recv().await != Some("shared again") {}
-    });
-    again.await.expect("what was shown before");
+    engine.source_chosen(&source(new));
+    while desktop.heard.recv().await != Some("dialog") {}
+    // The desktop shares it all the time, so it is not even asked for it.
+    desktop.hears("session closed").await;
     shows().await;
+    desktop.hears_nothing(500).await;
 
-    // Nobody answers. This time the desktop still shares it.
+    // Nobody answers. The pipeline goes by the name of what it shows, so the sessions change it once
+    // more.
     desktop.answers(Answer::None);
-    asked(&mut desktop).await;
+    engine.source_chosen(&source(new));
+    pipeline.update(to(new));
+    while desktop.heard.recv().await != Some("dialog") {}
     for seconds in [Duration::ZERO, ANSWER_LIMIT + Duration::from_secs(1)] {
         let tick = move |backend: &mut crate::RealBackend| backend.tick(Instant::now() + seconds);
         engine.client.inspect(tick).await.unwrap();
     }
     shows().await;
     engine.stop_all().await;
+    desktop.ends().await;
 }
 
 /// From the user's yes to the end that the desktop makes.
@@ -607,4 +832,104 @@ async fn what_the_desktop_shares_is_sent_until_it_stops() {
         sleep(50).await;
     }
     engine.stop_all().await;
+    desktop.ends().await;
+}
+
+/// Two devices, of which each shows something else that was chosen in the dialog, by the same name.
+/// The dialog opens for both, for one of `wishes` after the other, and the last one stays open for `wait`.
+/// Then nobody has chosen anything.
+async fn each_goes_back_to_its_own(rtc: bool, wishes: &[PortalSource], wait: Duration) {
+    use PortalSource::{Chosen, New};
+    let mut desktop = Desktop::start().await;
+    let (_one, large) = Shared::of("farscreen-large", 640, 360).await;
+    let (_two, small) = Shared::of("farscreen-small", 320, 240).await;
+    let engine = engine();
+    let start = if rtc { begin_rtc } else { begin };
+    // That is how sessions take up "something new" after a failure.
+    desktop.answers(Answer::Yes(large));
+    engine.source_chosen(&source(Chosen));
+    let one = start(&engine, Chosen).await.unwrap().expect("a pipeline");
+    desktop.answers(Answer::Yes(small));
+    engine.source_chosen(&source(New));
+    let two = start(&engine, New).await.unwrap().expect("a pipeline");
+
+    let mut devices = [(one, None, (640, 360)), (two, None, (320, 240))];
+    let mut look = |step: &str| {
+        for (opened, size, wanted) in &mut devices {
+            for event in drain(&mut opened.events) {
+                match event {
+                    PipelineEvent::Running { width, height, .. } => *size = Some((width, height)),
+                    PipelineEvent::Stopped(error) => panic!("it stopped: {error:?}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(size.as_ref(), Some(&*wanted), "{step}");
+        }
+        [0, 1].map(|n| Rc::clone(&devices[n].0.handle))
+    };
+    sleep(3000).await;
+    let pipelines = look("before");
+
+    desktop.answers(Answer::None);
+    for wish in wishes {
+        engine.source_chosen(&source(*wish));
+        for pipeline in &pipelines {
+            pipeline.update(to(*wish));
+        }
+        sleep(1000).await;
+    }
+    tokio::time::sleep(wait).await;
+    while desktop.heard.try_recv().is_ok() {}
+    nobody_answers(&engine).await;
+    sleep(4000).await;
+    look("after");
+    while let Ok(heard) = desktop.heard.try_recv() {
+        assert!(heard.ends_with("closed"), "{heard}");
+    }
+
+    // A change of the settings names the source once more, and is no reason to look for it anew.
+    for pipeline in &pipelines {
+        let input = EngineInput::Desktop {
+            source_id: Chosen.id().into(),
+            audio: true,
+        };
+        pipeline.update(PipelineChange {
+            input: Some(input),
+            ..PipelineChange::default()
+        });
+    }
+    sleep(3000).await;
+    look("after a change of the settings");
+    engine.stop_all().await;
+    desktop.ends().await;
+}
+
+#[tokio::test(flavor = "local")]
+#[ignore = "needs PipeWire, see tests/desktop.sh"]
+async fn devices_that_share_an_encoder_go_back_to_what_each_showed() {
+    if !inside("devices_that_share_an_encoder_go_back_to_what_each_showed") {
+        return;
+    }
+    each_goes_back_to_its_own(false, &[PortalSource::Virtual], Duration::ZERO).await;
+}
+
+/// Longer than what nobody uses is kept.
+#[tokio::test(flavor = "local")]
+#[ignore = "needs PipeWire, see tests/desktop.sh"]
+async fn devices_go_back_to_what_each_showed_after_a_long_dialog() {
+    if !inside("devices_go_back_to_what_each_showed_after_a_long_dialog") {
+        return;
+    }
+    each_goes_back_to_its_own(true, &[PortalSource::Virtual], Duration::from_secs(12)).await;
+}
+
+/// The dialog for something new makes what was new before outdated for everybody else.
+#[tokio::test(flavor = "local")]
+#[ignore = "needs PipeWire, see tests/desktop.sh"]
+async fn devices_go_back_to_what_each_showed_after_another_new_choice() {
+    if !inside("devices_go_back_to_what_each_showed_after_another_new_choice") {
+        return;
+    }
+    let wishes = [PortalSource::New, PortalSource::Virtual, PortalSource::New];
+    each_goes_back_to_its_own(true, &wishes, Duration::ZERO).await;
 }

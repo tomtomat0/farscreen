@@ -12,6 +12,7 @@ pub(crate) mod picker;
 pub(crate) mod screens;
 
 use crate::input::InputTiming;
+use crate::input::linux::caps::{self, CapsLock};
 use crate::input::linux::portal::{PortalSink, PortalTiming};
 use crate::input::linux::x11::X11Sink;
 use crate::input::worker::Sink;
@@ -31,18 +32,38 @@ fn is_wayland(session_type: Option<&str>, wayland_display: Option<&str>) -> bool
         || wayland_display.is_some_and(|d| !d.is_empty())
 }
 
+/// Where KDE looks for the settings of the keyboard: those of the user, then those of the system.
+fn keyboard_files() -> Vec<PathBuf> {
+    let folders = std::env::var_os("XDG_CONFIG_DIRS").filter(|dirs| !dirs.is_empty());
+    let folders = folders.unwrap_or_else(|| "/etc/xdg".into());
+    let folders = std::env::split_paths(&folders);
+    let folders = login::config_home().into_iter().chain(folders);
+    folders.map(|folder| folder.join("kxkbrc")).collect()
+}
+
 pub(crate) fn real_seams(app: &AppInfo) -> Seams {
     let var = |name| std::env::var(name).ok();
     let wayland = is_wayland(
         var("XDG_SESSION_TYPE").as_deref(),
         var("WAYLAND_DISPLAY").as_deref(),
     );
+    let desktop = var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let is = |name| desktop.split(':').any(|d| d == name);
     let sink: Arc<dyn Sink> = if wayland {
         Arc::new(PortalSink::new(
             Bus::Session,
             Bus::System,
             Some(app.data_dir.join(INPUT_TOKEN)),
-            var("XDG_CURRENT_DESKTOP").is_some_and(|d| d.split(':').any(|d| d == "GNOME")),
+            is("GNOME"),
+            // Others may have a keyboard of their own for the remote, without Caps Lock.
+            (is("GNOME") || is("KDE")).then(|| CapsLock {
+                lights: caps::LIGHTS.into(),
+                options: if is("KDE") {
+                    keyboard_files()
+                } else {
+                    Vec::new()
+                },
+            }),
             PortalTiming::default(),
         ))
     } else {

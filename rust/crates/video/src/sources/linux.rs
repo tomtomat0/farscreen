@@ -142,7 +142,7 @@ pub(super) fn displays() -> Vec<SourceInfo> {
 /// a capture wakes that part up.
 fn is_possible(choice: Choice, offer: Option<Option<Offer>>) -> bool {
     match offer {
-        Some(Some(offer)) => offer.has(choice) || offer.is_empty() && choice != Choice::Virtual,
+        Some(Some(offer)) => offer.has(choice) || offer.is_empty(),
         Some(None) => false,
         None => true,
     }
@@ -427,7 +427,7 @@ mod tests {
         let possible = |offer| Choice::ALL.map(|choice| is_possible(choice, offer));
         assert_eq!(possible(None), [true; 3]);
         assert_eq!(possible(Some(None)), [false; 3]);
-        assert_eq!(possible(Some(Some(offer_of(0)))), [true, true, false]);
+        assert_eq!(possible(Some(Some(offer_of(0)))), [true; 3]);
         assert_eq!(possible(Some(Some(offer_of(3)))), [true, true, false]);
         assert_eq!(possible(Some(Some(offer_of(7)))), [true; 3]);
     }

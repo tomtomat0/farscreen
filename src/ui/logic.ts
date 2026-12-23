@@ -332,7 +332,10 @@ export function playOnDrop(state: Pick<AppState, 'sessions' | 'queue' | 'selecte
 const KEY_NAMES: Record<string, string> = {
   ' ': 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', '+': 'Plus',
   Insert: 'Insert', Delete: 'Delete', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown', Enter: 'Enter',
+  Backspace: 'Backspace', PrintScreen: 'PrintScreen',
 }
+/** Keys that only do something together with another one. */
+const HELD_KEYS = new Set(['Control', 'Shift', 'Alt', 'AltGraph', 'Meta', 'OS', 'Super', 'Hyper'])
 
 export interface KeyPress {
   key: string
@@ -341,18 +344,60 @@ export interface KeyPress {
   altKey: boolean
   shiftKey: boolean
   metaKey: boolean
+  /** Held besides those; WebKitGTK does not name it in the events of other keys. */
+  altGraph?: boolean
 }
 
-/** Electron accelerator for a key press, or null while only modifiers (or an unsuitable key) are down. */
-export function acceleratorFrom(e: KeyPress): string | null {
+/**
+ * Electron accelerator for a key press, or why there is none, for the user. Null while only keys that
+ * are held with another one are down.
+ */
+export function shortcutFrom(e: KeyPress, platform: AppState['platform'] = 'win32'): { accelerator: string } | { problem: string } | null {
+  if (HELD_KEYS.has(e.key)) return null
+  // A shortcut must not have fewer keys than were pressed. Windows takes Ctrl and Alt for Alt Gr.
+  if (e.altGraph && !(e.ctrlKey && e.altKey)) return { problem: 'Alt Gr cannot be part of a shortcut.' }
   // Letters and digits by position, so Shift or Alt Gr do not turn "5" into "%".
   const physical = /^(?:Key([A-Z])|Digit(\d))$/.exec(e.code)
   const key = physical ? (physical[1] ?? physical[2]) : /^F([1-9]|1\d|2[0-4])$/.test(e.key) ? e.key : KEY_NAMES[e.key]
-  if (!key) return null
+  if (!key) {
+    const name = [...e.key].length === 1 ? `The key ${e.key}` : 'This key'
+    return { problem: `${name} cannot be part of a shortcut. Use a letter, a digit or a key such as F9 or Home.` }
+  }
   const isFunction = /^F\d+$/.test(key)
-  if (!isFunction && !e.ctrlKey && !e.altKey && !e.metaKey) return null
+  if (!isFunction && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    return { problem: `Hold Ctrl, Alt or ${platform === 'linux' ? 'Super' : 'the Windows key'} as well.` }
+  }
   const parts = [e.ctrlKey && 'CommandOrControl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Super', key]
-  return parts.filter(Boolean).join('+')
+  return { accelerator: parts.filter(Boolean).join('+') }
+}
+
+/**
+ * Follows Super and Alt Gr by their own key presses. WebKitGTK does not say in the event of another
+ * key that they are held.
+ */
+export class HeldKeys {
+  private readonly held = new Map<string, 'metaKey' | 'altGraph'>()
+
+  down(e: Pick<KeyPress, 'key' | 'code'>): void {
+    if (/^(?:Meta|OS|Super)(?:Left|Right)?$/.test(e.code) || /^(?:Meta|OS|Super)$/.test(e.key)) this.held.set(e.code, 'metaKey')
+    if (e.key === 'AltGraph') this.held.set(e.code, 'altGraph')
+  }
+
+  up(e: Pick<KeyPress, 'code'>): void {
+    this.held.delete(e.code)
+  }
+
+  /** What was let go while the window had no keyboard is not known. */
+  clear(): void {
+    this.held.clear()
+  }
+
+  /** The key press with everything that was held. */
+  with(e: KeyPress): KeyPress {
+    const held = new Set(this.held.values())
+    const { key, code, ctrlKey, altKey, shiftKey } = e
+    return { key, code, ctrlKey, altKey, shiftKey, metaKey: e.metaKey || held.has('metaKey'), altGraph: e.altGraph || held.has('altGraph') }
+  }
 }
 
 export function shortcutLabel(accelerator: string, platform: AppState['platform'] = 'win32'): string {

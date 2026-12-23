@@ -6,7 +6,7 @@
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -34,6 +34,10 @@ const CLOSE: Duration = Duration::from_secs(2);
 /// The kind of memory that is a DMA-BUF, from `gst/allocators/gstdmabuf.h`.
 const ON_CARD: &str = "dmabuf";
 const SOURCE: &str = "pipewiresrc";
+/// The kind of memory that programs share by a file descriptor, from `gst/allocators/gstfdmemory.h`.
+const SHARED: &str = "fd";
+/// How long an unfinished picture has to stay the same to be a finished one.
+const SETTLED: Duration = Duration::from_millis(250);
 
 /// The error for a system without the plugin, which is a package of its own nearly everywhere.
 pub(super) fn check_installed() -> Result<()> {
@@ -138,6 +142,8 @@ impl Stream {
         pipeline.use_clock(None::<&gst::Clock>);
         pipeline.set_start_time(gst::ClockTime::NONE);
         pipeline.set_base_time(gst::ClockTime::ZERO);
+        #[cfg(test)]
+        tests::damage(&sink);
         let turn = Arc::new(Mutex::new(Turn::default()));
         let turned = Arc::clone(&turn);
         if let Some(pad) = sink.static_pad("sink") {
@@ -232,6 +238,8 @@ impl Drop for Stream {
 /// What became of a sample.
 pub(super) enum Taken {
     Picture(Picture),
+    /// The desktop says that it could not finish this one. See [`Unfinished`].
+    Damaged,
     /// Every buffer is in use; trying again a moment later helps.
     Busy,
     /// There is no picture in it.
@@ -301,9 +309,17 @@ impl Copier {
             return Taken::Nothing;
         };
         // Some desktops send such a buffer when only the pointer has moved.
-        if buffer.flags().contains(gst::BufferFlags::CORRUPTED) || buffer.size() == 0 {
+        if buffer.size() == 0 {
             return Taken::Nothing;
         }
+        if buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
+            return Taken::Damaged;
+        }
+        self.read(buffer, caps, turn)
+    }
+
+    /// Whatever the desktop says about the picture.
+    fn read(&self, buffer: &gst::BufferRef, caps: &gst::CapsRef, turn: Turn) -> Taken {
         // The element takes these without being asked to, and nobody says how the card has arranged
         // the pixels. Read like ordinary memory they could be a jumble.
         if buffer.n_memory() > 0 && buffer.peek_memory(0).is_type(ON_CARD) {
@@ -348,6 +364,79 @@ impl Copier {
             }
         }
     }
+}
+
+impl Picture {
+    /// Whether it is memory as it was made. A screen that is black can look the same.
+    pub(super) fn is_empty(&self) -> bool {
+        is_empty(&self.planes.data)
+    }
+}
+
+/// A picture that the desktop handed out before it was finished, held until it is.
+///
+/// While it starts, `pipewiresrc` makes the desktop stop and go on at once. The portal for wlroots gives
+/// away the buffer that it has at that moment, marked as damaged, although the compositor is still about
+/// to copy the screen into it. That copy arrives a moment later, but nobody is told, or the portal takes the
+/// news for its next buffer and sends that one as good, with nothing in it. The next copy is made only when
+/// something changes on the screen, so this may be the only picture for hours.
+///
+/// Nothing strange can be seen in it: the memory was made for this stream, is empty at first, and only the
+/// desktop writes into it. It counts once there is something in it that does not change any more.
+pub(super) struct Unfinished {
+    /// Mapped all the time, so that the memory stays what it is when the desktop takes the buffer away.
+    buffer: gst::MappedBuffer<gst::buffer::Readable>,
+    caps: gst::Caps,
+    /// As it was at the last look.
+    seen: Option<Picture>,
+    /// When to look again.
+    pub next: Instant,
+}
+
+impl Unfinished {
+    /// None if it is not in memory that the desktop shares with us, which alone may be kept and read later.
+    pub fn of(sample: &gst::Sample) -> Option<Self> {
+        let buffer = sample.buffer()?;
+        let shared = buffer.n_memory() == 1 && buffer.peek_memory(0).is_type(SHARED);
+        #[cfg(test)]
+        let shared = shared || tests::is_damaging();
+        shared.then(|| Self::hold(sample)).flatten()
+    }
+
+    fn hold(sample: &gst::Sample) -> Option<Self> {
+        Some(Self {
+            buffer: sample.buffer_owned()?.into_mapped_buffer_readable().ok()?,
+            caps: sample.caps_owned()?,
+            seen: None,
+            next: Instant::now() + SETTLED,
+        })
+    }
+
+    /// Whether nobody has written anything into it yet.
+    pub fn is_empty(&self) -> bool {
+        is_empty(&self.buffer)
+    }
+
+    /// The picture, once it is finished. To be called at [`Self::next`].
+    pub fn look(&mut self, copier: &Copier, turn: Turn) -> Option<Picture> {
+        self.next = Instant::now() + SETTLED;
+        if self.is_empty() {
+            return None;
+        }
+        let Taken::Picture(picture) = copier.read(self.buffer.buffer(), &self.caps, turn) else {
+            return None;
+        };
+        let before = self.seen.take();
+        if before.is_some_and(|before| before.planes.data == picture.planes.data) {
+            return Some(picture);
+        }
+        self.seen = Some(picture);
+        None
+    }
+}
+
+fn is_empty(data: &[u8]) -> bool {
+    data.iter().all(|byte| *byte == 0)
 }
 
 /// Turns a picture of this size whose rows have no gaps.
@@ -520,8 +609,34 @@ fn inside(whole: Size, (x, y, width, height): (u32, u32, u32, u32)) -> Rect {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use super::*;
+
+    /// Pictures arrive marked as damaged, as from the portal for wlroots. `pipewiresink`, which plays the
+    /// desktop, cannot mark them, and its memory is of another kind.
+    pub static DAMAGED: AtomicBool = AtomicBool::new(false);
+
+    /// How many arrived so.
+    pub static MARKED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn is_damaging() -> bool {
+        DAMAGED.load(Ordering::Acquire)
+    }
+
+    pub(super) fn damage(sink: &gst_app::AppSink) {
+        let pad = sink.static_pad("sink").unwrap();
+        pad.add_probe(gst::PadProbeType::BUFFER, |_, info| {
+            if is_damaging()
+                && let Some(buffer) = info.buffer_mut()
+            {
+                buffer.make_mut().set_flags(gst::BufferFlags::CORRUPTED);
+                MARKED.fetch_add(1, Ordering::AcqRel);
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
 
     fn layout(offset: usize, stride: usize, crop: Rect) -> Layout {
         Layout {
@@ -685,7 +800,7 @@ mod tests {
         };
         assert!(matches!(
             copier.copy(&sample(pixels.clone(), &empty), Turn::default()),
-            Taken::Nothing
+            Taken::Damaged
         ));
         assert!(matches!(
             copier.copy(&sample(vec![0; 9], &|_| {}), Turn::default()),
@@ -703,5 +818,56 @@ mod tests {
             copier.copy(&sample(pixels.clone(), &|_| {}), Turn::default()),
             Taken::Busy
         ));
+    }
+
+    /// Memory that somebody else goes on writing into.
+    struct Written(Arc<[std::cell::UnsafeCell<u8>]>);
+
+    // SAFETY: the test reads and writes on one thread.
+    unsafe impl Send for Written {}
+    unsafe impl Sync for Written {}
+
+    impl AsRef<[u8]> for Written {
+        fn as_ref(&self) -> &[u8] {
+            // SAFETY: a cell is laid out like what is in it.
+            unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len()) }
+        }
+    }
+
+    #[test]
+    fn an_unfinished_picture_counts_when_it_does_not_change_any_more() {
+        let _runtime = Runtime::enter().unwrap();
+        let copier = Copier::new();
+        let info = gst_video::VideoInfo::builder(VideoFormat::Bgrx, 2, 2);
+        let caps = info.build().unwrap().to_caps().unwrap();
+        let memory: Arc<[_]> = (0..16).map(|_| std::cell::UnsafeCell::new(0)).collect();
+        let write = |at: usize| {
+            // SAFETY: nobody reads at this moment.
+            unsafe { *memory[at].get() = 7 }
+        };
+        let mut buffer = gst::Buffer::from_slice(Written(Arc::clone(&memory)));
+        let marked = buffer.get_mut().unwrap();
+        marked.set_flags(gst::BufferFlags::CORRUPTED);
+        let sample = gst::Sample::builder().buffer(&buffer).caps(&caps).build();
+        let look = |held: &mut Unfinished| {
+            let picture = held.look(&copier, Turn::default());
+            picture.map(|picture| picture.planes.data.to_vec())
+        };
+        // Memory of this process is no buffer of the desktop.
+        assert!(Unfinished::of(&sample).is_none());
+
+        let mut held = Unfinished::hold(&sample).unwrap();
+        for _ in 0..3 {
+            assert!(held.is_empty());
+            assert!(look(&mut held).is_none(), "nothing was drawn");
+        }
+        write(3);
+        assert!(!held.is_empty());
+        assert!(look(&mut held).is_none(), "it may be half a picture");
+        write(12);
+        assert!(look(&mut held).is_none(), "it has changed");
+        let mut wanted = vec![0; 16];
+        (wanted[3], wanted[12]) = (7, 7);
+        assert_eq!(look(&mut held), Some(wanted));
     }
 }

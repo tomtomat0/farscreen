@@ -250,7 +250,9 @@ impl Task {
                 let client = id.ok_or(VideoError::SourceGone)?;
                 (Subject::Window(View::new(&server, client)?), client)
             }
-            CaptureTarget::Portal(_) => return Err(VideoError::CaptureUnsupported),
+            CaptureTarget::Portal(_) | CaptureTarget::Shared(_) => {
+                return Err(VideoError::CaptureUnsupported);
+            }
         };
         let events = randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE;
         let _ = conn.randr_select_input(root, events);

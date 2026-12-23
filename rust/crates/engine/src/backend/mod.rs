@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use farscreen_codec::{CodecError, Wanted};
+#[cfg(target_os = "linux")]
+use farscreen_core::Shown;
 use farscreen_core::{
     ANSWER_LIMIT, AudioParams, DecoderFactory, EngineInput, FileInput, MediaPacket, PipelineChange,
     PipelineOutput, PipelineSpec, VideoParams, VideoWriter,
@@ -19,7 +21,9 @@ use farscreen_rtc::audio::{LocalMute, PcmSource, SoundSource, SystemAudio};
 use farscreen_rtc::rtc::{MediaKinds, RtcEvent, RtcOptions, RtcPeer};
 use farscreen_rtc::sound::SoundTrack;
 use farscreen_rtc::{AudioError, RtcError};
-use farscreen_video::{PipelineSource, VideoEngine, VideoError};
+#[cfg(target_os = "linux")]
+use farscreen_video::portal::{Choice, Share, ShareId};
+use farscreen_video::{CaptureTarget, PipelineSource, VideoEngine, VideoError};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
@@ -88,6 +92,20 @@ impl From<OpenError> for FarscreenError {
 pub(crate) struct ShareKey {
     source: String,
     encoder: EncoderSpec,
+    /// Of all that goes by the name of `source`, the pipelines have come back to this.
+    #[cfg(target_os = "linux")]
+    back: Option<ShareId>,
+}
+
+impl ShareKey {
+    /// Whether a unit with the key `other` shows what this one stands for.
+    fn fits(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.back.is_some() && self.back != other.back {
+            return false;
+        }
+        self.source == other.source && self.encoder == other.encoder
+    }
 }
 
 enum Out {
@@ -126,6 +144,15 @@ struct FileState {
     opened: Option<OpenedFile>,
 }
 
+/// What a pipeline showed before the desktop asked for something else: its name now, and what the
+/// desktop shares for it. Two pipelines can mean different shares by one name.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq)]
+struct Earlier {
+    source: PortalSource,
+    share: ShareId,
+}
+
 struct Runner {
     notes: Notes,
     input: EngineInput,
@@ -145,12 +172,13 @@ struct Runner {
     opened_at: Instant,
     /// Since when the desktop waits for the user to choose.
     asking: Option<Instant>,
-    /// What was shown before that, for a user who does not choose anything else after all.
+    /// What the desktop shares for this, or shared last while it asks for `input`. For a user who
+    /// does not choose anything else after all.
     #[cfg(target_os = "linux")]
-    before: Option<PortalSource>,
-    /// That is what is shown again, although `input` still names the other choice.
+    shown: Option<(PortalSource, Share)>,
+    /// It has come back to this, whatever else `input` could mean by now.
     #[cfg(target_os = "linux")]
-    back: Option<PortalSource>,
+    back: Option<ShareId>,
     stats: (Instant, farscreen_video::Stats),
 }
 
@@ -159,20 +187,59 @@ impl Runner {
         matches!(&self.input, EngineInput::Desktop { source_id, .. } if source_id == source)
     }
 
-    /// The desktop may be about to ask for something else than what is shown now.
+    /// Where to go back to when the user does not choose what the input names. None where nothing
+    /// was shown before, and when it is shown already.
     #[cfg(target_os = "linux")]
-    fn remember(&mut self) {
-        let shown = match &self.input {
-            EngineInput::Desktop { source_id, .. } => PortalSource::of(source_id),
-            _ => None,
-        };
-        self.before = (self.back.take().or(shown))
-            .filter(|_| self.running)
+    fn earlier(&self) -> Option<Earlier> {
+        let (source, share) = self.shown.as_ref()?;
+        let source = match source {
             // What is new now is what was chosen last then.
-            .map(|shown| match shown {
-                PortalSource::New => PortalSource::Chosen,
-                other => other,
-            });
+            PortalSource::New => PortalSource::Chosen,
+            other => *other,
+        };
+        let share = share.id();
+        (!self.shows(source.id())).then_some(Earlier { source, share })
+    }
+
+    /// What to capture for the input `source_id`.
+    fn target(&self, source_id: &str) -> Result<CaptureTarget, OpenError> {
+        #[cfg(target_os = "linux")]
+        if let Some(share) = self.back {
+            return Ok(CaptureTarget::Shared(share));
+        }
+        farscreen_video::sources::resolve(source_id)
+            .ok_or_else(|| OpenError::Farscreen(convert::not_there(source_id)))
+    }
+
+    /// The input names again what is shown, so that nothing takes up what was declined.
+    #[cfg(target_os = "linux")]
+    fn go_back(&mut self, earlier: Earlier) {
+        let EngineInput::Desktop { source_id, .. } = &mut self.input else {
+            return;
+        };
+        let name = earlier.source.id();
+        let declined = std::mem::replace(source_id, name.to_owned());
+        if let Some((source, _)) = &mut self.shown {
+            *source = earlier.source;
+        }
+        self.back = Some(earlier.share);
+        self.asking = None;
+        self.notes.send(Note::Shows(Shown {
+            source_id: name.to_owned(),
+            instead_of: Some(declined),
+        }));
+    }
+
+    /// The desktop shares this. A start tells that by being done.
+    #[cfg(target_os = "linux")]
+    fn is_shown(&mut self, source: PortalSource, share: Share) {
+        self.shown = Some((source, share));
+        if self.running {
+            self.notes.send(Note::Shows(Shown {
+                source_id: source.id().to_owned(),
+                instead_of: None,
+            }));
+        }
     }
 
     fn wants_video(&self) -> bool {
@@ -382,7 +449,7 @@ impl RealBackend {
             opened_at: now,
             asking: None,
             #[cfg(target_os = "linux")]
-            before: None,
+            shown: None,
             #[cfg(target_os = "linux")]
             back: None,
             stats: (now, farscreen_video::Stats::default()),
@@ -449,9 +516,7 @@ impl RealBackend {
         if runner.wants_video() && runner.unit.is_none() {
             let source = match &runner.input {
                 EngineInput::Desktop { source_id, .. } => {
-                    let target = farscreen_video::sources::resolve(source_id)
-                        .ok_or_else(|| OpenError::Farscreen(convert::not_there(source_id)))?;
-                    Some(PipelineSource::Capture(target))
+                    Some(PipelineSource::Capture(runner.target(source_id)?))
                 }
                 EngineInput::File(_) => (runner.file.as_ref())
                     .and_then(|file| file.opened.as_ref()?.frames.clone())
@@ -498,6 +563,8 @@ impl RealBackend {
             (Out::Packets { .. }, EngineInput::Desktop { source_id, .. }) => Some(ShareKey {
                 source: source_id.clone(),
                 encoder,
+                #[cfg(target_os = "linux")]
+                back: runner.back,
             }),
             _ => None,
         };
@@ -511,12 +578,28 @@ impl RealBackend {
         let target = Target::new(id, out);
         target.paused.store(paused, Ordering::Relaxed);
         if let Some(key) = &share {
-            let equal = (self.units.iter_mut()).find(|(_, unit)| unit.share.as_ref() == Some(key));
+            // While the desktop asks again, a unit repeats a picture that a new member shall not get.
+            #[cfg(target_os = "linux")]
+            let old = |unit: &Unit| {
+                PortalSource::of(&key.source).is_some() && unit.delivered && unit.shared.is_none()
+            };
+            #[cfg(windows)]
+            let old = |_: &Unit| false;
+            let equal = (self.units.iter_mut())
+                .filter(|(_, unit)| unit.share.as_ref().is_some_and(|other| key.fits(other)))
+                .filter(|(_, unit)| !old(unit))
+                .max_by_key(|(id, _)| **id);
             if let Some((unit_id, unit)) = equal {
                 unit.add(target);
                 unit.follow_pauses();
                 unit.pipeline.request_key_frame();
                 runner.unit = Some(*unit_id);
+                #[cfg(target_os = "linux")]
+                if let Some((share, source)) =
+                    unit.shared.clone().zip(PortalSource::of(&key.source))
+                {
+                    runner.is_shown(source, share);
+                }
                 return Ok(());
             }
         }
@@ -533,6 +616,8 @@ impl RealBackend {
             size: None,
             delivered: false,
             paused: false,
+            #[cfg(target_os = "linux")]
+            shared: None,
         };
         unit.follow_pauses();
         self.units.insert(unit_id, unit);
@@ -688,11 +773,15 @@ impl RealBackend {
         if let Some(input) = input
             && input != runner.input
         {
+            #[cfg(target_os = "linux")]
+            if !matches!(&input, EngineInput::Desktop { source_id, .. } if runner.shows(source_id))
+            {
+                runner.back = None;
+            }
             match &input {
                 EngineInput::Desktop { source_id, .. } => {
                     // Going on with the old source would show what the user switched away from.
-                    let target = farscreen_video::sources::resolve(source_id)
-                        .ok_or_else(|| OpenError::Farscreen(convert::not_there(source_id)))?;
+                    let target = runner.target(source_id)?;
                     new_source = Some(PipelineSource::Capture(target));
                     regroup |= shared;
                 }
@@ -703,7 +792,9 @@ impl RealBackend {
                 }
             }
             #[cfg(target_os = "linux")]
-            runner.remember();
+            if !asks(&input) {
+                runner.shown = None;
+            }
             runner.input = input;
             // A player of the file before stops here.
             runner.file = None;
@@ -723,8 +814,12 @@ impl RealBackend {
             }
             runner.sound_ok = false;
         }
-        let unit = runner.unit.and_then(|unit| self.units.get(&unit));
+        let unit = runner.unit.and_then(|unit| self.units.get_mut(&unit));
         if let (Some(source), Some(unit), false) = (new_source, unit, regroup) {
+            #[cfg(target_os = "linux")]
+            {
+                unit.shared = None;
+            }
             unit.pipeline.set_source(Some(source));
         }
         if regroup || !runner.wants_video() {
@@ -796,13 +891,11 @@ impl RealBackend {
         let Some(target) = farscreen_video::sources::resolve(new) else {
             return;
         };
-        for runner in self.runners.values_mut().filter(|r| r.shows(new)) {
-            runner.remember();
-        }
         let shows = |id: &Id| self.runners.get(id).is_some_and(|r| r.shows(new));
-        for unit in self.units.values() {
+        for unit in self.units.values_mut() {
             if unit.members.iter().any(shows) {
                 let source = PipelineSource::Capture(target);
+                unit.shared = None;
                 unit.pipeline.set_source(Some(source));
             }
         }
@@ -812,11 +905,6 @@ impl RealBackend {
     /// take up "something new" as what was chosen last.
     fn shown_as<'a>(&self, source: &'a str) -> &'a str {
         let new = PortalSource::of(source) == Some(PortalSource::New);
-        #[cfg(target_os = "linux")]
-        if let Some(back) = (self.runners.values().filter(|r| r.shows(source))).find_map(|r| r.back)
-        {
-            return back.id();
-        }
         if new && !self.runners.values().any(|r| r.shows(source)) {
             return PortalSource::Chosen.id();
         }
@@ -897,7 +985,9 @@ impl RealBackend {
         let refused = unit.pipeline.capture_failure();
         let members = unit.members.clone();
         #[cfg(target_os = "linux")]
-        if matches!(refused, Some(farscreen_video::VideoError::Refused)) && self.go_back(unit_id) {
+        if let Some(farscreen_video::VideoError::Refused) = refused
+            && self.go_back(unit_id, || convert::share_ended(refused.as_ref()))
+        {
             return;
         }
         if let Some(err) = &refused {
@@ -912,27 +1002,67 @@ impl RealBackend {
         }
     }
 
-    /// Nobody chose anything else, so the pipeline shows again what it did before. For that the
-    /// desktop does not ask. False for one that only started.
+    /// The desktop shares what the pipeline wants.
     #[cfg(target_os = "linux")]
-    fn go_back(&mut self, unit_id: UnitId) -> bool {
-        let Some(unit) = self.units.get(&unit_id) else {
-            return false;
+    pub(crate) fn unit_shares(&mut self, unit_id: UnitId, choice: Choice, share: Share) {
+        let Some(unit) = self.units.get_mut(&unit_id) else {
+            return;
         };
-        let mut before = None;
+        let source = match choice {
+            Choice::Last => PortalSource::Chosen,
+            Choice::New => PortalSource::New,
+            Choice::Virtual => PortalSource::Virtual,
+        };
+        let mut wanted = false;
         for id in &unit.members {
             if let Some(runner) = self.runners.get_mut(id) {
-                before = runner.before.take().or(before);
-                runner.back = before;
-                runner.asking = None;
+                wanted |= runner.shows(source.id());
+                runner.is_shown(source, share.clone());
             }
         }
-        let Some(target) = before.and_then(|b| farscreen_video::sources::resolve(b.id())) else {
+        // Something else may be wanted by now.
+        unit.shared = wanted.then_some(share);
+    }
+
+    /// Nobody chose anything else, so the pipelines show again what they did before, each its own. For that
+    /// the desktop does not ask. One that has only started ends with `error`. False when all have.
+    #[cfg(target_os = "linux")]
+    fn go_back(&mut self, unit_id: UnitId, error: impl Fn() -> FarscreenError) -> bool {
+        let Some(unit) = self.units.get_mut(&unit_id) else {
+            return false;
+        };
+        let members: Vec<_> = (unit.members.iter())
+            .map(|id| (*id, self.runners.get(id).and_then(Runner::earlier)))
+            .collect();
+        let Some(first) = members.iter().find_map(|(_, earlier)| *earlier) else {
             return false;
         };
         tracing::info!("nothing else was chosen: the pipeline shows what it did before");
-        let source = PipelineSource::Capture(target);
+        unit.shared = None;
+        if let Some(share) = &mut unit.share {
+            share.source = first.source.id().to_owned();
+            share.back = Some(first.share);
+        }
+        let source = PipelineSource::Capture(CaptureTarget::Shared(first.share));
         unit.pipeline.set_source(Some(source));
+        for (id, earlier) in members {
+            // The others in here showed something else, or nothing yet.
+            if earlier != Some(first) {
+                self.detach(id);
+            }
+            let Some(earlier) = earlier else {
+                self.fail(id, error());
+                continue;
+            };
+            if let Some(runner) = self.runners.get_mut(&id) {
+                runner.go_back(earlier);
+            }
+            if earlier != first
+                && let Err(err) = self.build(id)
+            {
+                self.fail(id, err.into());
+            }
+        }
         true
     }
 
@@ -1111,7 +1241,7 @@ impl Backend for RealBackend {
             #[cfg(target_os = "linux")]
             let unit_id = runner.unit;
             #[cfg(target_os = "linux")]
-            if unanswered && unit_id.is_some_and(|unit| self.go_back(unit)) {
+            if unanswered && unit_id.is_some_and(|unit| self.go_back(unit, convert::unanswered)) {
                 continue;
             }
             if unanswered {

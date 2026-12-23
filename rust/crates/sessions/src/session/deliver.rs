@@ -92,8 +92,14 @@ impl Session {
         let attempts = {
             let mut st = self.st.borrow_mut();
             st.ever_active = true;
-            // Unless the user has wished for something else meanwhile.
-            st.wish_shown |= !st.apply;
+            let plan = st.delivery.as_ref().and_then(|d| d.kind.plan());
+            st.only_sound = plan.is_some_and(|p| p.video.is_none());
+            // Unless the user has wished for something else meanwhile, or has yet to answer the
+            // desktop.
+            if !st.apply && !st.asked {
+                st.wish_shown = true;
+                st.before = None;
+            }
             if st.attempts > 0 {
                 st.timers.healthy = Some(Instant::now() + self.svc.timeouts.healthy);
             }
@@ -237,6 +243,8 @@ impl Session {
                 audio: Some(plan.audio),
             };
             let mut stream = false;
+            let mut asked =
+                (current.source_id() != plan.source_id()).then_some(plan.portal().is_some());
             match &mut d.kind {
                 Kind::Stream { lease, plan: p, .. } => {
                     // A stream for a file belongs to its receiver alone, others may be shared:
@@ -246,6 +254,8 @@ impl Session {
                     }
                     *p = plan.clone();
                     stream = true;
+                    // Another receiver may have switched it before, and the answer may be there.
+                    asked = Some(lease.asked());
                 }
                 Kind::Mirror {
                     pipeline,
@@ -271,7 +281,11 @@ impl Session {
                 Kind::Url { .. } => return Ok(false),
             }
             d.media = media;
-            (d.id, stream && force_reload)
+            let id = d.id;
+            if let Some(asked) = asked {
+                st.asked = asked;
+            }
+            (id, stream && force_reload)
         };
         if media.is_some() {
             self.start_player(id);

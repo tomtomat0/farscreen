@@ -2,6 +2,7 @@
 
 use super::bus::{Calls, Options, PORTAL_PATH, answer, calls, emit_closed, request_path};
 use super::*;
+use crate::input::linux::caps::CapsLock;
 use crate::input::linux::portal::{PortalSink, PortalTiming};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -28,6 +29,7 @@ struct Layouts {
     /// Those that were used last, as GNOME last wrote them down.
     used: Sources,
     per_window: bool,
+    options: Vec<&'static str>,
     hangs: bool,
 }
 
@@ -47,6 +49,10 @@ impl Settings {
             ("sources".to_owned(), Value::from(layouts.sources.clone())),
             ("mru-sources".to_owned(), Value::from(layouts.used.clone())),
             ("per-window".to_owned(), Value::from(layouts.per_window)),
+            (
+                "xkb-options".to_owned(),
+                Value::from(layouts.options.clone()),
+            ),
         ]);
         HashMap::from([("org.gnome.desktop.input-sources".to_owned(), sources)])
     }
@@ -276,6 +282,21 @@ impl Setup {
         self.folder.path().join("input-portal.token")
     }
 
+    fn lights(&self) -> PathBuf {
+        self.folder.path().join("leds")
+    }
+
+    fn kxkbrc(&self) -> PathBuf {
+        self.folder.path().join("kxkbrc")
+    }
+
+    /// Somebody presses Caps Lock at the computer.
+    fn caps_lock(&self, on: bool) {
+        let light = self.lights().join("input3::capslock");
+        std::fs::create_dir_all(&light).unwrap();
+        std::fs::write(light.join("brightness"), if on { "1\n" } else { "0\n" }).unwrap();
+    }
+
     /// Remote input that sends to this desktop, as the service has it.
     fn input(&self) -> (Rc<Input>, farscreen_core::BaseDeps) {
         let timing = PortalTiming {
@@ -283,6 +304,7 @@ impl Setup {
             retry: Duration::from_millis(300),
             locked: Duration::from_millis(100),
             lock: Duration::from_millis(300),
+            focus: Duration::from_millis(50),
             ..PortalTiming::default()
         };
         self.input_with(timing)
@@ -290,7 +312,12 @@ impl Setup {
 
     fn input_with(&self, timing: PortalTiming) -> (Rc<Input>, farscreen_core::BaseDeps) {
         let (session, system) = (self.bus.bus(), self.bus.bus());
-        let sink = PortalSink::new(session, system, Some(self.token()), self.gnome, timing);
+        let caps_lock = CapsLock {
+            lights: self.lights(),
+            options: vec![self.kxkbrc()],
+        };
+        let (token, caps_lock) = (Some(self.token()), Some(caps_lock));
+        let sink = PortalSink::new(session, system, token, self.gnome, caps_lock, timing);
         let (deps, _store, _clock) = fake_deps();
         let timing = quick(10_000, 10_000, 100.0);
         let input = Input::new(Arc::new(sink), timing, deps.notices.clone());
@@ -481,6 +508,118 @@ async fn characters_that_gnome_cannot_type_are_left_out_and_named() {
     drop(input.close());
 }
 
+/// The user reads it each time, also when the last one has just gone.
+#[tokio::test(flavor = "local")]
+async fn the_same_character_is_named_again_when_it_is_lost_again() {
+    let mut s = Setup::new(Some(0)).await;
+    s.gnome(&["us"]).await;
+    let (input, deps) = s.input();
+    let mut last = 0;
+    for _ in 0..2 {
+        type_and_expect(&s, &input, "aé", &["61"]).await;
+        until("the notice", || deps.notices.list().len() == 1).await;
+        // Its time is counted from the last one that was lost.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        type_and_expect(&s, &input, "aé", &["61"]).await;
+        let at = || deps.notices.list().first().map_or(0, |n| n.at);
+        until("a newer notice", || at() > last).await;
+        last = at();
+        deps.notices.dismiss(&deps.notices.list()[0].id);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    drop(input.close());
+}
+
+/// GNOME applies Caps Lock to what it types for others.
+#[tokio::test(flavor = "local")]
+async fn caps_lock_at_the_computer_does_not_turn_the_letters_around() {
+    let text = "Aä1!ß\n";
+    {
+        // KDE, which does not say which layout it has.
+        let s = Setup::new(Some(0)).await;
+        s.caps_lock(true);
+        let (input, deps) = s.input();
+        type_and_expect(&s, &input, text, &["61", "c4", "31", "21", "ff0d"]).await;
+        until("the notice", || deps.notices.list().len() == 1).await;
+        assert!(deps.notices.list()[0].text.ends_with("computer: ß"));
+        drop(input.close());
+    }
+    let mut s = Setup::new(Some(0)).await;
+    s.caps_lock(true);
+    let layouts = s.gnome(&["de"]).await;
+    let (input, deps) = s.input();
+    let said = |text: &str| deps.notices.list().iter().any(|n| n.text.ends_with(text));
+    type_and_expect(&s, &input, text, &["61", "c4", "31", "21", "ff0d"]).await;
+    until("the notice", || said("Caps Lock is on at this computer: ß")).await;
+    // The small one is on a key with AltGr, the capital one needs Shift as well.
+    layouts.lock().unwrap().sources = vec![("xkb", "pl")];
+    type_and_expect(&s, &input, "Łłé.", &["1b3", "2e"]).await;
+    until("the other notice", || {
+        said("Caps Lock is on at this computer: ł")
+    })
+    .await;
+    until("the third notice", || said("layout of this computer: é")).await;
+    // The capital letters of these two would arrive as an i and an s.
+    layouts.lock().unwrap().sources = vec![("xkb", "us")];
+    type_and_expect(&s, &input, "ıſi.", &["49", "2e"]).await;
+    until("the fourth notice", || said("layout of this computer: ı ſ")).await;
+    layouts.lock().unwrap().sources = vec![("xkb", "pl")];
+    s.caps_lock(false);
+    type_and_expect(&s, &input, "Lł.", &["4c", "1b3", "2e"]).await;
+    drop(input.close());
+}
+
+/// The user has set that the light shows the second keyboard layout.
+#[tokio::test(flavor = "local")]
+async fn a_light_that_tells_the_layout_turns_nothing_around() {
+    let kde = Setup::new(Some(0)).await;
+    std::fs::write(kde.kxkbrc(), "[Layout]\nOptions=grp_led:caps\n").unwrap();
+    let mut gnome = Setup::new(Some(0)).await;
+    let layouts = gnome.gnome(&["us", "de"]).await;
+    {
+        let mut layouts = layouts.lock().unwrap();
+        layouts.options = vec!["grp_led:caps"];
+        layouts.used = vec![("xkb", "de"), ("xkb", "us")];
+    }
+    for s in [kde, gnome] {
+        s.caps_lock(true);
+        let (input, deps) = s.input();
+        type_and_expect(&s, &input, "Abß.", &["41", "62", "df", "2e"]).await;
+        assert!(deps.notices.list().is_empty());
+        drop(input.close());
+    }
+}
+
+/// GNOME writes down which layout is active only when the user switches.
+#[tokio::test(flavor = "local")]
+async fn a_character_that_could_become_another_one_is_not_typed() {
+    let mut s = Setup::new(Some(0)).await;
+    let layouts = s.gnome(&["pl", "us+intl"]).await;
+    let (input, deps) = s.input();
+    let said = |start: &str, end: &str| {
+        let notices = deps.notices.list();
+        let is_it = |text: &str| text.starts_with(start) && text.ends_with(end);
+        notices.iter().any(|n| is_it(&n.text))
+    };
+    let expect = async |text, keys: &[&str]| type_and_expect(&s, &input, text, keys).await;
+    // With us+intl, GNOME types a 6 for the first one and nothing for the last.
+    expect("^@Ał.", &["40", "41", "1b3", "2e"]).await;
+    until("the first", || said("Not typed", "helps): ^")).await;
+    until("the second", || said("Perhaps not typed", "helps): ł")).await;
+    let set = |used: &[&'static str]| {
+        layouts.lock().unwrap().used = used.iter().map(|name| ("xkb", *name)).collect();
+    };
+    // From before one of the layouts was there.
+    set(&["pl", "de"]);
+    expect("^.", &["2e"]).await;
+    set(&["pl", "us+intl"]);
+    expect("^ł.", &["5e", "1b3", "2e"]).await;
+    set(&["us+intl", "de", "pl"]);
+    expect("^é.", &["e9", "2e"]).await;
+    until("the third", || said("Not typed", "of this computer: ^")).await;
+    drop(input.close());
+}
+
 #[tokio::test(flavor = "local")]
 async fn the_layout_is_one_that_the_user_still_has() {
     let mut s = Setup::new(Some(0)).await;
@@ -503,7 +642,9 @@ async fn the_layout_is_one_that_the_user_still_has() {
             &[y, "e4"],
         ),
         ("yä", vec![us], vec![japanese, us], false, &[y]),
-        // Each window has its own, so nobody knows.
+        // Added since the last switch, so nobody knows. GNOME types it or nothing.
+        ("yä", both.clone(), vec![us], false, &[y, "e4"]),
+        // Each window has its own.
         ("yä", both, vec![us, de], true, &[y, "e4"]),
         ("yä", vec![us], vec![us], true, &[y]),
     ] {
@@ -511,13 +652,25 @@ async fn the_layout_is_one_that_the_user_still_has() {
             sources,
             used,
             per_window,
+            options: Vec::new(),
             hangs: false,
         };
         type_and_expect(&s, &input, text, keys).await;
         // The next one asks anew, and what should not come would come before it.
         type_and_expect(&s, &input, "y", &[y]).await;
     }
-    assert_eq!(deps.notices.list().len(), 1);
+    let notices = deps.notices.list();
+    let mut said: Vec<_> = notices.iter().map(|n| n.text.as_str()).collect();
+    said.sort_unstable();
+    assert_eq!(
+        said,
+        [
+            "Not typed, because GNOME cannot type it with the keyboard layout of this computer: ä",
+            "Perhaps not typed, because Farscreen cannot see which keyboard layout is active \
+             (switching it once usually helps): ä",
+            "Perhaps not typed, because Farscreen cannot see which keyboard layout is active: ä",
+        ]
+    );
     drop(input.close());
 }
 
@@ -584,6 +737,57 @@ async fn taps_from_while_the_question_was_open_are_not_carried_out_later() {
     input.handle(&key(RemoteKey::Escape));
     until("the key", || s.sent().len() == 2).await;
     assert_eq!(s.sent(), ["key ff1b 1", "key ff1b 0"]);
+    drop(input.close());
+}
+
+/// The user had to walk to the computer first.
+#[tokio::test(flavor = "local")]
+async fn the_text_that_opened_the_question_is_typed_and_the_loss_of_others_is_told() {
+    let late = |deps: &farscreen_core::BaseDeps| {
+        let notices = deps.notices.list();
+        notices
+            .iter()
+            .any(|n| n.text.contains("Send what is missing"))
+    };
+    let type_ = |input: &Input, text: &str| {
+        input.handle(&Command::InputText { text: text.into() });
+    };
+    let timing = PortalTiming {
+        fresh: Duration::ZERO,
+        focus: Duration::from_millis(50),
+        ..PortalTiming::default()
+    };
+    // In two parts. The clicks after it are too old by then.
+    let s = Setup::new(Some(0)).await;
+    let (input, deps) = s.input_with(timing);
+    type_(&input, "a");
+    type_(&input, "b");
+    for _ in 0..90 {
+        input.handle(&button(PointerAction::Click));
+    }
+    until("the text", || s.sent().len() == 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(s.sent(), pressed(&["61", "62"]));
+    assert!(!late(&deps));
+    drop(input.close());
+
+    // The click may have been into the field for the text.
+    let s = Setup::new(Some(0)).await;
+    let (input, deps) = s.input_with(timing);
+    input.handle(&button(PointerAction::Click));
+    type_(&input, "a");
+    until("the notice", || late(&deps)).await;
+    assert!(s.sent().is_empty());
+    drop(input.close());
+
+    let s = Setup::new(Some(0)).await;
+    let (input, deps) = s.input_with(PortalTiming {
+        fresh_text: Duration::ZERO,
+        ..timing
+    });
+    type_(&input, "a");
+    until("the notice", || late(&deps)).await;
+    type_and_expect(&s, &input, "b", &["62"]).await;
     drop(input.close());
 }
 

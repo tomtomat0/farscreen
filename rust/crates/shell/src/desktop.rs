@@ -211,27 +211,16 @@ async fn start_all(
         }
     };
     tasks.spawn(notes::run(shell.clone(), bus.clone(), icon, note));
-    if let Some(bus) = bus.clone() {
-        tasks.spawn(session::run(shell.clone(), bus.clone()));
-        tasks.spawn(async move {
-            // Portals show and remember this name. It fails with older portals and without an
-            // installed desktop file; then they find a name of their own.
-            if let Ok(id) = ashpd::AppID::try_from(APP_ID) {
-                let named = ashpd::register_host_app_with_connection(bus.clone(), id);
-                if let Ok(Err(e)) = timeout(START_LIMIT, named).await {
-                    tracing::debug!(%e, "the portal did not take the name of the program");
-                }
-            }
-            let dark = appearance::run(shell.clone(), bus.clone());
-            match shortcuts {
-                Some(known) => {
-                    tokio::join!(dark, shortcuts::run(shell, Some(bus), known, wanted));
-                }
-                None => dark.await,
-            }
+    if let Some(known) = shortcuts {
+        let link = bus.clone().and_then(|bus| {
+            let address = zbus::Address::session().ok()?;
+            Some(shortcuts::Link { bus, address })
         });
-    } else if let Some(known) = shortcuts {
-        tasks.spawn(shortcuts::run(shell, None, known, wanted));
+        tasks.spawn(shortcuts::run(shell.clone(), link, known, wanted));
+    }
+    if let Some(bus) = bus {
+        tasks.spawn(session::run(shell.clone(), bus.clone()));
+        tasks.spawn(appearance::run(shell, bus));
     }
 }
 

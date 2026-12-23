@@ -5,6 +5,9 @@
 //! same answer. When nobody wants its pictures any more, the session stays for a few seconds, so
 //! that a pipeline that starts over after a failure does not ask the user again.
 //!
+//! While the desktop asks what to show instead, a pipeline holds its [`Share`], so that the session is
+//! still there when the user does not choose anything else.
+//!
 //! The dialog belongs to a wish of the user, see [`crate::portal::may_ask`]. A start without one, for
 //! a receiver that was away for example, takes up what was shared before or fails.
 
@@ -28,7 +31,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
-use super::pipewire::{Copier, Stream, Taken, check_installed, lost};
+use super::pipewire::{Copier, Stream, Taken, Unfinished, check_installed, lost};
 use super::{Board, Grabber};
 use crate::capture::next_id;
 use crate::clock::Timestamp;
@@ -124,14 +127,24 @@ pub(crate) fn forget_wishes() {
 }
 
 struct Entry {
+    id: u64,
     choice: Choice,
     cast: Arc<Cast>,
     users: usize,
+    /// How many may come back to it.
+    shares: usize,
     /// Since when there are none.
     idle: Option<Instant>,
 }
 
 impl Entry {
+    fn join(&mut self) -> (Arc<Board>, Portal) {
+        self.users += 1;
+        self.idle = None;
+        let cast = Arc::clone(&self.cast);
+        (Arc::clone(&cast.board), Portal { cast })
+    }
+
     fn is_outdated(&self) -> bool {
         self.cast.board.outdated.load(Ordering::Acquire)
     }
@@ -157,12 +170,15 @@ impl Cast {
         }
     }
 
-    /// How long the session may still go on; None while somebody wants it.
+    /// How long the session may still go on; None while somebody wants it or may come back.
     fn rest(self: &Arc<Self>) -> Option<Duration> {
         let mut casts = CASTS.lock();
         let Some(index) = casts.iter().position(|e| Arc::ptr_eq(&e.cast, self)) else {
             return Some(Duration::ZERO);
         };
+        if casts[index].shares > 0 {
+            return None;
+        }
         let rest = KEEP.saturating_sub(casts[index].idle?.elapsed());
         if rest.is_zero() {
             // Under the lock, so that nobody can take it up again.
@@ -185,11 +201,7 @@ pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
             .position(|entry| entry.is_usable(Choice::New) && !entry.cast.board.is_asking());
     }
     if let Some(index) = found {
-        let entry = &mut casts[index];
-        entry.users += 1;
-        entry.idle = None;
-        let cast = Arc::clone(&entry.cast);
-        return Ok((Arc::clone(&cast.board), Portal { cast }));
+        return Ok(casts[index].join());
     }
     let board = Arc::new(Board::default());
     board.asking.store(true, Ordering::Release);
@@ -222,12 +234,26 @@ pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
     // One that has ended is of no use to anybody new.
     casts.retain(|entry| entry.choice != choice || entry.is_outdated());
     casts.push(Entry {
+        id: next_id(),
         choice,
         cast: Arc::clone(&cast),
         users: 1,
+        shares: 0,
         idle: None,
     });
     Ok((board, Portal { cast }))
+}
+
+/// Goes on with a session, also when something else was chosen since. If it has ended, this is like any
+/// start that the user did not ask for.
+pub(super) fn go_on(id: ShareId) -> Result<(Arc<Board>, Portal)> {
+    let mut casts = CASTS.lock();
+    let open = |entry: &&mut Entry| entry.id == id.0 && !entry.cast.board.is_closed();
+    if let Some(entry) = casts.iter_mut().find(open) {
+        return Ok(entry.join());
+    }
+    drop(casts);
+    start(id.choice())
 }
 
 /// Whoever starts from now on gets a session of its own, with a dialog, and one that a stopped pipeline left
@@ -240,7 +266,7 @@ pub(crate) fn let_go(choice: Choice) {
         if entry.choice != choice {
             return true;
         }
-        let used = entry.users > 0;
+        let used = entry.users > 0 || entry.shares > 0;
         entry.cast.board.outdated.store(true, Ordering::Release);
         if !used {
             entry.cast.wake.notify_one();
@@ -258,6 +284,79 @@ impl Grabber for Portal {
     fn set_step(&self, _: Duration) {
         self.cast.wake.notify_one();
     }
+
+    fn share(&self) -> Option<Share> {
+        let mut casts = CASTS.lock();
+        let mut casts = casts.iter_mut();
+        let entry = casts.find(|e| Arc::ptr_eq(&e.cast, &self.cast))?;
+        entry.shares += 1;
+        Some(Share {
+            cast: Arc::clone(&self.cast),
+            id: ShareId(entry.id, entry.choice),
+        })
+    }
+}
+
+/// One session with the portal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShareId(u64, Choice);
+
+impl ShareId {
+    /// What stands for it later on: what was new is what was chosen last then.
+    pub(crate) fn choice(self) -> Choice {
+        match self.1 {
+            Choice::New => Choice::Last,
+            choice => choice,
+        }
+    }
+}
+
+/// Keeps what the desktop shares, for a pipeline that may come back to it. Costs next to nothing
+/// meanwhile.
+pub struct Share {
+    cast: Arc<Cast>,
+    id: ShareId,
+}
+
+impl Share {
+    pub fn id(&self) -> ShareId {
+        self.id
+    }
+}
+
+impl std::fmt::Debug for Share {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.id.fmt(f)
+    }
+}
+
+impl Clone for Share {
+    fn clone(&self) -> Self {
+        let mut casts = CASTS.lock();
+        if let Some(entry) = casts.iter_mut().find(|e| e.id == self.id.0) {
+            entry.shares += 1;
+        }
+        Self {
+            cast: Arc::clone(&self.cast),
+            id: self.id,
+        }
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut casts = CASTS.lock();
+        // It may have ended.
+        let Some(index) = casts.iter().position(|e| e.id == self.id.0) else {
+            return;
+        };
+        casts[index].shares -= 1;
+        if casts[index].users == 0 && casts[index].shares == 0 && casts[index].is_outdated() {
+            self.cast.stop.store(true, Ordering::Release);
+            casts.remove(index);
+        }
+        self.cast.wake.notify_one();
+    }
 }
 
 impl Drop for Portal {
@@ -271,9 +370,10 @@ impl Drop for Portal {
             return;
         }
         casts[index].idle = Some(Instant::now());
+        let left = casts[index].is_outdated() && casts[index].shares == 0;
         let board = &self.cast.board;
         *board.step.lock() = IDLE_STEP;
-        if board.is_asking() || board.is_closed() || board.outdated.load(Ordering::Acquire) {
+        if board.is_asking() || board.is_closed() || left {
             // An open dialog goes away with those who wanted the answer, and nobody comes back to
             // what was replaced.
             self.cast.stop.store(true, Ordering::Release);
@@ -416,6 +516,8 @@ async fn show(
     let mut due = Timestamp::now();
     let mut waiting = None;
     let mut size = None;
+    // Used only while there is nothing better.
+    let mut unfinished: Option<Unfinished> = None;
     let mut late = Some(Instant::now() + LATE);
     loop {
         if size.is_none() && late.is_some_and(|late| Instant::now() > late) {
@@ -436,6 +538,11 @@ async fn show(
             {
                 Some(Taken::Picture(picture)) => {
                     waiting = None;
+                    // Something may be drawn in the unfinished one, while the portal says of an empty one
+                    // that it is good, see there.
+                    if unfinished.is_some() && !picture.is_empty() {
+                        unfinished = None;
+                    }
                     if size.replace(picture.size) != Some(picture.size) {
                         tracing::debug!(size = ?picture.size, "the size of the source");
                     }
@@ -450,9 +557,26 @@ async fn show(
                     waiting = None;
                     continue;
                 }
+                Some(Taken::Damaged) => {
+                    let sample = waiting.take();
+                    // Holding more than one could leave the desktop without buffers.
+                    if size.is_none() && unfinished.as_ref().is_none_or(Unfinished::is_empty) {
+                        unfinished = sample.as_ref().and_then(Unfinished::of);
+                    }
+                    continue;
+                }
                 Some(Taken::Unreadable(err)) => return Err(err),
                 None => {}
             }
+        }
+        if let Some(held) = &mut unfinished
+            && Instant::now() >= held.next
+            && let Some(picture) = held.look(&copier, stream.turn())
+        {
+            tracing::info!("no good picture has come, so one that was marked as damaged is used");
+            unfinished = None;
+            size = Some(picture.size);
+            cast.board.show(picture);
         }
         if let Some(why) = stream.end() {
             // A closed window ends its stream, and the desktop need not say anything else.
@@ -463,8 +587,9 @@ async fn show(
             return Err(why_gone(lost).await);
         }
         let next = (due > now).then(|| due.since(now));
-        let first = late.filter(|_| size.is_none());
-        let first = first.map(|late| late.saturating_duration_since(Instant::now()));
+        let first = late.filter(|_| size.is_none()).into_iter();
+        let first = first.chain(unfinished.as_ref().map(|held| held.next));
+        let first = first.map(|at| at.saturating_duration_since(Instant::now()));
         let next = rest.into_iter().chain(next).chain(first).min();
         tokio::select! {
             biased;

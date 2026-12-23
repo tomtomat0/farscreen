@@ -29,7 +29,7 @@ pub(super) fn keep_only(ids: &HashSet<&str>) {
 /// The real grabber.
 pub fn grab(source: &SourceInfo) -> Option<Bytes> {
     let target = source.target;
-    if let CaptureTarget::Portal(_) = target {
+    if let CaptureTarget::Portal(_) | CaptureTarget::Shared(_) = target {
         return None;
     }
     // Without a compositor a covered window has to draw itself for its picture, which can be seen

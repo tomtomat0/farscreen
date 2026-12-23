@@ -162,7 +162,7 @@ impl VideoEngine {
         }
         // A thumbnail is no reason to open a dialog.
         #[cfg(target_os = "linux")]
-        if let CaptureTarget::Portal(_) = target {
+        if target.choice().is_some() {
             let running = self.running_captures(target).into_iter().next();
             let Some(capture) = running else {
                 return Ok(None);
@@ -272,6 +272,8 @@ mod tests {
                     assert_eq!(source.id, format!("screen:{}", display.id));
                     assert_eq!(target, Some(source.target));
                 }
+                #[cfg(target_os = "linux")]
+                CaptureTarget::Shared(_) => panic!("only the capture knows it"),
             }
         }
         let primary = |s: &SourceInfo| s.display.as_ref().is_some_and(|d| d.primary);

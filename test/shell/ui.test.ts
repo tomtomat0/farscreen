@@ -10,10 +10,11 @@ import { isValidShortcut } from '../../src/main/shell/settings.ts'
 import { DEFAULT_SETTINGS, portalSource } from '../../src/shared/model.ts'
 import type { AppState, CaptureSource, MediaItem, PlaybackStatus, Receiver, Session } from '../../src/shared/model.ts'
 import {
-  acceleratorFrom, addressParts, bluetoothNote, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, firewallCommands,
-  fitFor, formatSize, formatTime, groupReceivers, linuxUpdateHelp, missingNote, playOnDrop, portalNote, positionAt, releasePage, remoteInputHelp, shortcutLabel, showReachable, sourcePhrase, specOf,
+  addressParts, bluetoothNote, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, firewallCommands,
+  fitFor, formatSize, formatTime, groupReceivers, HeldKeys, linuxUpdateHelp, missingNote, playOnDrop, portalNote, positionAt, releasePage, remoteInputHelp, shortcutFrom, shortcutLabel, showReachable, sourcePhrase, specOf,
   targetPhrase,
 } from '../../src/ui/logic.ts'
+import type { KeyPress } from '../../src/ui/logic.ts'
 import { ONLY_SCREENS, portalChoice } from '../../src/shared/sources.ts'
 import { specOf as remoteSpecOf } from '../../src/web/remote/logic.ts'
 
@@ -143,18 +144,64 @@ test('dropped files interrupt only when they should', () => {
   assert.equal(playOnDrop({ ...state, sessions: [] }), false)
 })
 
+const keyPress = (key: string, code: string, mods = ''): KeyPress =>
+  ({ key, code, ctrlKey: mods.includes('c'), altKey: mods.includes('a'), shiftKey: mods.includes('s'), metaKey: mods.includes('m') })
+const accelerator = (e: KeyPress): string | null => {
+  const result = shortcutFrom(e, 'linux')
+  return result && 'accelerator' in result ? result.accelerator : null
+}
+const problem = (e: KeyPress): string => {
+  const result = shortcutFrom(e, 'linux')
+  assert.ok(result && 'problem' in result, e.key)
+  return result.problem
+}
+
 test('recorded shortcuts are accepted by the store', () => {
-  const press = (key: string, code: string, mods = ''): string | null =>
-    acceleratorFrom({ key, code, ctrlKey: mods.includes('c'), altKey: mods.includes('a'), shiftKey: mods.includes('s'), metaKey: mods.includes('m') })
+  const press = (key: string, code: string, mods = ''): string | null => accelerator(keyPress(key, code, mods))
   assert.equal(press('%', 'Digit5', 'cs'), 'CommandOrControl+Shift+5')
   assert.equal(press('f', 'KeyF', ''), null)
   assert.equal(press('F', 'KeyF', 's'), null)
   assert.equal(press('Control', 'ControlLeft', 'c'), null)
   assert.equal(press('F9', 'F9'), 'F9')
-  for (const a of [press('%', 'Digit5', 'cs'), press('F9', 'F9'), press('ArrowUp', 'ArrowUp', 'ca'), press(' ', 'Space', 'c'), press('+', 'Equal', 'c'), press('k', 'KeyK', 'm')]) {
+  for (const a of [press('%', 'Digit5', 'cs'), press('F9', 'F9'), press('ArrowUp', 'ArrowUp', 'ca'), press(' ', 'Space', 'c'), press('+', 'Equal', 'c'), press('k', 'KeyK', 'm'), press('Backspace', 'Backspace', 'ca'), press('PrintScreen', 'PrintScreen', 'c')]) {
     assert.ok(a && isValidShortcut(a), String(a))
   }
   assert.equal(shortcutLabel('CommandOrControl+Shift+F'), 'Ctrl + Shift + F')
+})
+
+test('the shortcut field says why it does not take a key', () => {
+  for (const [key, code] of [[',', 'Comma'], ['-', 'Minus'], ['=', 'Equal'], ['7', 'Numpad7']]) {
+    assert.match(problem(keyPress(key, code, 'ca')), new RegExp(`^The key ${key} cannot be part`))
+  }
+  for (const key of ['CapsLock', 'Dead', 'Unidentified']) assert.match(problem(keyPress(key, '', 'c')), /^This key cannot/)
+  assert.match(problem(keyPress('f', 'KeyF')), /^Hold Ctrl, Alt or Super as well/)
+  assert.match(problem(keyPress('F', 'KeyF', 's')), /^Hold/)
+  const windows = shortcutFrom(keyPress('f', 'KeyF'), 'win32')
+  assert.ok(windows && 'problem' in windows && /the Windows key/.test(windows.problem))
+  // More keys are to come.
+  for (const key of ['Control', 'Shift', 'Alt', 'AltGraph', 'Meta', 'Super', 'OS']) assert.equal(shortcutFrom(keyPress(key, '', 'c')), null)
+})
+
+test('a shortcut never has fewer keys than were pressed', () => {
+  // As WebKitGTK tells it: nothing in the event of J says that Super is held.
+  for (const [key, code] of [['Super', 'OSLeft'], ['Meta', 'MetaLeft'], ['Meta', 'MetaRight'], ['OS', 'OSRight']]) {
+    const held = new HeldKeys()
+    held.down({ key, code })
+    assert.equal(accelerator(held.with(keyPress('J', 'KeyJ', 's'))), 'Shift+Super+J')
+    assert.equal(accelerator(held.with(keyPress('F9', 'F9', 's'))), 'Shift+Super+F9')
+    held.up({ code })
+    assert.equal(accelerator(held.with(keyPress('F9', 'F9', 's'))), 'Shift+F9')
+    held.down({ key, code })
+    held.clear()
+    assert.equal(accelerator(held.with(keyPress('F9', 'F9', 's'))), 'Shift+F9')
+  }
+  const held = new HeldKeys()
+  held.down({ key: 'AltGraph', code: 'AltRight' })
+  assert.match(problem(held.with(keyPress('F9', 'F9'))), /^Alt Gr/)
+  // The right Alt key of an American keyboard is an Alt key.
+  held.clear()
+  held.down({ key: 'Alt', code: 'AltRight' })
+  assert.equal(accelerator(held.with(keyPress('F9', 'F9', 'a'))), 'Alt+F9')
 })
 
 test('the extra screen asks before it disturbs anything that is being sent', () => {

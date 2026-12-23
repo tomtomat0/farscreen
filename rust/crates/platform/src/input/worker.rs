@@ -184,7 +184,7 @@ impl Worker {
         let sent = self.sink.send(&steps);
         if sent < steps.len() {
             tracing::debug!("{SENDER} delivered {sent} of {}", steps.len());
-            // Full means a report is already waiting.
+            // Full means that reports are already waiting.
             let _ = self.blocked.try_send(self.sink.blocked().into());
         }
     }

@@ -17,6 +17,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use parking_lot::MutexGuard;
 
+use super::super::pipewire::tests::{DAMAGED, MARKED};
 use super::*;
 use crate::capture::{Capture, CaptureTarget};
 use crate::device::{Device, adapter_of};
@@ -925,6 +926,22 @@ fn seen(capture: &Capture) -> Option<(Size, [u8; 3])> {
     Some((picture.size, picture.planes.data[..3].try_into().unwrap()))
 }
 
+/// While it lives, pictures arrive marked as damaged.
+struct Marking;
+
+impl Marking {
+    fn begin() -> Self {
+        DAMAGED.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for Marking {
+    fn drop(&mut self) {
+        DAMAGED.store(false, Ordering::Release);
+    }
+}
+
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 
@@ -981,6 +998,59 @@ fn a_first_picture_from_long_ago_does_not_hold_up_the_others() {
         std::thread::sleep(Duration::from_millis(20));
         seen(&capture).is_some_and(|(_, color)| color == [0, 255, 0])
     }));
+}
+
+/// On a screen on which nothing moves, the portal for wlroots may send one picture only, and that one
+/// marked as damaged.
+#[test]
+#[ignore = "needs PipeWire"]
+fn a_damaged_picture_is_shown_until_a_good_one_comes() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let marking = Marking::begin();
+    let capture = open(Choice::Last);
+    // While these come, nothing has settled, and there is nothing in them.
+    assert!(!within(2000, || {
+        source.show(64, 48, [0; 4]);
+        std::thread::sleep(Duration::from_millis(20));
+        capture.latest().is_some()
+    }));
+    assert!(!capture.is_asking());
+    source.show(64, 48, RED);
+    assert!(within(3000, || capture.latest().is_some()));
+    assert_eq!(seen(&capture), Some((Size::new(64, 48), [0, 0, 255])));
+
+    drop(marking);
+    assert!(is_followed(&source, &capture, Size::new(64, 48), GREEN));
+    // From here on something better is there.
+    let _marking = Marking::begin();
+    source.show(64, 48, RED);
+    assert!(!within(1000, || seen(&capture).unwrap().1 != [0, 255, 0]));
+}
+
+/// The same portal takes the news about the damaged picture for the next one, in which there is nothing.
+#[test]
+#[ignore = "needs PipeWire"]
+fn an_empty_picture_is_not_better_than_a_damaged_one() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let marking = Marking::begin();
+    let before = MARKED.load(Ordering::Acquire);
+    let capture = open(Choice::Last);
+    assert!(within(8000, || {
+        source.show(64, 48, RED);
+        std::thread::sleep(Duration::from_millis(20));
+        MARKED.load(Ordering::Acquire) > before
+    }));
+    // Those that are still on their way are marked as well.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(marking);
+    source.show(64, 48, [0; 4]);
+    let red = Some((Size::new(64, 48), [0, 0, 255]));
+    assert!(within(3000, || seen(&capture) == red));
+    assert!(!within(700, || seen(&capture) != red));
 }
 
 #[test]

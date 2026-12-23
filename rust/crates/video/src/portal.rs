@@ -15,6 +15,7 @@ use ashpd::zbus::zvariant::OwnedValue;
 use ashpd::zbus::{self, Connection, Proxy, connection};
 use parking_lot::{Condvar, Mutex};
 
+pub use crate::capture::{Share, ShareId};
 use crate::error::{Context, Result, VideoError, catch};
 
 pub(crate) const PORTAL: &str = "org.freedesktop.portal.Desktop";

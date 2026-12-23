@@ -9,7 +9,7 @@ use farscreen_core::testing::{
 use farscreen_core::{
     AudioParams, Body, ByteStream, DlnaFeatures, EngineCapabilities, EngineInput, HttpReply,
     LiveContainer, LiveFormat, LiveStream, LiveStreamEvent, LiveStreamRequest, LiveStreamService,
-    MediaPacket, Opened, PipelineChange, PipelineEvent, PipelineOutput, VideoParams,
+    MediaPacket, Opened, PipelineChange, PipelineEvent, PipelineOutput, Shown, VideoParams,
 };
 use farscreen_model::{ErrorCode, FarscreenError};
 use farscreen_streams::aac::AacConfig;
@@ -542,6 +542,22 @@ async fn ended_capture_closed_versus_failure_and_stop() {
         &events(&mut c.live)[..],
         [LiveStreamEvent::Ended(None)]
     ));
+}
+
+/// Whoever shows the stream has to name what is in it.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn what_the_desktop_shares_after_its_dialog_is_passed_on() {
+    let env = setup(LiveOptions::default());
+    let mut s = start(&env, MP4).await;
+    events(&mut s.live);
+    let shown = Shown {
+        source_id: "screen:portal".into(),
+        instead_of: Some("screen:portal-virtual".into()),
+    };
+    s.pipeline.events.send(PipelineEvent::Shows(shown.clone()));
+    settle().await;
+    let seen = events(&mut s.live);
+    assert!(matches!(&seen[..], [LiveStreamEvent::Shows(now)] if *now == shown));
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]

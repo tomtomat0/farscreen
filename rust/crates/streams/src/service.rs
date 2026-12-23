@@ -389,13 +389,14 @@ impl Stream {
         }
     }
 
-    /// Passes statistics and player state on.
+    /// Passes statistics, player state and what is shown on.
     fn forward(&self, event: PipelineEvent) {
         match event {
             PipelineEvent::Stats(stats) => drop(self.events.send(LiveStreamEvent::Stats(stats))),
             PipelineEvent::Player(status) => {
                 self.events.send(LiveStreamEvent::Player(status));
             }
+            PipelineEvent::Shows(shown) => drop(self.events.send(LiveStreamEvent::Shows(shown))),
             _ => {}
         }
     }

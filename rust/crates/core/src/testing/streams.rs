@@ -1,8 +1,9 @@
+use super::engine::shown_after;
 use super::{Answers, PipelineCall};
 use crate::{
-    EngineCapabilities, EventSender, Events, Lease, LiveFormat, LiveStream, LiveStreamEvent,
-    LiveStreamRequest, LiveStreamService, LoadRequest, MediaLibrary, Opened, PipelineChange,
-    PlayerAction, PreparedMedia, ReceiverDriver, Result, Task, events,
+    EngineCapabilities, EngineInput, EventSender, Events, Lease, LiveFormat, LiveStream,
+    LiveStreamEvent, LiveStreamRequest, LiveStreamService, LoadRequest, MediaLibrary, Opened,
+    PipelineChange, PlayerAction, PreparedMedia, ReceiverDriver, Result, Task, events,
 };
 use farscreen_model::{
     ErrorCode, FarscreenError, MediaItem, MediaQueueState, PlaybackStatus, Receiver, RepeatMode,
@@ -51,6 +52,8 @@ impl LiveStreamService for FakeLive {
                 id: format!("stream-{}", me.streams.borrow().len() + 1),
                 mime: RefCell::new("video/mp4".into()),
                 has_video: Cell::new(request.video.is_some()),
+                input: RefCell::new(request.input.clone()),
+                asks: Cell::new(false),
                 request,
                 calls: RefCell::default(),
                 urls: Cell::new(0),
@@ -78,6 +81,10 @@ pub struct FakeStream {
     pub urls: Cell<u32>,
     /// Stopped, or its last handle was dropped.
     pub stopped: Cell<bool>,
+    /// As started, then as changed by updates.
+    pub input: RefCell<EngineInput>,
+    /// As in `FakePipeline`.
+    pub asks: Cell<bool>,
     pub events: EventSender<LiveStreamEvent>,
 }
 
@@ -110,6 +117,12 @@ impl LiveStream for StreamHandle {
     fn update(&self, change: PipelineChange) {
         if let Some(video) = &change.video {
             self.0.has_video.set(video.is_some());
+        }
+        if let Some(input) = &change.input {
+            let old = self.0.input.replace(input.clone());
+            if let Some(shown) = shown_after(&old, input).filter(|_| !self.0.asks.get()) {
+                self.0.events.send(LiveStreamEvent::Shows(shown));
+            }
         }
         self.record(PipelineCall::Update(change));
     }

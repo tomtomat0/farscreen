@@ -3,7 +3,7 @@ import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useId, useRef, useState } from 'preact/hooks'
 import { portalSource } from '../shared/model.ts'
 import type { Settings, UpdateInfo } from '../shared/model.ts'
-import { acceleratorFrom, lastChecked, linuxUpdateHelp, releasePage, REPO_URL, shortcutLabel, showReachable } from './logic.ts'
+import { HeldKeys, lastChecked, linuxUpdateHelp, releasePage, REPO_URL, shortcutFrom, shortcutLabel, showReachable } from './logic.ts'
 import { CopyText, FirewallCommands, FirewallUnread, HelpLink, Icon, IconButton, Mark, receiverIcon, Slider, Switch, useApp } from './parts.tsx'
 import type { IconName } from './parts.tsx'
 import { Notices } from './panel.tsx'
@@ -136,25 +136,38 @@ function Shortcut({ setting, name, help }: { setting: 'panelShortcut' | 'stopSho
   const { state } = useApp()
   const update = useUpdate()
   const [recording, setRecording] = useState(false)
+  const [problem, setProblem] = useState<string | null>(null)
+  const held = useRef(new HeldKeys())
+  const id = useId()
+  const record = (on: boolean): void => {
+    held.current.clear()
+    setProblem(null)
+    setRecording(on)
+  }
   const value = state.settings[setting]
   const shown = value ? shortcutLabel(value, state.platform) : ''
   return (
-    <Row name={name} help={help}>
+    <Row name={name} help={<span role="status">{problem ?? help}</span>} helpId={id}>
       <div class="field-row">
         <button
-          type="button" class={recording ? 'button recording' : 'button'} aria-label={`${name}: ${shown || 'none'}. Press to change`}
-          onClick={() => setRecording(true)} onBlur={() => setRecording(false)}
+          type="button" aria-describedby={id} class={recording ? 'button recording' : 'button'} aria-label={`${name}: ${shown || 'none'}. Press to change`}
+          onClick={() => record(true)} onBlur={() => record(false)} onKeyUp={e => held.current.up(e)}
           onKeyDown={e => {
             if (!recording || e.key === 'Tab') return
             e.preventDefault()
             if (e.key === 'Escape') {
-              setRecording(false)
+              record(false)
               return
             }
-            const accelerator = acceleratorFrom(e)
-            if (!accelerator) return
-            setRecording(false)
-            void update({ [setting]: accelerator })
+            held.current.down(e)
+            const result = shortcutFrom(held.current.with(e), state.platform)
+            if (!result) return
+            if ('problem' in result) {
+              setProblem(result.problem)
+              return
+            }
+            record(false)
+            void update({ [setting]: result.accelerator })
           }}
         >
           {recording ? 'Press Ctrl or Alt and a key' : shown || 'None'}

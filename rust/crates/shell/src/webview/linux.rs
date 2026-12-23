@@ -317,6 +317,16 @@ impl WebView {
             });
             glib::Propagation::Proceed
         });
+        // WebKit tells the page about Meta alone, which is what a page calls Super. The page cannot always
+        // see it go down: some desktops keep that press for themselves.
+        self.widget.connect_key_press_event(|_, e| {
+            if e.state().contains(gdk::ModifierType::SUPER_MASK) {
+                let event: *const gdk::ffi::GdkEventKey = e.to_glib_none().0;
+                // SAFETY: the event of this signal, which WebKit reads after this on the same thread.
+                unsafe { (*event.cast_mut()).state |= gdk::ffi::GDK_META_MASK };
+            }
+            glib::Propagation::Proceed
+        });
         let dropped = Rc::new(RefCell::new(Vec::new()));
         let last_drop = dropped.clone();
         // WebKit asks for the data while the files are still above the window. The page gets their names

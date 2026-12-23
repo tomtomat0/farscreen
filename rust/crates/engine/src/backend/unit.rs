@@ -132,6 +132,9 @@ pub(crate) struct Unit {
     pub size: Option<(u32, u32)>,
     pub delivered: bool,
     pub paused: bool,
+    /// What the desktop shares for it. None while it asks, and for every other source.
+    #[cfg(target_os = "linux")]
+    pub shared: Option<farscreen_video::portal::Share>,
 }
 
 impl Unit {
@@ -207,6 +210,10 @@ pub(crate) fn sink(
         }
         VideoEvent::SourceClosed => {
             post.job(move |backend| backend.unit_ended(unit, None));
+        }
+        #[cfg(target_os = "linux")]
+        VideoEvent::SourceShared(choice, share) => {
+            post.job(move |backend| backend.unit_shares(unit, choice, share));
         }
         VideoEvent::Failed(error) => {
             let error = crate::convert::video_error(error);

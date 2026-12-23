@@ -186,6 +186,7 @@ fn kinds(events: Vec<PipelineEvent>) -> Vec<String> {
         PipelineEvent::Link(_) => "link".to_owned(),
         PipelineEvent::Stats(_) => "stats".to_owned(),
         PipelineEvent::Player(_) => "player".to_owned(),
+        PipelineEvent::Shows(_) => "shows".to_owned(),
         PipelineEvent::Stopped(None) => "stopped".to_owned(),
         PipelineEvent::Stopped(Some(e)) => format!("stopped {}", e.code.as_str()),
     };

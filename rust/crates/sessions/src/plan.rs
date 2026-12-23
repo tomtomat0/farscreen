@@ -2,10 +2,11 @@
 
 use farscreen_core::{
     AudioParams, EngineCapabilities, EngineInput, FileInput, LiveFormat, LiveLimits, MirrorFormat,
-    ReceiverDriver, Result, VideoParams, Want,
+    ReceiverDriver, Result, Shown, VideoParams, Want,
 };
 use farscreen_model::{
-    ErrorCode, FarscreenError, Receiver, Settings, SettingsKey, SourceSpec, resolve_quality,
+    ErrorCode, FarscreenError, PortalSource, Receiver, Settings, SettingsKey, SourceSpec,
+    resolve_quality,
 };
 
 /// What a receiver gets when its driver names no limits.
@@ -69,6 +70,48 @@ pub struct LivePlan {
     pub format: LiveFormat,
     /// Equal keys mean the same encoded output.
     pub key: String,
+}
+
+impl LivePlan {
+    fn key(
+        format: &LiveFormat,
+        input: &EngineInput,
+        video: &Option<VideoParams>,
+        audio: &Option<AudioParams>,
+    ) -> String {
+        format!("{:?}", (format, input, video, audio))
+    }
+
+    /// The screen or window that is captured.
+    pub fn source_id(&self) -> Option<&str> {
+        match &self.input {
+            EngineInput::Desktop { source_id, .. } => Some(source_id),
+            _ => None,
+        }
+    }
+
+    /// The desktop's dialog that picks what is captured.
+    pub fn portal(&self) -> Option<PortalSource> {
+        self.source_id().and_then(PortalSource::of)
+    }
+
+    /// Takes over what the engine says that it shows. While it is still `asked` for this plan, only the
+    /// answer to that counts, and not one to an earlier question. Returns whether the plan is what is
+    /// shown now.
+    pub fn follow(&mut self, shown: &Shown, asked: bool) -> bool {
+        let EngineInput::Desktop { source_id, .. } = &mut self.input else {
+            return false;
+        };
+        if *source_id == shown.source_id {
+            return true;
+        }
+        if asked && shown.instead_of.as_ref() != Some(source_id) {
+            return false;
+        }
+        source_id.clone_from(&shown.source_id);
+        self.key = Self::key(&self.format, &self.input, &self.video, &self.audio);
+        true
+    }
 }
 
 /// Encoder limits from the settings within what the receiver takes.
@@ -179,7 +222,7 @@ pub fn plan_live(args: &PlanArgs<'_>) -> Result<LivePlan> {
             },
             _ => EngineInput::Audio,
         };
-        let key = format!("{:?}", (&format, &input, &video, &audio));
+        let key = LivePlan::key(&format, &input, &video, &audio);
         return Ok(LivePlan {
             input,
             video,

@@ -148,6 +148,10 @@ pub enum VideoEvent {
     /// user ends the sharing or does not allow it; that is not asked again before
     /// [`Pipeline::set_source`].
     SourceClosed,
+    /// The desktop shares this: the user has answered its dialog, or it did not have to ask. The
+    /// pictures that follow are of it. Comes again when it is opened anew.
+    #[cfg(target_os = "linux")]
+    SourceShared(crate::portal::Choice, crate::portal::Share),
     /// No encoder works, or there was a panic in this crate or in the callback itself
     /// ([`VideoError::Panicked`]). The pipeline has ended.
     Failed(VideoError),
@@ -373,11 +377,21 @@ impl VideoEngine {
 
     /// Captures of `target` that run now. Skips one that is just being started.
     pub(crate) fn running_captures(&self, target: CaptureTarget) -> Vec<Arc<Capture>> {
+        // What was shared before goes by the name of its choice.
+        #[cfg(target_os = "linux")]
+        let shows = |other: CaptureTarget, target: CaptureTarget| {
+            other == target
+                || other
+                    .choice()
+                    .is_some_and(|c| target == CaptureTarget::Portal(c))
+        };
+        #[cfg(windows)]
+        let shows = |other: CaptureTarget, target: CaptureTarget| other == target;
         let pool = self.shared.pool.lock();
         let cells = pool
             .captures
             .iter()
-            .filter(|((_, other), _)| *other == target);
+            .filter(|((_, other), _)| shows(*other, target));
         let cells: Vec<Cell<Capture>> = cells.map(|(_, cell)| Arc::clone(cell)).collect();
         drop(pool);
         let open = cells.iter().filter_map(|cell| cell.try_lock()?.upgrade());

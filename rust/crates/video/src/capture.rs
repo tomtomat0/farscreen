@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 
 #[cfg(target_os = "linux")]
+pub use self::linux::portal::{Share, ShareId};
+#[cfg(target_os = "linux")]
 use crate::portal::Choice;
 use crate::signal::Signal;
 
@@ -40,6 +42,21 @@ pub enum CaptureTarget {
     /// What somebody picks in the desktop's own dialog, where Wayland shows the windows. Two
     /// pipelines with the same choice show the same thing.
     Portal(Choice),
+    /// What the desktop shares already, see [`Share::target`]. The name of a choice does not tell two
+    /// shares apart when the user has chosen something new in between.
+    Shared(ShareId),
+}
+
+#[cfg(target_os = "linux")]
+impl CaptureTarget {
+    /// The choice under which users know this, if the desktop shares it.
+    pub(crate) fn choice(self) -> Option<Choice> {
+        match self {
+            Self::Portal(choice) => Some(choice),
+            Self::Shared(id) => Some(id.choice()),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn next_id() -> u64 {

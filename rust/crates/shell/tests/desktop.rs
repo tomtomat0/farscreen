@@ -70,12 +70,13 @@ fn a_signal_ends_the_session_once() {
         // Nothing more until the shell has ended and dropped the app.
         assert!(running.events.recv().is_err());
         running.ended();
-        // One more while the rest of the program puts everything in order. Only Ctrl+C is taken at
-        // its word.
-        if kind != libc::SIGINT {
-            signal(kind);
-        }
     }
+    // One more while the rest of the program puts everything in order. Only Ctrl+C is taken at its
+    // word. Not between the rounds: glib notes a signal and hands it out a moment later, which could
+    // be to the shell of the next round.
+    signal(libc::SIGTERM);
+    signal(libc::SIGHUP);
+    thread::sleep(Duration::from_secs(1));
 }
 
 #[test]

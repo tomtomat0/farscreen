@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use farscreen_core::{
-    PipelineChange, PipelineEvent, PipelineSpec, PlayerAction, PlayerStatus, RtcLink,
+    PipelineChange, PipelineEvent, PipelineSpec, PlayerAction, PlayerStatus, RtcLink, Shown,
 };
 use farscreen_model::{ErrorCode, FarscreenError, RtcSignal, SessionStats};
 use parking_lot::Mutex;
@@ -40,6 +40,9 @@ pub(crate) enum Note {
     Link(RtcLink),
     Stats(SessionStats),
     Player(PlayerStatus),
+    /// Only from the desktop's dialog on Linux.
+    #[cfg_attr(windows, expect(dead_code))]
+    Shows(Shown),
     Stopped(Option<FarscreenError>),
 }
 
@@ -59,6 +62,7 @@ impl Note {
             Self::Link(link) => PipelineEvent::Link(link),
             Self::Stats(stats) => PipelineEvent::Stats(stats),
             Self::Player(status) => PipelineEvent::Player(status),
+            Self::Shows(shown) => PipelineEvent::Shows(shown),
             Self::Stopped(error) => PipelineEvent::Stopped(error.map(Rc::new)),
         }
     }

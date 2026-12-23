@@ -41,7 +41,7 @@ named here. The rules in "Port rules" bind everybody who changes a crate that ha
 | Tray | StatusNotifierItem over D-Bus (`ksni`). GNOME shows it only with an extension; without a tray host the panel opens as an ordinary window and closing it does not quit without saying so. It has pictures of its own (`tray-linux-*.ico`), for light and dark panels |
 | Windows and pages | GTK 3 and WebKitGTK 4.1. WebKitGTK is loaded when the first window opens, ended some time after the last one is hidden. Through GModule and not `dlopen`: that and GStreamer's loading of plugins would wait for each other for ever. Where it is missing, a GTK dialog names the package. Where the panel has a title bar, its page leaves out the pin and its own close button |
 | Hotkeys | X11: `XGrabKey`. Wayland: the GlobalShortcuts portal where it exists. A portal that comes later is asked then. `shell/desktop-shortcuts` keeps what the desktop took and what the user was told. See "Shortcuts on Wayland" |
-| Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once. Refused while logind says that the screen is locked. GNOME drops characters that the keyboard layout has no key for and types another one for those that need Shift with AltGr, so there both are left out and named on the phone and in the panel (`input/linux/layout.rs`) |
+| Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once. Refused while logind says that the screen is locked. GNOME drops characters that the keyboard layout has no key for and types another one for those that need Shift with AltGr, so there both are left out and named on the phone and in the panel (`input/linux/layout.rs`). GNOME says which layout is active only after the user has switched; until then, and where each window has its own, a character that another layout would turn into something else is left out too, and one that another layout lacks is typed and named. GNOME and KDE apply Caps Lock to what they type for us, so letters are turned around while its light in `/sys/class/leds` is on, unless the option `grp_led:caps` lets that light show the layout |
 | Keep awake | `org.freedesktop.ScreenSaver.Inhibit` and logind `Inhibit`. The panel says once that the screen may go off where no service keeps it on (wlroots) |
 | Sign-in entry | `~/.config/autostart/app.farscreen.desktop` |
 | File dialog, links | FileChooser portal (GTK dialog as fallback), `xdg-open` |
@@ -68,16 +68,21 @@ The dialog opens when a pipeline starts, never when sources are listed or thumbn
 engine's 62 s capture limit already allows for it. Only a wish of the user may open it: whoever starts
 a portal source for the user calls `portal::may_ask` first. Any other start that would need the dialog,
 such as a recovery without a usable token, ends with `VideoError::NeedsDialog`. When the user cancels
-"Choose another" or does not answer while something is sent, the pipeline goes back to what it showed.
+a change or does not answer while something is sent, the pipeline goes back to what it showed. Its event
+`Shows` tells what is shown after each dialog. Until then sessions, pages and settings name the source
+from before, and after a refusal they keep it, so that the next start sends nothing else.
 "Choose another" counts once: when its last session has ended, `screen:portal` is selected again.
 One portal session per id is kept while a
-pipeline uses it and ten seconds longer, so that a recovery never asks again. A refusal is
+pipeline uses it and ten seconds longer, so that a recovery never asks again. A pipeline that waits for a
+dialog keeps the one it showed, so that each goes back to its own picture. A refusal is
 `VideoError::Refused`, and is not retried. The restore token is kept in the file that app sets with
 `farscreen_video::portal::set_token_file`.
 
 What desktops do differently: wlroots opens its chooser in `SelectSources`, not in `Start`, so both wait
 for a person. Its portal may start with a picture without a time, from which GStreamer worked out a start
-far in the future; the pipeline therefore has no clock. It tags a rotated screen instead of turning the
+far in the future; the pipeline therefore has no clock. That picture is marked as damaged because it is
+given away before the screen is copied into it, and on a still screen no other comes, so the capture waits
+until it is complete and shows it (`Unfinished` in `pipewire.rs`). It tags a rotated screen instead of turning the
 picture. `AvailableSourceTypes` is 0 for as long as that portal does not run, and only a session starts it,
 so 0 is no refusal.
 
@@ -97,6 +102,20 @@ names all of them. The keys in the answer count, not the ones that were asked fo
 them. GNOME reports its Cancel button as a failure without a reason; after a time in which only a person
 answers, that is taken as "no". Every session is closed, also after a refusal, else Plasma calls it as well.
 Hyprland shows no keys; people bind the plain id there.
+
+An id that the desktop does not know opens a dialog, also at a start, for example after the user removed all
+shortcuts in the desktop's settings. So Farscreen first looks at what the desktop knows: Plasma lists it in
+a new session, and GNOME has it in dconf (`/org/gnome/settings-daemon/global-shortcuts/app.farscreen/`), as
+its portal does not tell. GNOME leaves a shortcut without keys out of its answers and signals. A session is
+never closed while its dialog is open: GNOME's back end crashes when that dialog is answered. A choice made
+meanwhile waits for the answer.
+
+The front end (`xdg-desktop-portal`) and the back end of the desktop can each start again alone, and with
+either the keys are gone, so both names are watched. The front end takes the app id only as the first call
+of a connection, so each one gets a new connection. When it was only the front end, GNOME's back end goes on
+naming the old session with every key, and that session is closed in the back end directly. If its dialog
+may still be open, that waits until the back end names it with a key. After five ends in a row nothing is
+asked for until the user chooses a shortcut again.
 
 A window without an activation token may not come to the front. A panel that is open but covered is therefore
 hidden and shown again, which the desktops allow.

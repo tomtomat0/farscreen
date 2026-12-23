@@ -4,9 +4,10 @@
 //! allowed it before. A refusal, or the user ending it, ends remote input until it is switched off and
 //! on again, so that nobody at a phone can make the desktop ask again and again.
 
+use super::caps::{self, CapsLock};
 use super::chars::char_key;
 use super::events::{Event, events};
-use super::layout::Keyboard;
+use super::layout::{Keyboard, said};
 use crate::input::map::Step;
 use crate::input::worker::{Reports, Sink};
 use crate::linux::bus::{Bus, PORTAL, portal_version, watch_owner};
@@ -35,6 +36,8 @@ const ENDED: &str = "The desktop ended remote control of this computer. To use i
                      \"Let phones move the pointer and type\" off and on.";
 const MISSING: &str = "This desktop does not let Farscreen control the pointer and the keyboard. It \
                        needs xdg-desktop-portal with a part for remote control.";
+const LATE: &str = "Not everything was typed, because this computer was still asking whether to allow \
+                    it. Send what is missing again.";
 
 const INTERFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 /// Of the desktop file.
@@ -42,6 +45,8 @@ const APP_ID: &str = "app.farscreen";
 /// Between the end of a dialog because the screen is locked and the news of that.
 const LOCKING: Duration = Duration::from_millis(500);
 const VERSION_WITH_TOKENS: u32 = 2;
+/// The page sends a long text in parts, which arrive within this time.
+const PARTS: Duration = Duration::from_secs(1);
 /// Batches of events that wait for the desktop.
 const QUEUE: usize = 256;
 /// The portal counts scrolling as Wayland does, where a notch is 10. The steps have 120.
@@ -58,6 +63,11 @@ pub(crate) struct PortalTiming {
     /// Input from before the session was open still counts for so long. Somebody who tapped ten
     /// times while the dialog was open does not want ten clicks.
     pub fresh: Duration,
+    /// The text that made the desktop ask is typed when the answer comes within this time. Whoever
+    /// takes longer may be in another window by then.
+    pub fresh_text: Duration,
+    /// Between the answer and that text, so that the window from before has the keyboard again.
+    pub focus: Duration,
     /// After a failure before the dialog.
     pub retry: Duration,
     /// After a try while the screen was locked.
@@ -73,6 +83,8 @@ impl Default for PortalTiming {
             dialog: Duration::from_secs(300),
             event: Duration::from_secs(3),
             fresh: Duration::from_millis(1500),
+            fresh_text: Duration::from_secs(30),
+            focus: Duration::from_millis(500),
             retry: Duration::from_secs(30),
             locked: Duration::from_secs(3),
             lock: Duration::from_secs(2),
@@ -118,6 +130,8 @@ struct Settings {
     token: Option<PathBuf>,
     /// The desktop is GNOME, which does not say when it cannot type a character as it is.
     gnome: bool,
+    /// Where to see whether Caps Lock is on. Only for desktops that apply it to what they type here.
+    caps_lock: Option<CapsLock>,
     timing: PortalTiming,
 }
 
@@ -131,6 +145,7 @@ impl PortalSink {
         system: Bus,
         token: Option<PathBuf>,
         gnome: bool,
+        caps_lock: Option<CapsLock>,
         timing: PortalTiming,
     ) -> Self {
         Self {
@@ -139,6 +154,7 @@ impl PortalSink {
                 system,
                 token,
                 gnome,
+                caps_lock,
                 timing,
             },
             reports: Mutex::default(),
@@ -298,6 +314,64 @@ enum Failure {
     Late(String),
 }
 
+/// Input from before the session was open.
+#[derive(Default)]
+struct Waiting {
+    /// The text that opened it, in its parts.
+    text: Vec<Vec<Event>>,
+    /// When that came.
+    since: Option<Instant>,
+    rest: VecDeque<(Instant, Vec<Event>)>,
+    /// Some text is no longer here.
+    lost: bool,
+}
+
+fn is_text(events: &[Event]) -> bool {
+    events.iter().any(|e| matches!(e, Event::Char(_)))
+}
+
+impl Waiting {
+    fn add(&mut self, at: Instant, events: Vec<Event>) {
+        let since = *self.since.get_or_insert(at);
+        // Nothing may come before it that is not carried out, such as a click into a text field.
+        if is_text(&events) && self.rest.is_empty() && at.duration_since(since) < PARTS {
+            self.text.push(events);
+            return;
+        }
+        self.rest.push_back((at, events));
+        if self.rest.len() > QUEUE {
+            let old = self.rest.pop_front();
+            self.lost |= old.is_some_and(|(_, events)| is_text(&events));
+        }
+    }
+
+    /// Leaves what still counts, in its order.
+    async fn ready(&mut self, timing: &PortalTiming) {
+        let asked = self.since.map(|since| since.elapsed());
+        if !self.text.is_empty() && asked.is_some_and(|time| time >= timing.fresh) {
+            if asked.is_some_and(|time| time >= timing.fresh_text) {
+                self.text.clear();
+                self.lost = true;
+            } else {
+                tokio::time::sleep(timing.focus).await;
+            }
+        }
+        let lost = &mut self.lost;
+        self.rest.retain(|(at, events)| {
+            let fresh = at.elapsed() < timing.fresh;
+            *lost |= !fresh && is_text(events);
+            fresh
+        });
+    }
+
+    fn next(&mut self) -> Option<Vec<Event>> {
+        if self.text.is_empty() {
+            return self.rest.pop_front().map(|(_, events)| events);
+        }
+        Some(self.text.remove(0))
+    }
+}
+
 /// Runs one session. Returns what comes after it.
 async fn serve(
     settings: &Settings,
@@ -306,7 +380,7 @@ async fn serve(
     own: &Mailbox,
     reports: &Option<Reports>,
 ) -> State {
-    let mut waiting = VecDeque::new();
+    let mut waiting = Waiting::default();
     let opened = {
         let opening = Link::open(settings);
         tokio::pin!(opening);
@@ -316,12 +390,7 @@ async fn serve(
                 // Letting go of the connection closes the dialog as well.
                 () = ended(state, own) => return State::Closed,
                 order = orders.recv() => match order {
-                    Some(Order::Events(at, events)) => {
-                        waiting.push_back((at, events));
-                        if waiting.len() > QUEUE {
-                            waiting.pop_front();
-                        }
-                    }
+                    Some(Order::Events(at, events)) => waiting.add(at, events),
                     Some(Order::Close) | None => return State::Closed,
                 },
             }
@@ -357,10 +426,13 @@ async fn serve(
         }
     }
     tracing::info!("the desktop allows remote input");
-    waiting.retain(|(at, _)| at.elapsed() < settings.timing.fresh);
+    waiting.ready(&settings.timing).await;
+    if waiting.lost {
+        report(reports, LATE.into());
+    }
     loop {
-        let mut events = match waiting.pop_front() {
-            Some((_, events)) => events,
+        let mut events = match waiting.next() {
+            Some(events) => events,
             None => tokio::select! {
                 biased;
                 _ = &mut link.closed => break,
@@ -373,10 +445,17 @@ async fn serve(
                 },
             },
         };
-        if let Some(keyboard) = &mut link.keyboard
-            && let Some(text) = keyboard.take_out(&mut events).await
-        {
-            report(reports, text.into());
+        let caps_lock = settings.caps_lock.as_ref().filter(|_| is_text(&events));
+        let caps_lock = caps_lock.is_some_and(CapsLock::is_on);
+        if let Some(keyboard) = &mut link.keyboard {
+            for text in keyboard.take_out(&mut events, caps_lock).await {
+                report(reports, text.into());
+            }
+        } else if caps_lock {
+            let lost = caps::turn(&mut events);
+            if !lost.is_empty() {
+                report(reports, said(caps::NOT_TYPED, &lost).into());
+            }
         }
         for event in events {
             if let Err(e) = link.send(event, settings.timing.event).await {

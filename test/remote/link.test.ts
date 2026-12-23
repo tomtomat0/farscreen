@@ -107,6 +107,31 @@ test('pairs with the QR key once, then reconnects with the issued key', async ()
   }
 })
 
+test('a notice that was hidden here comes back when the computer makes it again', async () => {
+  const r = await rig()
+  const { fake, ctl } = r
+  const show = (...notices: Array<[string, number]>): void => fake.update(state => {
+    state.notices = notices.map(([id, at]) => ({ id, level: 'info' as const, text: 'Not typed: ß', at }))
+  })
+  try {
+    ctl.start()
+    await until(() => ctl.current.phase === 'online')
+    show(['a', 1], ['b', 1])
+    await until(() => ctl.current.state?.notices.length === 2)
+    ctl.dismissNotice('a')
+    ctl.dismissNotice('b')
+    // Another change of the state is no reason, more lost text is.
+    show(['b', 1], ['a', 1])
+    await until(() => ctl.current.state?.notices[0]?.id === 'b')
+    assert.deepEqual(ctl.current.dismissed, ['a', 'b'])
+    show(['a', 1], ['b', 2])
+    await until(() => ctl.current.state?.notices[1]?.at === 2)
+    assert.deepEqual(ctl.current.dismissed, ['a'])
+  } finally {
+    await r.stop()
+  }
+})
+
 test('denied is final: the bye and close that follow do not restart anything', async () => {
   const r = await rig({ hashKey: null })
   const { fake, ctl } = r
