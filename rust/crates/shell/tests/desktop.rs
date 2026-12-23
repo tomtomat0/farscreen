@@ -31,6 +31,10 @@ fn display() -> &'static PathBuf {
         // SAFETY: every test comes here first, under the lock of `alone`, so no other thread reads
         // the environment yet.
         unsafe {
+            // Whoever runs the tests may ignore some of them.
+            for kind in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::signal(kind, libc::SIG_DFL);
+            }
             std::env::set_var("XDG_RUNTIME_DIR", &folder);
             std::env::set_var("WAYLAND_DISPLAY", "wayland");
             std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
@@ -66,6 +70,11 @@ fn a_signal_ends_the_session_once() {
         // Nothing more until the shell has ended and dropped the app.
         assert!(running.events.recv().is_err());
         running.ended();
+        // One more while the rest of the program puts everything in order. Only Ctrl+C is taken at
+        // its word.
+        if kind != libc::SIGINT {
+            signal(kind);
+        }
     }
 }
 

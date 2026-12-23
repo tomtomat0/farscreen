@@ -424,7 +424,14 @@ impl Desktop {
     }
 }
 
+/// As the user starts it.
 fn open(choice: Choice) -> Arc<Capture> {
+    crate::portal::may_ask(choice);
+    open_again(choice)
+}
+
+/// After a failure.
+fn open_again(choice: Choice) -> Arc<Capture> {
     let device = Device::open(adapter_of(None, &[]).unwrap()).unwrap();
     Capture::start(Arc::new(device), CaptureTarget::Portal(choice)).unwrap()
 }
@@ -491,6 +498,65 @@ fn a_dialog_goes_away_with_the_last_who_waits_for_it() {
     desktop.hears("select 4 token - persist 2 cursor 2");
     desktop.hears("start");
     drop(extra);
+    desktop.hears("request closed");
+}
+
+/// A receiver that was away gets back what the desktop shares without a question, and no more.
+#[test]
+fn only_a_wish_of_the_user_opens_the_dialog() {
+    let desktop = Desktop::new();
+    for choice in Choice::ALL {
+        let capture = open_again(choice);
+        assert!(matches!(end(&capture), Some(VideoError::NeedsDialog)));
+    }
+    desktop.hears_nothing(200);
+
+    // What was chosen is a closed window by now, so the desktop asks although it was shown a token.
+    keep_token(Choice::Last, Some("old"));
+    let capture = open_again(Choice::Last);
+    desktop.hears("select 3 token old persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(matches!(end(&capture), Some(VideoError::NeedsDialog)));
+    desktop.hears("request closed");
+    desktop.hears("session closed");
+    assert!(!has_last());
+
+    // A wish is good for one start, also when that joins what is shared already.
+    let first = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    crate::portal::may_ask(Choice::Last);
+    drop(first);
+    desktop.hears("request closed");
+    desktop.hears("session closed");
+    let capture = open_again(Choice::Last);
+    assert!(matches!(end(&capture), Some(VideoError::NeedsDialog)));
+    desktop.hears_nothing(200);
+}
+
+/// Somebody chooses something else while a pipeline still waits or shows.
+#[test]
+fn asking_again_begins_a_question_of_its_own() {
+    let desktop = Desktop::new();
+    let first = open(Choice::New);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    crate::portal::ask_again();
+    assert!(first.is_outdated() && first.is_asking() && !first.is_closed());
+    let second = open(Choice::New);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(!second.is_outdated());
+    // The first one goes for itself, and the second one is what others share.
+    drop(first);
+    desktop.hears("request closed");
+    desktop.hears("session closed");
+    let third = open(Choice::New);
+    desktop.hears_nothing(200);
+    drop(second);
+    desktop.hears_nothing(200);
+    assert!(third.is_asking() && !third.is_closed());
+    drop(third);
     desktop.hears("request closed");
 }
 
@@ -615,6 +681,7 @@ type Log = Arc<Mutex<Vec<VideoEvent>>>;
 fn begin(engine: &VideoEngine, choice: Choice) -> (Pipeline, Log) {
     let log = Log::default();
     let sink = Arc::clone(&log);
+    crate::portal::may_ask(choice);
     let started = engine.start(spec(choice), move |event| sink.lock().push(event));
     (started.unwrap(), log)
 }
@@ -638,6 +705,7 @@ fn a_pipeline_waits_for_the_answer_and_does_not_ask_twice() {
         log.lock().is_empty(),
         "nothing is sent while the user thinks"
     );
+    assert!(pipeline.is_asking());
     pipeline.stop();
     desktop.hears("request closed");
     desktop.hears("session closed");
@@ -647,6 +715,7 @@ fn a_pipeline_waits_for_the_answer_and_does_not_ask_twice() {
     desktop.hears("select 3 token - persist 2 cursor 2");
     desktop.hears("start");
     assert!(within(5000, || closed(&log) == 1));
+    assert!(!pipeline.is_asking());
     assert!(matches!(
         pipeline.capture_failure(),
         Some(VideoError::Refused)
@@ -661,10 +730,17 @@ fn a_pipeline_waits_for_the_answer_and_does_not_ask_twice() {
         pipeline.capture_failure(),
         Some(VideoError::Refused)
     ));
-    // only somebody who sets the source again.
+    // only somebody who sets the source again because the user wants it.
+    desktop.answers(Answer::None);
+    crate::portal::may_ask(Choice::New);
     pipeline.set_source(Some(CaptureTarget::Portal(Choice::New).into()));
     desktop.hears("select 3 token - persist 2 cursor 2");
     desktop.hears("start");
+    assert!(within(1000, || pipeline.is_asking()));
+    // Something else is shown before there is an answer, and nobody waits for one any more.
+    pipeline.set_source(None);
+    desktop.hears("request closed");
+    assert!(within(1000, || !pipeline.is_asking()));
     pipeline.stop();
 }
 
@@ -792,6 +868,31 @@ fn a_source_that_goes_away_is_closed() {
     desktop.hears("session closed");
 }
 
+/// The desktop's button still works while the receiver is away.
+#[test]
+#[ignore = "needs PipeWire"]
+fn what_the_user_stopped_meanwhile_is_not_shared_again_by_itself() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let capture = open(Choice::New);
+    assert!(is_followed(&source, &capture, Size::new(64, 48), RED));
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    drop(capture);
+    desktop.end_session();
+    desktop.hears("session closed");
+    assert!(has_last());
+    let capture = open_again(Choice::Last);
+    assert!(end(&capture).is_none());
+    desktop.hears_nothing(200);
+    // Until the user starts it.
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token one persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(is_followed(&source, &capture, Size::new(64, 48), GREEN));
+}
+
 #[test]
 #[ignore = "needs PipeWire"]
 fn a_session_stays_for_a_moment() {
@@ -808,6 +909,11 @@ fn a_session_stays_for_a_moment() {
     std::thread::sleep(Duration::from_millis(1500));
     let capture = open(Choice::New);
     assert!(capture.latest().is_some() && !capture.is_asking());
+    // It is what was chosen last.
+    let last = open(Choice::Last);
+    desktop.hears_nothing(200);
+    assert!(last.latest().is_some());
+    drop(last);
     // While it is in use, nothing ends it.
     crate::portal::ask_again();
     desktop.hears_nothing(500);

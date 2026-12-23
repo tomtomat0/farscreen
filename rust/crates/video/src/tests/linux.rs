@@ -188,6 +188,15 @@ impl TestWindow {
     }
 }
 
+/// The option that has ffmpeg write each picture once, whatever its time. The ffmpeg 4 of Ubuntu
+/// 22.04 has only the old name.
+fn every_picture() -> &'static str {
+    let help = Command::new("ffmpeg").args(["-h", "full"]).output();
+    let help = help.expect("ffmpeg").stdout;
+    let new = String::from_utf8_lossy(&help).contains("-fps_mode");
+    if new { "-fps_mode" } else { "-vsync" }
+}
+
 /// Decodes with ffmpeg. One picture after the other, as three planes without gaps.
 fn decode(units: &[AccessUnit]) -> Vec<Vec<u8>> {
     let mut ffmpeg = Command::new("ffmpeg")
@@ -198,7 +207,7 @@ fn decode(units: &[AccessUnit]) -> Vec<Vec<u8>> {
             "h264",
             "-i",
             "-",
-            "-fps_mode",
+            every_picture(),
             "passthrough",
         ])
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
@@ -491,7 +500,14 @@ fn monitors_are_told_apart_and_can_go_away() {
             .unwrap()
             .check()
             .unwrap();
-        assert!(within(2000, || capture.is_closed()));
+        // Also while something moves on the screen all the time.
+        let color = std::cell::Cell::new(0);
+        assert!(within(3000, || {
+            color.set(color.get() ^ 0xff);
+            window.fill(1800, 400, color.get());
+            pause(10);
+            capture.is_closed()
+        }));
     }
     assert!(resolve(&of_right.id).is_none());
 }

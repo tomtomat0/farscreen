@@ -1,9 +1,9 @@
 {
-  "src/shared/model.ts": "0e33d351ec0e9e1f",
+  "src/shared/model.ts": "ed46d1117c7eece4",
   "src/shared/commands.ts": "441481d5ddb50f01",
   "src/shared/engine.ts": "f7c983a8d2a10062",
   "src/shared/ipc.ts": "acc99c95dbe13438",
-  "src/shared/web.ts": "a471d5e23d2322f3",
+  "src/shared/web.ts": "2d7cff3967a045f9",
   "src/web/receiver/bye.ts": "ad141c0ae16a5ceb",
   "src/main/core/command-bus.ts": "5c1cf31b86d0c275",
   "src/main/server/hub.ts": "0f47e193ccf37b07",

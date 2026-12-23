@@ -21,6 +21,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+#[cfg(windows)]
 use crate::awake::KeepAwake;
 use crate::rate::RateAdapter;
 use crate::slow_link::SlowLink;
@@ -50,6 +51,7 @@ struct Session {
     sound: Option<SoundTrack>,
     rate: RateAdapter,
     stats: Option<RtcStats>,
+    #[cfg(windows)]
     _awake: Option<KeepAwake>,
 }
 
@@ -173,6 +175,7 @@ impl Cast {
             sound,
             rate,
             stats: None,
+            #[cfg(windows)]
             _awake: KeepAwake::start()
                 .inspect_err(|err| tracing::warn!(%err, "the display may go to sleep"))
                 .ok(),

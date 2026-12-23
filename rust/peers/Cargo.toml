@@ -14,6 +14,12 @@ publish = false
 [dependencies]
 serde_json = "1"
 str0m = "0.26"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+x11rb = { version = "0.14", features = ["shm"] }
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",

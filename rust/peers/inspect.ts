@@ -47,6 +47,12 @@ function run(command: string, args: string[]): Promise<{ code: number | null; ou
   })
 }
 
+/** Has ffmpeg write each picture once, whatever its time. Before version 5.1 the option had only its old name. */
+async function everyPicture(): Promise<string[]> {
+  const { out } = await run('ffmpeg', ['-hide_banner', '-h', 'full'])
+  return [out.includes('-fps_mode') ? '-fps_mode' : '-vsync', 'passthrough']
+}
+
 /** With FARSCREEN_PEERS_KEEP=<folder> what was received is kept there for a closer look. */
 const keepAs = async (name: string): Promise<string | null> => {
   const keep = process.env.FARSCREEN_PEERS_KEEP
@@ -119,7 +125,7 @@ export async function inspect(file: string): Promise<Inspection> {
   let pictures: Pictures | null = null
   if (video) {
     const strips = await decode(
-      '-map', '0:v:0', '-vf', 'crop=iw:trunc(ih/18/2)*2:0:0,scale=32:1:flags=area,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo',
+      '-map', '0:v:0', '-vf', 'crop=iw:trunc(ih/18/2)*2:0:0,scale=32:1:flags=area,format=gray', ...await everyPicture(), '-f', 'rawvideo',
     )
     const seen: number[] = []
     for (let at = 0; at + 32 <= strips.length; at += 32) {

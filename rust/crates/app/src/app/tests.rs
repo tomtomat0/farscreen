@@ -22,8 +22,10 @@ struct World {
     _folder: TempFolder,
 }
 
+#[cfg(windows)]
 struct NoLauncher;
 
+#[cfg(windows)]
 impl Launcher for NoLauncher {
     fn start(&self, _: &std::path::Path, _: &[&str]) -> std::io::Result<()> {
         Err(std::io::Error::other("not in tests"))
@@ -69,6 +71,7 @@ fn world() -> World {
         }),
         decode_probe: Arc::new(|_| None),
         install_dir: None,
+        #[cfg(windows)]
         launcher: Rc::new(NoLauncher),
         shell: Rc::default(),
         lock: None,
@@ -258,4 +261,58 @@ async fn a_pin_for_this_run_only_does_not_change_the_saved_choice() {
         remember: false,
     });
     assert_eq!(saved(), Some(Value::Bool(true)));
+}
+
+fn newest_notice(w: &World) -> String {
+    let notices = w.app.base.notices.list();
+    notices.last().map(|n| n.text.clone()).unwrap_or_default()
+}
+
+/// The reason comes from a Linux shell, which may know more than that the keys are taken.
+#[tokio::test(flavor = "local")]
+async fn a_shortcut_that_does_not_work_is_told_with_what_helps() {
+    let w = world();
+    w.app.event(AppEvent::HotkeyRefused {
+        id: PANEL_HOTKEY,
+        reason: None,
+    });
+    assert_eq!(
+        newest_notice(&w),
+        "Another app already uses Ctrl+Shift+F. Pick a different shortcut to open Farscreen in \
+         Settings."
+    );
+    w.app.event(AppEvent::HotkeyRefused {
+        id: PANEL_HOTKEY,
+        reason: Some("the desktop was not asked for it yet. Choose it again.".into()),
+    });
+    assert_eq!(
+        newest_notice(&w),
+        "Ctrl+Shift+F cannot open Farscreen: the desktop was not asked for it yet. Choose it again."
+    );
+}
+
+/// Choosing the same shortcut again is how somebody asks a Wayland desktop for it.
+#[tokio::test(flavor = "local")]
+async fn a_shortcut_that_is_chosen_again_is_noticed() {
+    let w = world();
+    let again = |key: &str, keys: &str| {
+        let patch = SettingsPatch(serde_json::json!({ key: keys }));
+        w.app.repeats_a_shortcut(&patch)
+    };
+    assert!(again("panelShortcut", "CommandOrControl+Shift+F"));
+    assert!(!again("panelShortcut", "CommandOrControl+Shift+G"));
+    assert!(!again("panelShortcut", ""));
+    assert!(
+        !again("stopShortcut", ""),
+        "none was set and none is chosen"
+    );
+    assert!(!again("theme", "dark"));
+}
+
+/// An update that is only told about needs no longer end.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn no_update_lengthens_the_end_or_runs_at_it() {
+    let w = world();
+    assert!(!w.app.update_ready() && !w.app.finish_quit());
 }

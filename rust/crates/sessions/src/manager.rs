@@ -10,7 +10,8 @@ use farscreen_core::{
 use farscreen_model::{
     AppState, AuthPrompt, AuthPromptKind, CaptureSource, CaptureSourceKind, Command, CommandOrigin,
     CommandType, ErrorCode, FarscreenError, MediaItem, MediaQueueState, NoticeLevel, PlaybackState,
-    PlaybackStatus, Session as SessionView, SourceSpec, same_source, validate::saved_source,
+    PlaybackStatus, PortalSource, Session as SessionView, SourceSpec, same_source,
+    validate::saved_source,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -436,6 +437,18 @@ impl Sessions {
                 let waiting = session.wait(true);
                 return me.settled(session, waiting, origin).await;
             }
+            // What was chosen before is still shared for some seconds after its last session. Only
+            // together with another receiver is that what the user means by something new.
+            let shown = source.portal() == Some(PortalSource::New)
+                && (me.all_sessions().iter()).any(|s| {
+                    s.receiver_id != receiver_id
+                        && s.desired().is_same(&source)
+                        && !s.failed()
+                        && !s.resuming()
+                });
+            if !shown {
+                me.svc.engine.source_chosen(&source);
+            }
             let session = match existing {
                 Some(session) => session,
                 None => me.start_session(&receiver_id, source.clone()),
@@ -501,12 +514,16 @@ impl Sessions {
                 }
             }
         } else {
+            self.svc.engine.source_chosen(&source);
             // Coming back to the queue continues there.
             let position = self.position();
             self.player.borrow_mut().set_start(position);
         }
+        // Those that show it already change with the engine, but not one that took it up again
+        // without the dialog.
+        let new = source.portal() == Some(PortalSource::New);
         let tasks = (targets.iter())
-            .filter(|s| !s.desired().is_same(&source) || s.failed())
+            .filter(|s| !s.desired().is_same(&source) || s.failed() || new && s.resuming())
             .map(|s| Self::show(s, source.clone()))
             .collect();
         Box::pin(all(tasks))
@@ -517,7 +534,8 @@ impl Sessions {
         self.player.borrow().position(&members, self.svc.now())
     }
 
-    async fn source_ended(self: Rc<Self>, source: SourceSpec) {
+    /// `reason` is what the engine said about the end.
+    async fn source_ended(self: Rc<Self>, source: SourceSpec, reason: String) {
         let id = match &source {
             SourceSpec::Display { source_id, .. } | SourceSpec::Window { source_id } => {
                 source_id.clone()
@@ -538,7 +556,10 @@ impl Sessions {
             .filter(|t| now.duration_since(**t) < RECAPTURE_WINDOW)
             .copied()
             .collect();
-        let listed = still_listed(&source, &sources);
+        // The way to ask the desktop is always listed. Taking it again would open its dialog
+        // unasked, or share again what the user has just stopped.
+        let asks = source.portal().is_some();
+        let listed = !asks && still_listed(&source, &sources);
         if listed && recent.len() < MAX_RECAPTURES {
             // Still there: a display changed its mode, a window moved to another desktop.
             let mut times = recent;
@@ -553,6 +574,7 @@ impl Sessions {
         let window = matches!(source, SourceSpec::Window { .. });
         if !affected.is_empty() {
             let text = match (listed, window) {
+                _ if asks => reason,
                 (false, true) => "The window you were sending was closed.".to_owned(),
                 (false, false) => "The screen you were sending was disconnected.".to_owned(),
                 (true, _) => format!(
@@ -565,7 +587,7 @@ impl Sessions {
         for s in affected {
             drop(s.close());
         }
-        if same_source(self.selected.borrow().as_ref(), Some(&source)) {
+        if !asks && same_source(self.selected.borrow().as_ref(), Some(&source)) {
             *self.selected.borrow_mut() = None;
             self.ensure_selection();
             self.notify();
@@ -930,9 +952,9 @@ impl Host for Sessions {
         self.notify();
     }
 
-    fn source_ended(&self, source: SourceSpec) {
+    fn source_ended(&self, source: SourceSpec, reason: &str) {
         if let Some(me) = self.me.upgrade() {
-            tokio::task::spawn_local(me.source_ended(source));
+            tokio::task::spawn_local(me.source_ended(source, reason.to_owned()));
         }
     }
 

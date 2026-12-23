@@ -133,7 +133,7 @@ settings! {
 
 /// Settings a reset leaves alone: a new port stops all sending and moves the addresses other
 /// devices use, switching the remote back on would let paired phones in again, and start at
-/// sign-in is a Windows entry rather than a preference.
+/// sign-in is an entry of the system rather than a preference.
 pub const KEPT_ON_RESET: &[SettingsKey] = &[
     SettingsKey::ServerPort,
     SettingsKey::RemoteEnabled,

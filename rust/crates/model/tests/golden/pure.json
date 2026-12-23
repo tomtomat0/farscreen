@@ -19,8 +19,24 @@
     "errorCode",
     "errorMessage",
     "isInputCommand",
+    "portalSource",
     "resolveQuality",
     "sameSource"
+  ],
+  "portalSource": [
+    {"in":null,"out":null},
+    {"in":{"kind":"audio"},"out":null},
+    {"in":{"kind":"media"},"out":null},
+    {"in":{"kind":"display","sourceId":"screen:0:0"},"out":null},
+    {"in":{"kind":"display","sourceId":"screen:0:0","displayId":"1"},"out":null},
+    {"in":{"kind":"display","sourceId":"screen:1:0"},"out":null},
+    {"in":{"kind":"window","sourceId":"screen:0:0"},"out":null},
+    {"in":{"kind":"window","sourceId":"window:1:0"},"out":null},
+    {"in":{"kind":"display","sourceId":"screen:portal"},"out":"chosen"},
+    {"in":{"kind":"display","sourceId":"screen:portal-new"},"out":"new"},
+    {"in":{"kind":"display","sourceId":"screen:portal-virtual"},"out":"virtual"},
+    {"in":{"kind":"display","sourceId":"screen:portal-other"},"out":null},
+    {"in":{"kind":"window","sourceId":"screen:portal"},"out":null}
   ],
   "sameSource": [
     {"in":[null,null],"out":true},

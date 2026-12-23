@@ -21,7 +21,8 @@ string_enum! {
         /// Bad input from the user or caller.
         Invalid = "invalid",
         Internal = "internal",
-        /// The window or screen to capture disappeared while starting.
+        /// The window or screen to capture disappeared while starting. Also: the desktop's dialog
+        /// did not give one, or the desktop stopped sharing it.
         SourceGone = "source-gone",
     }
 }

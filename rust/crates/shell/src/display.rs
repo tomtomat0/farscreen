@@ -137,6 +137,7 @@ unsafe extern "C" {
         data: gpointer,
         notify: glib::ffi::GDestroyNotify,
     ) -> c_uint;
+    fn g_unix_signal_source_new(signal: c_int) -> *mut glib::ffi::GSource;
     fn g_unix_signal_add_full(
         priority: c_int,
         signal: c_int,
@@ -150,7 +151,15 @@ const KEEP: gboolean = glib::ffi::GTRUE;
 
 /// Calls `readable` on this thread whenever `fd` has something, or has ended. The descriptor must
 /// stay open as long as the source.
+///
+/// It takes turns with the events of GTK. What goes before them runs while GDK is still about to
+/// read from the Wayland compositor. Asking for the focus waits there for an answer, which nobody
+/// could read then.
 pub(crate) fn watch_fd(fd: c_int, readable: fn()) -> Source {
+    watch_fd_at(glib::ffi::G_PRIORITY_DEFAULT, fd, readable)
+}
+
+fn watch_fd_at(priority: c_int, fd: c_int, readable: fn()) -> Source {
     unsafe extern "C" fn call(_: c_int, _: glib::ffi::GIOCondition, data: gpointer) -> gboolean {
         // SAFETY: the function pointer from below.
         let act = unsafe { std::mem::transmute::<gpointer, fn()>(data) };
@@ -158,18 +167,21 @@ pub(crate) fn watch_fd(fd: c_int, readable: fn()) -> Source {
         KEEP
     }
     let when = glib::ffi::G_IO_IN | glib::ffi::G_IO_HUP | glib::ffi::G_IO_ERR;
-    // Before the events of GTK, which ends the process when the display is gone.
-    let priority = glib::ffi::G_PRIORITY_HIGH;
     // SAFETY: a function pointer needs no freeing.
     Source(unsafe { g_unix_fd_add_full(priority, fd, when, call, readable as gpointer, None) })
 }
 
+/// Before the events of GTK, which ends the process when the display is gone.
 pub(crate) fn watch_display(link: &Link, readable: fn()) -> Source {
-    watch_fd(link.fd(), readable)
+    watch_fd_at(glib::ffi::G_PRIORITY_HIGH, link.fd(), readable)
 }
 
 /// The signals that ask a program to end, handled on this thread like any other event. One that
 /// was ignored when we started, as `nohup` does, stays ignored.
+///
+/// SIGTERM and SIGHUP never end the process by themselves any more, not even after the sources are
+/// gone: at the end of a session a second one can come while the program still puts everything in
+/// order.
 pub(crate) fn watch_signals(asked: fn()) -> Vec<Source> {
     unsafe extern "C" fn call(data: gpointer) -> gboolean {
         // SAFETY: the function pointer from below.
@@ -185,11 +197,20 @@ pub(crate) fn watch_signals(asked: fn()) -> Vec<Source> {
                 && now.sa_sigaction == libc::SIG_IGN
         }
     };
+    static HELD: std::sync::Once = std::sync::Once::new();
+    HELD.call_once(|| {
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            if !ignored(signal) {
+                // SAFETY: glib puts the default back when the last source of a signal is gone. This
+                // one is never attached and never freed.
+                unsafe { g_unix_signal_source_new(signal) };
+            }
+        }
+    });
     [libc::SIGTERM, libc::SIGINT, libc::SIGHUP]
         .into_iter()
         .filter(|signal| !ignored(*signal))
-        // SAFETY: a function pointer needs no freeing. When the source goes, glib puts the default
-        // back.
+        // SAFETY: a function pointer needs no freeing.
         .map(|signal| {
             Source(unsafe {
                 g_unix_signal_add_full(

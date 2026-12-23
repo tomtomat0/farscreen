@@ -420,6 +420,7 @@ impl Worker {
             return;
         };
         self.note_worked(&route);
+        self.counters.asking.store(false, Ordering::Relaxed);
         if let Some(frozen) = &route.frozen {
             let (size, time) = (frozen.size, frozen.time);
             match frozen.read(&route.device) {
@@ -466,7 +467,9 @@ impl Worker {
         };
         let now = Timestamp::now();
         if let Some(Subscription { capture, .. }) = &route.capture {
-            if capture.is_asking() {
+            let asking = capture.is_asking();
+            self.counters.asking.store(asking, Ordering::Relaxed);
+            if asking {
                 // The wait for the first picture begins with the answer.
                 self.source_since = now;
             }
@@ -780,6 +783,7 @@ impl Worker {
     fn attach_source(&mut self, route: &mut Route) {
         let now = Timestamp::now();
         self.source_since = now;
+        self.counters.asking.store(false, Ordering::Relaxed);
         // What was dismissed has been reported.
         self.source_closed = self.dismissed;
         self.unusable = None;
@@ -832,6 +836,7 @@ impl Worker {
             self.dismissed = true;
         }
         *self.counters.capture_failure.lock() = failure;
+        self.counters.asking.store(false, Ordering::Relaxed);
         if !std::mem::replace(&mut self.source_closed, true) {
             tracing::info!("the capture source is closed");
             self.emit(VideoEvent::SourceClosed);

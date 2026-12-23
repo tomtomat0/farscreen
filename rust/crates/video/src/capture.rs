@@ -95,6 +95,10 @@ impl Capture {
     pub fn is_asking(&self) -> bool {
         false
     }
+
+    pub fn is_outdated(&self) -> bool {
+        false
+    }
 }
 
 /// A pipeline's share of a capture. The capture ends with the last one.

@@ -11,7 +11,7 @@ const FILE: &str = "app.farscreen.desktop";
 const TEMPORARY: &str = "app.farscreen.desktop.new";
 
 /// `$XDG_CONFIG_HOME`, or `~/.config` where it is not set or not absolute.
-pub(crate) fn config_home() -> Option<PathBuf> {
+pub fn config_home() -> Option<PathBuf> {
     config_home_of(std::env::var_os("XDG_CONFIG_HOME"), std::env::home_dir())
 }
 
@@ -90,12 +90,15 @@ pub(crate) fn desktop_entry(exe: &Path) -> io::Result<String> {
         ));
     }
     let exec = escape_value(&format!("{} --hidden", quote_argument(path)));
+    // A package that is removed leaves this file behind. With TryExec the desktop then skips it.
+    let program = escape_value(path);
     Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Farscreen\n\
          Comment=Send your screen, files and sound to other devices\n\
          Exec={exec}\n\
+         TryExec={program}\n\
          Icon=app.farscreen\n\
          Terminal=false\n\
          StartupNotify=false\n\
@@ -209,6 +212,7 @@ mod tests {
         let entry = desktop_entry(Path::new("/usr/bin/farscreen")).unwrap();
         assert!(entry.starts_with("[Desktop Entry]\nType=Application\n"));
         assert!(entry.contains("\nExec=\"/usr/bin/farscreen\" --hidden\n"));
+        assert!(entry.contains("\nTryExec=/usr/bin/farscreen\n"));
         let odd = r#"/home/a b/100%/$HOME/`x`/q"q/back\slash/farscreen"#;
         let entry = desktop_entry(Path::new(odd)).unwrap();
         // The quotes of the argument, then every backslash once more for the file.

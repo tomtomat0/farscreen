@@ -1,7 +1,7 @@
 //! What a paired phone may see of the app state: no file paths, addresses, protocol facts or
 //! secrets. Port of `server/projection.ts`.
 
-use farscreen_model::{AppState, RemoteState};
+use farscreen_model::{AppState, Platform, RemoteState};
 
 /// The part of `state` a phone may see, named `host_name`.
 pub(super) fn project(state: &AppState, host_name: &str) -> RemoteState {
@@ -40,6 +40,7 @@ pub(super) fn project(state: &AppState, host_name: &str) -> RemoteState {
     }
     RemoteState {
         host_name: host_name.to_owned(),
+        platform: Some(state.platform).filter(|platform| *platform != Platform::Windows),
         selected_source: state.selected_source.clone(),
         sources,
         receivers,

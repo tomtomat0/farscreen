@@ -61,7 +61,11 @@ impl Starts {
 
 fn write(path: &Path, count: u32) -> io::Result<()> {
     if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
+        // The data folder on Linux: this may be the first to make it, and it is for its owner only.
+        let mut new = fs::DirBuilder::new();
+        #[cfg(target_os = "linux")]
+        std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+        new.recursive(true).create(folder)?;
     }
     fs::write(path, count.to_string())
 }
@@ -137,6 +141,48 @@ pub mod rescue {
     }
 }
 
+/// The same on Linux, where nothing is downloaded or started: it only names the release page.
+#[cfg(target_os = "linux")]
+pub mod rescue {
+    use farscreen_net::Client;
+    use farscreen_update::channel::version_of_tag;
+    use farscreen_update::{FeedOptions, GitHub, Release};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    /// The start goes on as usual when the check takes longer.
+    const FIND_LIMIT: Duration = Duration::from_secs(30);
+
+    /// Looks for a newer version and tells about it, in a message that waits for the user. Always
+    /// returns false: the start goes on.
+    pub fn offer(version: &str) -> bool {
+        let Some(current) = version_of_tag(version) else {
+            return false;
+        };
+        let found = farscreen_core::local_runtime().map(|runtime| {
+            // The folder is for downloads, which there are none of.
+            let github = GitHub::new(Client::default(), FeedOptions::default(), PathBuf::new());
+            let find = async { tokio::time::timeout(FIND_LIMIT, github.find(&current)).await };
+            runtime.block_on(find)
+        });
+        match found {
+            Ok(Ok(Ok(Some(release)))) => crate::linux::show_info("Farscreen", &message(&release)),
+            Ok(Ok(Err(error))) => tracing::warn!("update check after failed starts: {error}"),
+            Err(error) => tracing::warn!("no runtime for the update check: {error}"),
+            Ok(Ok(Ok(None)) | Err(_)) => {}
+        }
+        false
+    }
+
+    pub(super) fn message(release: &Release) -> String {
+        format!(
+            "Farscreen did not start properly the last times. Version {} is available and may fix \
+             this. You can download it here:\n\n{}",
+            release.version, release.page
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +221,34 @@ mod tests {
         let (alone, _) = Starts::begin(&path);
         alone.not_counted();
         assert!(!path.exists());
+    }
+
+    /// The folder of the settings may not exist yet when the first start is counted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_folder_is_made_for_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = TempFolder::new();
+        let data = folder.path().join("config").join("Farscreen");
+        let _ = Starts::begin(&data.join("starts"));
+        let mode = fs::metadata(&data).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// On Linux Farscreen names the page and installs nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_newer_version_is_told_with_its_page() {
+        let page = "https://github.com/tomtomat0/farscreen/releases/tag/v1.2.3";
+        let text = rescue::message(&farscreen_update::Release {
+            version: farscreen_update::channel::version_of_tag("v1.2.3").unwrap(),
+            tag: "v1.2.3".into(),
+            page: page.into(),
+        });
+        assert!(
+            text.contains("Version 1.2.3") && text.ends_with(page),
+            "{text}"
+        );
     }
 
     trait MapCheck {

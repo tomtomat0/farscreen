@@ -64,6 +64,8 @@ mod icon;
 mod inner;
 mod instance;
 mod menu;
+#[cfg(target_os = "linux")]
+mod message;
 mod pages;
 mod placement;
 #[cfg(windows)]
@@ -83,6 +85,8 @@ pub use handle::{CommandResult, DialogGuard, Reply, ShellHandle};
 pub use hotkey::Hotkey;
 pub use instance::{Instance, InstanceGuard, acquire_instance};
 pub use menu::{Action, MenuItem, tray_menu};
+#[cfg(target_os = "linux")]
+pub use message::show_message;
 pub use placement::{Display, Edge, Rect, panel_bounds, taskbar_edge};
 pub use shell::{Origin, Shell, ShellEvent, ShellHandler, ShellOptions, WindowKind};
 pub use state::{

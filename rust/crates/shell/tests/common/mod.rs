@@ -151,6 +151,78 @@ impl Running {
     }
 }
 
+/// A Wayland compositor that shows nothing.
+#[allow(dead_code)]
+pub struct Compositor {
+    process: Child,
+    folder: std::path::PathBuf,
+}
+
+impl Drop for Compositor {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Starts one and makes it the display of this process, where that is possible.
+#[allow(dead_code)]
+pub fn compositor() -> Option<Compositor> {
+    let folder = std::env::temp_dir().join(format!("farscreen-wayland-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(folder.join("config"), "xwayland disable\n").unwrap();
+    let mut command = Command::new("sway");
+    command.arg("--config").arg(folder.join("config"));
+    command.env("WLR_BACKENDS", "headless");
+    command.env("WLR_RENDERER", "pixman");
+    command.env("WLR_LIBINPUT_NO_DEVICES", "1");
+    command.env("XDG_RUNTIME_DIR", &folder);
+    command.env_remove("WAYLAND_DISPLAY").env_remove("DISPLAY");
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: only a system call between fork and exec.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        })
+    };
+    let Ok(process) = command.spawn() else {
+        eprintln!("not tested: there is no sway");
+        let _ = std::fs::remove_dir_all(&folder);
+        return None;
+    };
+    let mut started = Compositor {
+        process,
+        folder: folder.clone(),
+    };
+    let mut found = None;
+    for _ in 0..100 {
+        let names = std::fs::read_dir(&folder).unwrap().flatten();
+        let mut names = names.map(|entry| entry.file_name().into_string().unwrap());
+        found = names.find(|name| name.starts_with("wayland-") && !name.ends_with(".lock"));
+        if found.is_some() || started.process.try_wait().unwrap().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let Some(name) = found else {
+        eprintln!("not tested: sway does not run here");
+        return None;
+    };
+    // SAFETY: the only test of the program comes here first, so no other thread reads the environment
+    // yet.
+    unsafe {
+        std::env::set_var("XDG_RUNTIME_DIR", &folder);
+        std::env::set_var("WAYLAND_DISPLAY", name);
+        std::env::remove_var("DISPLAY");
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+        std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
+    }
+    Some(started)
+}
+
 /// Ends with the test program: it is told when the pipe closes.
 struct XServer(#[allow(dead_code)] Child);
 

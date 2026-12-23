@@ -10,34 +10,20 @@
 //! `--tone` adds a 20 Hz tone that no ear notices (`tone.rs`).
 //!
 //! It never takes the focus, has no taskbar button and opens behind all other windows. Prints
-//! `{"window": <HWND>}` when it is there and `{"pictures": n, "fps": n, "hadFocus": bool}` at the
+//! `{"window": <HWND, or XID on Linux>}` when it is there and `{"pictures": n, "fps": n, "hadFocus": bool}` at the
 //! end, which comes when stdin closes or the seconds are over, so it cannot outlive its test.
 
-#[path = "../tone.rs"]
+#[cfg_attr(windows, path = "window/windows.rs")]
+#[cfg_attr(target_os = "linux", path = "window/linux.rs")]
+mod system;
+#[cfg_attr(windows, path = "../tone/windows.rs")]
+#[cfg_attr(target_os = "linux", path = "../tone/linux.rs")]
 mod tone;
 
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    HDC, SelectObject,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetWindowPos, ULW_OPAQUE, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-};
-use windows::core::w;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -99,38 +85,27 @@ fn main() -> Result<()> {
         })
     });
 
-    let window = open(&options)?;
+    let mut window = system::Window::open(options.width, options.height)?;
     let rows = Rows::new(options.width);
-    let mut picture = Picture::new(options.width, options.height)?;
     let start = Instant::now();
     let interval = Duration::from_secs_f64(1.0 / options.fps);
     let (mut next, mut count, mut had_focus) = (start, 0u32, false);
     while start.elapsed().as_secs_f64() < options.seconds && !ended.load(Ordering::Relaxed) {
-        let mut message = MSG::default();
-        // SAFETY: plain message loop of the thread that owns the window.
-        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-            unsafe { DispatchMessageW(&message) };
-        }
+        window.answer();
         if Instant::now() >= next {
             next = (next + interval).max(Instant::now() - interval);
             count += 1;
-            paint(picture.pixels(), &options, &rows, count as u16);
-            picture.show(window)?;
+            paint(window.pixels(), &options, &rows, count as u16);
+            window.show()?;
             if count == 1 {
-                println!("{}", serde_json::json!({ "window": window.0 as isize }));
+                println!("{}", serde_json::json!({ "window": window.id() }));
             }
         }
-        // SAFETY: no arguments; an error (no composition) only means that we do not wait.
-        unsafe {
-            had_focus |= GetForegroundWindow() == window;
-            if DwmFlush().is_err() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
+        had_focus |= window.has_focus();
+        window.wait();
     }
     let fps = f64::from(count) / start.elapsed().as_secs_f64();
-    // SAFETY: our own window, on its thread.
-    unsafe { DestroyWindow(window) }?;
+    window.close()?;
     ended.store(true, Ordering::Relaxed);
     if let Some(sound) = sound {
         let _ = sound.join();
@@ -140,50 +115,6 @@ fn main() -> Result<()> {
         serde_json::json!({ "pictures": count, "fps": fps.round(), "hadFocus": had_focus })
     );
     Ok(())
-}
-
-fn open(options: &Options) -> Result<HWND> {
-    // SAFETY: the class and its procedure live as long as the program.
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            lpszClassName: w!("FarscreenTestWindow"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-        let (width, height) = (options.width as i32, options.height as i32);
-        let window = CreateWindowExW(
-            // TRANSPARENT: a click on it goes to whatever is below.
-            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
-            class.lpszClassName,
-            w!("Farscreen test picture"),
-            WS_POPUP,
-            0,
-            0,
-            width,
-            height,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )?;
-        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-        SetWindowPos(window, Some(HWND_BOTTOM), 0, 0, width, height, flags)?;
-        Ok(window)
-    }
-}
-
-extern "system" fn window_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // SAFETY: passes on what Windows gave us.
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
 /// Lines after which the text repeats.
@@ -246,72 +177,5 @@ fn paint(pixels: &mut [u32], options: &Options, rows: &Rows, count: u16) {
             let line = if options.calm { y } else { y + shift * 2 } % TEXT_LINES;
             row.copy_from_slice(&rows.text[line * width..][..width]);
         }
-    }
-}
-
-/// Pixels that appear in the window all at once: a capture never sees half of a picture.
-struct Picture {
-    dc: HDC,
-    size: SIZE,
-    pixels: *mut u32,
-}
-
-impl Picture {
-    fn new(width: usize, height: usize) -> Result<Self> {
-        let size = SIZE {
-            cx: width as i32,
-            cy: height as i32,
-        };
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size.cx,
-                biHeight: -size.cy, // top row first
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels = std::ptr::null_mut();
-        // SAFETY: both objects live until the program ends.
-        let dc = unsafe {
-            let dc = CreateCompatibleDC(None);
-            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0)?;
-            SelectObject(dc, bitmap.into());
-            dc
-        };
-        if pixels.is_null() {
-            return Err("no memory for the picture".into());
-        }
-        let pixels = pixels.cast();
-        Ok(Self { dc, size, pixels })
-    }
-
-    fn pixels(&mut self) -> &mut [u32] {
-        let length = self.size.cx as usize * self.size.cy as usize;
-        // SAFETY: the bitmap has exactly this many pixels and lives as long as the program.
-        unsafe { std::slice::from_raw_parts_mut(self.pixels, length) }
-    }
-
-    fn show(&self, window: HWND) -> Result<()> {
-        let (size, start) = (Some(&raw const self.size), POINT::default());
-        let (dc, start) = (Some(self.dc), Some(&raw const start));
-        // SAFETY: the pointers outlive the call.
-        unsafe {
-            UpdateLayeredWindow(
-                window,
-                None,
-                None,
-                size,
-                dc,
-                start,
-                COLORREF(0),
-                None,
-                ULW_OPAQUE,
-            )?;
-        }
-        Ok(())
     }
 }

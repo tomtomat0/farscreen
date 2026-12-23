@@ -7,6 +7,7 @@
 //!
 //! `--slow-link` sends through a relay whose speed is set with GET /test/limit?kbps=3000.
 
+#[cfg(windows)]
 mod awake;
 mod cast;
 mod rate;
@@ -21,8 +22,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use farscreen_video::{CaptureTarget, EncoderChoice, Stats, VideoParams};
 use serde_json::json;
-use windows::Win32::Foundation::POINT;
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 
 use crate::cast::{Cast, CastOptions, print};
 use crate::server::Server;
@@ -35,16 +34,32 @@ struct Options {
     cast: CastOptions,
 }
 
+#[cfg(windows)]
+fn primary() -> Result<CaptureTarget> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    Ok(CaptureTarget::Monitor(monitor.0 as isize))
+}
+
+/// On Wayland what the desktop's dialog gives.
+#[cfg(target_os = "linux")]
+fn primary() -> Result<CaptureTarget> {
+    let sources = farscreen_video::sources::sources();
+    let primary = (sources.iter()).find(|s| s.display.as_ref().is_some_and(|d| d.primary));
+    let source = primary.or(sources.first());
+    Ok(source.context("no screen to capture")?.target)
+}
+
 fn options() -> Result<Options> {
     let mut args = std::env::args().skip(1);
     let web = args.next().context("where is dist/web? see main.rs")?;
-    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let mut options = Options {
         web: web.into(),
         port: 4821,
         seconds: None,
         cast: CastOptions {
-            source: CaptureTarget::Monitor(monitor.0 as isize),
+            source: primary()?,
             video: VideoParams {
                 max_width: 1920,
                 max_height: 1080,

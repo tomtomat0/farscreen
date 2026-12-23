@@ -9,11 +9,22 @@ pub mod app;
 mod assets;
 pub mod desktop;
 pub mod helpers;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod profile;
 pub mod starts;
 mod stdio;
 pub mod toasts;
+#[cfg(windows)]
 pub mod windows;
+
+/// The calls to the system that app makes itself.
+#[cfg(target_os = "linux")]
+use crate::linux as system;
+#[cfg(windows)]
+use crate::windows as system;
+
+pub use system::end_process;
 
 use crate::app::{App, DriverInputs, PINNED_KEY, Parts, ToCore, discovery_options};
 use crate::desktop::Desktop;
@@ -66,11 +77,13 @@ struct Ready {
 
 /// Runs Farscreen and returns the exit code.
 pub fn run() -> i32 {
+    #[cfg(target_os = "linux")]
+    linux::set_up_memory();
     let args = Args::parse(std::env::args().skip(1));
     let profile = Profile::new(&args);
     // Before anything else, so that a start that breaks below is counted (7.2).
     let (starts, failed_before) = Starts::begin(&profile.starts_file());
-    windows::set_app_id();
+    system::set_app_id();
 
     // A headless copy has no window that a second copy could ask; the lock file keeps two
     // copies off one data folder anyway.
@@ -93,11 +106,10 @@ pub fn run() -> i32 {
     let lock = match LockFile::acquire(&profile.data_dir, LOCK_WAIT) {
         Ok(lock) => lock,
         Err(error) => {
-            let text = "An older version of Farscreen is still running. Quit it from its icon \
-                        next to the clock, then open Farscreen again.";
+            let text = system::lock_failed(&profile.data_dir, &error);
             eprintln!("{text} ({error})");
             if !profile.headless {
-                windows::show_error("Farscreen", text);
+                system::show_error("Farscreen", &text);
             }
             starts.not_counted();
             return 1;
@@ -130,7 +142,7 @@ pub fn run() -> i32 {
     );
     if profile.release
         && starts::check_first(failed_before)
-        && windows::install_dir().is_some()
+        && system::install_dir().is_some()
         && starts::rescue::offer(VERSION)
     {
         tracing::info!("an update is installed after starts that did not last");
@@ -175,6 +187,8 @@ fn run_threads(profile: Profile, lock: LockFile, starts: Starts) -> i32 {
     }
     let mut code = 0;
     if profile.headless {
+        #[cfg(target_os = "linux")]
+        linux::quit_on_signals(to_core.clone());
         let _ = to_core.blocking_send(ToCore::Begin(None));
     } else {
         let mut options = ShellOptions::new(
@@ -185,6 +199,8 @@ fn run_threads(profile: Profile, lock: LockFile, starts: Starts) -> i32 {
         options.dev = !profile.release;
         options.pinned = ready.pinned;
         options.take_focus = profile.take_focus;
+        // On a Linux desktop without tray icons, a start by hand has to show something.
+        options.show_without_tray = !profile.hidden;
         let desktop = Desktop {
             to_core: to_core.clone(),
             published: ready.published,
@@ -206,11 +222,13 @@ fn run_threads(profile: Profile, lock: LockFile, starts: Starts) -> i32 {
             }
             Err(error) => {
                 tracing::error!("the shell could not start: {error}");
-                windows::show_error("Farscreen could not start", &error.to_string());
+                system::show_error("Farscreen could not start", &error.to_string());
                 code = 1;
             }
         }
         watchdog.arm(WATCHDOG, expired);
+        #[cfg(target_os = "linux")]
+        linux::finish_despite_signals();
         let _ = to_core.blocking_send(ToCore::Quit);
     }
     let joined = core.join();
@@ -279,7 +297,7 @@ impl Drop for CoreEnds {
 /// The watchdog fired: something blocks a thread past every limit.
 fn expired() {
     tracing::error!("the shutdown hung, ending the process");
-    std::process::exit(2);
+    system::end_process(2);
 }
 
 fn core_thread(
@@ -370,7 +388,7 @@ async fn run_loop(app: &Rc<App>, inbox: &mut mpsc::Receiver<ToCore>, starts: &St
             }
             ToCore::Resume => app.resume(),
             ToCore::EndSession(done) => {
-                // An orderly end, and Windows may end the process right after the answer (7.2).
+                // An orderly end, and the system may end the process right after the answer (7.2).
                 starts.lasted();
                 let ending = app.end_session();
                 tokio::task::spawn_local(async move {
@@ -387,7 +405,7 @@ async fn run_loop(app: &Rc<App>, inbox: &mut mpsc::Receiver<ToCore>, starts: &St
 
 /// Store, state, bus and notices. Must run inside the core runtime.
 fn base_deps(profile: &Profile) -> BaseDeps {
-    let computer_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Computer".into());
+    let computer_name = system::computer_name().unwrap_or_else(|| "Computer".into());
     let store: Rc<dyn Store> = JsonStore::open(&profile.data_dir, &computer_name);
     let info = AppInfo {
         version: VERSION.into(),
@@ -422,7 +440,10 @@ fn real_parts(
         rtc_network: profile.rtc_network,
         rtc_ports: None,
     };
-    // Files Windows cannot play go through media's ffmpeg (5.2).
+    // Before the sources are listed.
+    #[cfg(target_os = "linux")]
+    farscreen_video::portal::set_token_file(profile.capture_token());
+    // Files the system cannot play go through media's ffmpeg (5.2); on Linux that is all of them.
     let engine = Engine::with_decoder(options, farscreen_media::decoder_factory());
     let platform = Platform::new(PlatformDeps {
         base: base.clone(),
@@ -434,7 +455,7 @@ fn real_parts(
         Rc::new(move || platform.close())
     };
     let install_dir = if profile.release {
-        windows::install_dir()
+        system::install_dir()
     } else {
         None
     };
@@ -451,6 +472,7 @@ fn real_parts(
         drivers: Box::new(real_drivers),
         decode_probe: decode_probe(),
         install_dir,
+        #[cfg(windows)]
         launcher: Rc::new(farscreen_update::SystemLauncher),
         shell,
         lock: Some(lock),
@@ -480,7 +502,8 @@ fn real_drivers(inputs: &DriverInputs) -> Drivers {
     }
 }
 
-/// Media Foundation's answer for media (5.3), so media does not depend on codec.
+/// Media Foundation's answer for media (5.3), so media does not depend on codec. On Linux codec
+/// knows AIFF only, and media takes no answer as "ffmpeg has to play it".
 fn decode_probe() -> DecodeProbe {
     fn decodable<T>(track: &Track<T>) -> Decodable {
         match track {

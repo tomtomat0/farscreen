@@ -3,7 +3,8 @@
 //! ffmpeg says what the peer got.
 //!
 //! `cargo test -p farscreen-app --test end_to_end -- --ignored`. They need a screen, an H.264
-//! encoder, node and ffmpeg, and run one after the other.
+//! encoder, node and ffmpeg, and run one after the other. On Linux put
+//! `crates/engine/tests/desktop.sh` in front, which makes a desktop that nobody sees or hears.
 //!
 //! The AirPlay receiver and the Chromecast are found by address, on their real ports 7000 and
 //! 8009. The others are pinned in the settings, as if the user had added them before: Windows
@@ -318,5 +319,96 @@ fn a_browser_shows_the_window_and_plays_a_file() {
     let of = |key: &str| seen["lives"][0][key].as_u64().unwrap_or(0);
     assert!(of("soundPackets") > 200 && of("soundBytes") > of("soundPackets") * 6);
     check_file(&seen["plays"][0], &file, "video/mp4");
+    check_log(data.path());
+}
+
+/// The page in a real browser: pictures and sound are decoded by it, not by our own code.
+#[test]
+#[ignore = "needs a screen, an encoder, node, ffmpeg and Chrome"]
+fn a_real_browser_shows_the_window_and_plays_a_file() {
+    let _alone = alone();
+    let (data, out) = (TempFolder::new(), TempFolder::new());
+    let file = movie(out.path(), "1280x720", FILE_SECONDS);
+    seed(data.path(), &[]);
+    let window = TestWindow::open(&["--tone"]);
+    let mut app = start(data.path(), 4826, &["--headless"]);
+    let mut peer = Peer::start("chrome", out.path(), &["--connect", "4826"]);
+    peer.listening();
+    let state = app.until("known", SOON, |s| receiver(s, "browser").is_some());
+    let id = receiver(&state, "browser").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = show_window(&mut app, &window, &id);
+    assert_eq!(session["transport"], "webrtc");
+    play_file(&mut app, &file, "media-url");
+    leave(&mut app, &id);
+    let seen = peer.finish();
+    app.quit();
+    window.close();
+    println!("real browser: {seen}");
+    assert_eq!(seen["errors"], json!([]));
+    assert_eq!(
+        (&seen["width"], &seen["height"]),
+        (&json!(1920), &json!(1080))
+    );
+    let of = |key: &str| seen[key].as_f64().unwrap();
+    assert!(of("pictures") >= 60.0, "{seen}");
+    assert!(of("readable") >= of("pictures") * 0.9, "damaged: {seen}");
+    assert!(of("distinct") >= of("pictures") * 0.8, "still: {seen}");
+    assert_eq!(of("backwards"), 0.0, "{seen}");
+    assert!(of("peak") > 0.0005, "silent: {seen}");
+    if of("peak") < 0.0015 {
+        assert!((of("hz") - 20.0).abs() < 3.0, "{seen}");
+    }
+    check_log(data.path());
+}
+
+/// The phone remote in a real browser: it pairs, shows what can be sent, starts sending, and moves
+/// the pointer once that is allowed. Not on Windows, where that would be the pointer of whoever runs
+/// the tests.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a screen, an encoder, node and Chrome"]
+fn a_phone_starts_sending_and_moves_the_pointer() {
+    use support::linux::{move_pointer, pointer};
+
+    let _alone = alone();
+    let (data, out) = (TempFolder::new(), TempFolder::new());
+    seed(data.path(), &[]);
+    let window = TestWindow::open(&[]);
+    let mut app = start(data.path(), 4827, &["--headless"]);
+    app.must(json!({ "type": "source.select", "source": window.source() }));
+    let viewer = program("viewer");
+    let args = ["--connect", "4827", "--viewer", viewer.to_str().unwrap()];
+    let mut screen = Peer::start("browser", &out.path().join("screen"), &args);
+    screen.listening();
+    let state = app.until("a remote address", SOON, |s| {
+        receiver(s, "browser").is_some() && s["server"]["remoteUrl"] != ""
+    });
+    let key = state["server"]["remoteUrl"].as_str().unwrap();
+    let key = key.split_once('#').expect("the key of the QR code").1;
+    let address = format!("http://127.0.0.1:4827/remote#{key}");
+    let mut phone = Peer::start("chrome", &out.path().join("phone"), &["--remote", &address]);
+    phone.listening();
+    app.until("paired", SOON, |s| s["remotes"] == 1);
+
+    phone.obey(&json!({ "tap": "Connect" }));
+    app.until("sending", SOON, |s| s["sessions"][0]["state"] == "active");
+    screen.event("playing", SOON);
+
+    app.must(json!({ "type": "settings.update", "patch": { "remoteInputEnabled": true } }));
+    move_pointer(600, 500);
+    phone.obey(&json!({ "tap": "Control" }));
+    phone.obey(&json!({ "drag": [100, 0] }));
+    support::linux::wait_until("the pointer further right", || pointer().0 > 650);
+    assert!((pointer().1 - 500).abs() < 20, "{:?}", pointer());
+
+    app.must(json!({ "type": "sessions.stopAll" }));
+    let seen = phone.finish();
+    assert_eq!(seen["errors"], json!([]));
+    assert_eq!(screen.finish()["errors"], json!([]));
+    app.quit();
+    window.close();
     check_log(data.path());
 }

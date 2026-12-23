@@ -5,6 +5,7 @@
     "LatencyClass": ["realtime","seconds"],
     "ReceiverAuth": ["none","password","pin","unsupported"],
     "DiscoverySource": ["bluetooth","manual","mdns","ssdp","web"],
+    "PortalSource": ["chosen","new","virtual"],
     "MediaKind": ["audio","image","video"],
     "RepeatMode": ["all","off","one"],
     "PlaybackState": ["buffering","ended","error","idle","loading","paused","playing"],

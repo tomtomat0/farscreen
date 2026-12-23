@@ -162,6 +162,10 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       RUST_TOOLCHAIN: 1.100.1-x86_64-unknown-linux-gnu
+      # What debuggers and a second build want makes 20 GB of the tests of the workspace, more than the
+      # runner has to spare. Without it they are 3 GB.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
 
@@ -179,7 +183,8 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pipewire ffmpeg \
-            xvfb xauth openbox xdotool dbus dbus-x11 python3-dbusmock pulseaudio pulseaudio-utils \
+            xvfb xauth openbox xdotool x11-xkb-utils dbus dbus-x11 python3-dbusmock pulseaudio pulseaudio-utils \
+            pipewire pipewire-pulse wireplumber \
             rpm desktop-file-utils appstream lintian shellcheck
 
       - name: Install
@@ -217,10 +222,31 @@ jobs:
         working-directory: rust
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # With a display and a session bus of their own, as on a desktop with X11.
+      # With a display and a session bus of their own, as on a desktop with X11. Without -noreset the
+      # X server would begin anew, and number its monitors anew, whenever no test is connected.
       - name: cargo test
         working-directory: rust
-        run: xvfb-run -a -s '-screen 0 1280x720x24' dbus-run-session -- cargo test --workspace --locked
+        run: xvfb-run -a -s '-screen 0 1280x720x24 -noreset' dbus-run-session -- cargo test --workspace --locked
+
+      # The tests that are ignored by default, because they need a screen, a sound server, ffmpeg, node
+      # or Chrome: the whole program with every kind of receiver is among them. desktop.sh makes an X
+      # server and a PipeWire that nobody sees or hears. Left out are measurements for people, the
+      # memory table (17 minutes, only for a release build), what another script starts, and what the
+      # PipeWire 0.3 of this system cannot do: its element pipewiresink, with which the tests of the
+      # portal play the desktop, hands out no pictures, and about once a minute a tone is interrupted,
+      # which two tests of sound do not allow. With PulseAudio, the sound server of this system, those
+      # two run.
+      - name: cargo test on a desktop
+        timeout-minutes: 45
+        working-directory: rust
+        run: |
+          crates/engine/tests/desktop.sh cargo test --workspace --locked --no-fail-fast -- \
+            --ignored --test-threads 1 \
+            --skip speed --skip the_time_for_one_picture --skip throughput_of_one_large_file \
+            --skip memory_ --skip sessions_with_sound_leave_no_handles \
+            --skip helper_without_display --skip answers_are_those_of_the_typescript \
+            --skip portal::tests:: --skip tests::portal:: \
+            --skip pipewire::tone_and_silence --skip pipewire::mutes
 
       - name: Release build
         working-directory: rust
@@ -261,10 +287,22 @@ jobs:
             kill -0 "$run" 2>/dev/null || break
             sleep 1
           done
-          kill "$run" 2>/dev/null || true
           if [ -z "$ok" ]; then cat "$RUNNER_TEMP/farscreen.log"; echo "Farscreen did not answer" >&2; exit 1; fi
+          # Asked to end, as at the end of a session, it does so in order and with 0.
+          kill "$(pgrep -x farscreen)"
+          wait "$run"
           sudo apt-get remove -y farscreen
           left=$(find /usr/bin /usr/share/applications /usr/share/icons /usr/share/metainfo -name '*farscreen*')
+          if [ -n "$left" ]; then echo "left behind: $left" >&2; exit 1; fi
+
+          # The .tar.gz for one user, which needs no root and is removed by its own script.
+          mkdir "$RUNNER_TEMP/tar"
+          tar -xzf out/release-linux/*.tar.gz -C "$RUNNER_TEMP/tar"
+          sh "$RUNNER_TEMP"/tar/*/install.sh
+          desktop-file-validate "$HOME/.local/share/applications/app.farscreen.desktop"
+          test -x "$HOME/.local/bin/farscreen"
+          sh "$HOME/.local/share/farscreen/uninstall.sh"
+          left=$(find "$HOME/.local" -name '*farscreen*')
           if [ -n "$left" ]; then echo "left behind: $left" >&2; exit 1; fi
 
       - uses: actions/upload-artifact@v4

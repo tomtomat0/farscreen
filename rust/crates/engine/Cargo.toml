@@ -43,5 +43,7 @@ windows = { workspace = true, features = [
   "Win32_System_ProcessStatus",
 ] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+farscreen-media.workspace = true
+x11rb.workspace = true
+zbus.workspace = true

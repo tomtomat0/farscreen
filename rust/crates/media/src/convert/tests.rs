@@ -637,7 +637,11 @@ async fn convert_real(
     decode.extend(strings(["-f", "null", "-"]));
     let r = run(spawner, &ffmpeg, &decode, Duration::from_secs(120), 1 << 20).await;
     assert_eq!(r.code, Some(0));
-    assert_eq!(r.stderr.trim(), "", "{name} decodes cleanly");
+    // ffmpeg 4 of Ubuntu 22.04 says so of two pictures in one tick of its raw output, which is no
+    // damage.
+    let ticks = |line: &&str| cfg!(windows) || !line.contains("non monotonically increasing dts");
+    let said: Vec<&str> = r.stderr.trim().lines().filter(ticks).collect();
+    assert_eq!(said.join("\n"), "", "{name} decodes cleanly");
     let streams = json["streams"].as_array().cloned().unwrap_or_default();
     let of = |kind: &str| streams.iter().find(|s| s["codec_type"] == kind).cloned();
     Converted {
@@ -914,8 +918,14 @@ async fn hls_real(spawner: &Spawner, tools: &Detected, video: &[&str], early: f6
     let input = root.path().join("input.mkv");
     let input_text = input.to_string_lossy().into_owned();
     let mut make: Vec<&str> = SURROUND_SOURCE.to_vec();
-    make[3] = "testsrc2=s=320x180:r=24:d=12";
-    make[7] = "sine=d=12:sample_rate=48000";
+    if cfg!(windows) {
+        make[3] = "testsrc2=s=320x180:r=24:d=12";
+        make[7] = "sine=d=12:sample_rate=48000";
+    } else {
+        make[3] =
+            "color=black:s=320x180:r=24:d=12,drawbox=c=white:t=fill:enable='between(t,5,5.25)'";
+        make[7] = "sine=d=12:sample_rate=48000,volume=0:enable='not(between(t,5,5.25))'";
+    }
     make.extend(["-map", "[a]", "-c:v", "libx264"]);
     make.extend(video);
     make.extend(["-c:a", "ac3", &input_text]);
@@ -1006,7 +1016,15 @@ async fn hls_real(spawner: &Spawner, tools: &Detected, video: &[&str], early: f6
     };
     let (vs, as_) = (start(v), start(a));
     eprintln!("hls {video:?}: duration {duration}, video starts {vs}, sound {as_}");
+    #[cfg(windows)]
     assert!((vs - as_).abs() < 0.15, "starts {vs} / {as_}");
+    // The start times differ more with ffmpeg 4 of Ubuntu 22.04, so what is seen is compared with
+    // what is heard.
+    #[cfg(target_os = "linux")]
+    {
+        let (flash, beep) = flash_and_beep(&spawner, &ffmpeg, &out).await;
+        assert!((flash - beep).abs() < 0.15, "seen {flash}, heard {beep}");
+    }
     assert!(
         duration > 9.4 && duration < 10.6 + early,
         "duration {duration}"
@@ -1026,6 +1044,30 @@ async fn hls_real(spawner: &Spawner, tools: &Detected, video: &[&str], early: f6
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(!dir.exists());
+}
+
+/// When a black and silent film is white for the first time, and when it is loud.
+#[cfg(target_os = "linux")]
+async fn flash_and_beep(spawner: &Spawner, ffmpeg: &Path, film: &Path) -> (f64, f64) {
+    let mut args = strings(["-hide_banner", "-nostdin", "-i", film.to_str().unwrap()]);
+    args.extend(strings([
+        "-vf",
+        "blackdetect=d=0.1:pix_th=0.5",
+        "-af",
+        "silencedetect=n=-30dB:d=0.1",
+        "-f",
+        "null",
+        "-",
+    ]));
+    let r = run(spawner, ffmpeg, &args, Duration::from_secs(60), 1 << 20).await;
+    let first = |name: &str| -> f64 {
+        let found = r.stderr.split_once(name).map(|(_, rest)| rest.trim_start());
+        let number = found.and_then(|rest| rest.split([' ', '\n', '\r']).next());
+        number
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no {name} in {}", r.stderr))
+    };
+    (first("black_end:"), first("silence_end:"))
 }
 
 /// A conversion whose ffmpeg runs and writes nothing.

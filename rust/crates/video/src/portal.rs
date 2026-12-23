@@ -67,9 +67,18 @@ pub fn set_token_file(path: impl Into<PathBuf>) {
     tokens.file = Some(path);
 }
 
+/// The user has just chosen to send this, so the desktop may open its dialog for the next start.
+/// Every other start, as after a failure, only goes on with what was shared before: it ends with
+/// [`VideoError::NeedsDialog`] where the desktop would have to ask, and with
+/// [`VideoError::SourceGone`] where the user has stopped sharing in the desktop meanwhile.
+pub fn may_ask(choice: Choice) {
+    crate::capture::portal::may_ask(choice);
+}
+
 /// Makes the next start of [`Choice::New`] open the dialog, also within the seconds that a session
-/// is kept for a pipeline that starts over. For when somebody wants to choose something else right
-/// after a stop. What a pipeline still shows is left alone.
+/// is kept for a pipeline that starts over, and also while another pipeline shows what was chosen
+/// before. For when somebody wants to choose something else. What a pipeline shows is left alone;
+/// [`Pipeline::set_source`](crate::Pipeline::set_source) with the same source makes it ask too.
 pub fn ask_again() {
     crate::capture::portal::let_go(Choice::New);
 }
@@ -340,6 +349,14 @@ pub(crate) mod tests {
     /// The address of the bus with the portal of a test, in place of the session's.
     pub(crate) static BUS: Mutex<Option<String>> = Mutex::new(None);
 
+    /// Of a portal that shares these kinds of sources.
+    pub(crate) fn offer_of(sources: u32) -> Offer {
+        Offer {
+            sources,
+            ..Offer::default()
+        }
+    }
+
     /// Forgets what was learned from another portal, and everything that was chosen.
     pub(crate) fn begin_with(bus: Option<String>) {
         *BUS.lock() = bus;
@@ -352,6 +369,7 @@ pub(crate) mod tests {
         look.known = None;
         drop(look);
         *TOKENS.lock() = Tokens::default();
+        crate::capture::portal::forget_wishes();
     }
 
     #[test]

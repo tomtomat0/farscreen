@@ -5,9 +5,9 @@ use crate::app::{AppEvent, END_SESSION_LIMIT, SUSPEND_LIMIT, ToCore};
 use farscreen_core::PublishedState;
 use farscreen_model::{AppState, CommandOrigin, SourceSpec, Theme};
 use farscreen_shell::{
-    CommandResult, NamedSource, Origin, Reply, ShellEvent, ShellHandle, ShellHandler, ThemeChoice,
-    TrayQueue, TrayQueueItem, TrayReceiver, TraySession, TraySettings, TraySource, TrayState,
-    TrayUpdate,
+    CommandResult, NamedSource, Origin, Reply, ShellError, ShellEvent, ShellHandle, ShellHandler,
+    ThemeChoice, TrayQueue, TrayQueueItem, TrayReceiver, TraySession, TraySettings, TraySource,
+    TrayState, TrayUpdate,
 };
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -82,7 +82,8 @@ impl ShellHandler for Desktop {
             ShellEvent::Hotkey(id) => AppEvent::Hotkey(id),
             ShellEvent::HotkeyRefused { id, error } => {
                 tracing::warn!("hotkey {id} was refused: {error}");
-                AppEvent::HotkeyRefused(id)
+                let reason = refusal(&error);
+                AppEvent::HotkeyRefused { id, reason }
             }
             ShellEvent::Problem(error) => {
                 tracing::warn!("shell: {error}");
@@ -118,6 +119,20 @@ pub fn wait_for_core(
         let _ = finished.recv_timeout(limit);
     }
     started.elapsed()
+}
+
+/// Why a shortcut does not work and what helps, where the shell knows more than that another app
+/// has it.
+fn refusal(error: &ShellError) -> Option<String> {
+    match error {
+        #[cfg(target_os = "linux")]
+        ShellError::System { what, detail } => {
+            let mut detail = detail.chars();
+            let first = detail.next()?.to_uppercase();
+            Some(format!("{what}. {first}{}.", detail.as_str()))
+        }
+        _ => None,
+    }
 }
 
 fn shell_result(result: farscreen_model::CommandResult) -> CommandResult {
@@ -204,6 +219,19 @@ mod tests {
         state.selected_source = Some(screen());
         let json = serde_json::to_string(&state).unwrap();
         assert_eq!(tray_state(&state), TrayState::from_json(&json).unwrap());
+    }
+
+    /// Only the Linux shell knows more than that the keys are taken.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_shortcut_is_explained() {
+        let error = ShellError::System {
+            what: "the desktop was not asked for it yet",
+            detail: "choose it once more in Settings".into(),
+        };
+        let text = "the desktop was not asked for it yet. Choose it once more in Settings.";
+        assert_eq!(refusal(&error).as_deref(), Some(text));
+        assert_eq!(refusal(&ShellError::Hotkey("F99".into())), None);
     }
 
     #[test]

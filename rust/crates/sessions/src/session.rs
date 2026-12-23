@@ -10,7 +10,7 @@
 mod connect;
 mod deliver;
 
-use crate::plan::LivePlan;
+use crate::plan::{LivePlan, PlanSource};
 use crate::queue::{CurrentMedia, MediaSnapshot, Member, Outcome, current_position};
 use crate::shared::{SharedStreams, StreamLease};
 use farscreen_core::{
@@ -21,7 +21,8 @@ use farscreen_core::{
 };
 use farscreen_model::{
     AuthPrompt, AuthPromptKind, ErrorCode, FarscreenError, LatencyClass, MediaItem, NoticeLevel,
-    PlaybackState, PlaybackStatus, Receiver, SessionState, SessionStats, SourceSpec, TransportKind,
+    PlaybackState, PlaybackStatus, PortalSource, Receiver, SessionState, SessionStats, SourceSpec,
+    TransportKind,
 };
 use futures_util::FutureExt;
 use std::any::Any;
@@ -143,7 +144,7 @@ pub(crate) trait Host {
     fn media_progress(&self);
     fn changed(&self);
     /// The captured window or screen is gone.
-    fn source_ended(&self, source: SourceSpec);
+    fn source_ended(&self, source: SourceSpec, reason: &str);
     /// The session is over, closed here or by the receiver.
     fn removed(&self, session: &Rc<Session>);
 }
@@ -307,6 +308,8 @@ impl Timers {
 
 struct State {
     desired: SourceSpec,
+    /// `desired` was shown, and this only takes it up again after a failure.
+    resuming: bool,
     state: SessionState,
     transport: Option<TransportKind>,
     latency: Option<LatencyClass>,
@@ -474,6 +477,7 @@ impl Session {
             host,
             st: RefCell::new(State {
                 desired: source,
+                resuming: false,
                 state: SessionState::Connecting,
                 transport: None,
                 latency: None,
@@ -592,6 +596,23 @@ impl Session {
         self.st.borrow().desired.clone()
     }
 
+    /// The current wish was shown before, and a failure interrupted it since.
+    pub fn resuming(&self) -> bool {
+        self.st.borrow().resuming
+    }
+
+    /// What to plan for the current wish; None for the queue. Taking up again what the user chose
+    /// in the desktop's dialog is no reason to ask once more, however long the receiver was away.
+    fn plan_source(&self) -> Option<PlanSource> {
+        let st = self.st.borrow();
+        if st.resuming && st.desired.portal() == Some(PortalSource::New) {
+            return Some(PlanSource::Desktop {
+                source_id: PortalSource::Chosen.id().to_owned(),
+            });
+        }
+        PlanSource::of(&st.desired)
+    }
+
     pub fn failed(&self) -> bool {
         self.st.borrow().state == SessionState::Error
     }
@@ -636,11 +657,7 @@ impl Session {
 
     /// Key of the plan for the current live source, when it applies.
     pub fn wanted_key(&self) -> Option<String> {
-        let (closed, desired) = {
-            let st = self.st.borrow();
-            (st.closed, st.desired.clone())
-        };
-        let source = crate::plan::PlanSource::of(&desired).filter(|_| !closed)?;
+        let source = self.plan_source().filter(|_| !self.is_closed())?;
         let caps = self.svc.engine.known_capabilities()?;
         let receiver = self.receiver()?;
         self.plan(&source, &receiver, &caps)
@@ -659,6 +676,7 @@ impl Session {
             }
             st.paused = false;
             st.desired = source;
+            st.resuming = false;
             st.attempts = 0;
         }
         self.apply();
@@ -1063,7 +1081,7 @@ impl Session {
                 self.receiver_id
             );
             if let Some(host) = self.host() {
-                host.source_ended(desired);
+                host.source_ended(desired, &error.message);
             }
         } else {
             self.handle_failure(&error);
@@ -1102,6 +1120,8 @@ impl Session {
             {
                 let mut st = self.st.borrow_mut();
                 st.timers.healthy = None;
+                // A wish that never came true begins from the start.
+                st.resuming |= !st.working && st.last.is_none();
                 st.timers.retry = Some(Instant::now() + backoff[st.attempts]);
                 st.attempts += 1;
             }
@@ -1357,7 +1377,7 @@ impl Session {
         match error {
             Some(e) if e.code == ErrorCode::SourceGone && desktop => {
                 if let Some(host) = self.host() {
-                    host.source_ended(desired);
+                    host.source_ended(desired, &e.message);
                 }
             }
             _ => {

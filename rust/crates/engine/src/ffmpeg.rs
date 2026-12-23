@@ -1,5 +1,5 @@
-//! Files that Windows cannot decode, decoded by media's ffmpeg through core's [`FileDecoder`]
-//! (section 5.2, item 4), shown to the player as the [`Media`] it already plays.
+//! Files that codec cannot decode, on Linux nearly all, decoded by media's ffmpeg through core's
+//! [`FileDecoder`] (section 5.2, item 4), shown to the player as the [`Media`] it already plays.
 //!
 //! A decoder's reads block until ffmpeg delivers, and a seek starts ffmpeg again. So one reader
 //! thread per file owns the decoder and reads ahead into two small queues; the player only waits
@@ -48,13 +48,19 @@ impl FfmpegMedia {
     /// Opens the file on the calling thread, which may take seconds, then starts reading ahead.
     pub(crate) fn open(factory: &DecoderFactory, request: &DecodeRequest) -> Result<Self, String> {
         let decoder = factory(request).map_err(|err| err.to_string())?;
+        // Without a picture nothing has told yet whether ffmpeg can read this. Where it reads every
+        // file, silence would look like a very short song.
+        let must_sound = cfg!(target_os = "linux")
+            && request.sound
+            && !request.picture
+            && request.start_sec <= 0.0;
         let format = decoder.picture_format();
         let (orders, inbox) = crossbeam_channel::unbounded();
         let (sound_to, sound) = crossbeam_channel::bounded(SOUND_AHEAD);
         let (pictures_to, pictures) = crossbeam_channel::bounded(PICTURES_AHEAD);
         std::thread::Builder::new()
             .name("farscreen-ffmpeg-reader".into())
-            .spawn(move || read_ahead(decoder, &inbox, &sound_to, &pictures_to))
+            .spawn(move || read_ahead(decoder, must_sound, &inbox, &sound_to, &pictures_to))
             .map_err(|err| err.to_string())?;
         Ok(Self {
             generation: Cell::new(0),
@@ -164,9 +170,11 @@ fn seconds(at: f64) -> Duration {
     Duration::try_from_secs_f64(at).unwrap_or_default()
 }
 
-/// The reader thread: reads both tracks ahead until the player is gone.
+/// The reader thread: reads both tracks ahead until the player is gone. With `must_sound`, no sound
+/// at all is an error.
 fn read_ahead(
     mut decoder: Box<dyn FileDecoder>,
+    mut must_sound: bool,
     orders: &Receiver<Order>,
     sound: &Sender<Read<PcmChunk>>,
     pictures: &Sender<Read<Nv12Frame>>,
@@ -189,6 +197,7 @@ fn read_ahead(
         if let Some(Order::Seek(next, at)) = newest {
             generation = next;
             (sound_over, pictures_over) = (false, false);
+            must_sound = false;
             failed = decoder.seek(at).err().map(|err| {
                 tracing::warn!(%err, "ffmpeg could not seek");
                 err.to_string()
@@ -199,8 +208,12 @@ fn read_ahead(
         if !sound_over && !sound.is_full() {
             let read = match &failed {
                 Some(text) => Err(text.clone()),
-                None => decoder.read_pcm(PCM_READ).map_err(|err| err.to_string()),
+                None => match decoder.read_pcm(PCM_READ) {
+                    Ok(None) if must_sound => Err("no sound that it can decode".into()),
+                    read => read.map_err(|err| err.to_string()),
+                },
             };
+            must_sound = false;
             sound_over = !matches!(read, Ok(Some(_)));
             busy = true;
             if sound.send((generation, read)).is_err() {

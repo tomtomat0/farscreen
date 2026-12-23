@@ -72,7 +72,8 @@ pub enum ShellEvent {
     Hotkey(u16),
     /// Mostly because another program uses the same keys. On Wayland also because the desktop has no
     /// shortcuts for programs, or has not been asked for these yet, see
-    /// [`ShellHandle::set_hotkeys`].
+    /// [`ShellHandle::set_hotkeys`]. There the error is a `System` that can be shown to the user: `what`
+    /// is the reason and `detail` mostly what helps, both parts of a sentence.
     HotkeyRefused { id: u16, error: ShellError },
     /// Something did not work; the shell goes on.
     Problem(ShellError),

@@ -713,6 +713,7 @@ dependencies = [
  "farscreen-store",
  "farscreen-streams",
  "farscreen-update",
+ "farscreen-video",
  "libc",
  "parking_lot",
  "serde",
@@ -723,6 +724,8 @@ dependencies = [
  "url",
  "windows 0.101.0",
  "winresource",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]
@@ -841,16 +844,18 @@ dependencies = [
  "crossbeam-channel",
  "farscreen-codec",
  "farscreen-core",
+ "farscreen-media",
  "farscreen-model",
  "farscreen-rtc",
  "farscreen-video",
  "futures-util",
- "libc",
  "parking_lot",
  "thiserror",
  "tokio",
  "tracing",
  "windows 0.101.0",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]

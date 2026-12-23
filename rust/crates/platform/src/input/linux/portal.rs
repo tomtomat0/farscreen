@@ -30,7 +30,8 @@ const REFUSED: &str =
     "Remote control of this computer was not allowed. Farscreen asks again after it is restarted.";
 const ENDED: &str =
     "The desktop ended remote control of this computer. Restart Farscreen to use it again.";
-const MISSING: &str = "This desktop does not let Farscreen control the pointer and the keyboard.";
+const MISSING: &str = "This desktop does not let Farscreen control the pointer and the keyboard. It \
+                       needs xdg-desktop-portal with a part for remote control.";
 
 const LOCKED: &str = "The screen of this computer is locked. Unlock it to control it from here.";
 

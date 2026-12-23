@@ -1,18 +1,38 @@
 //! Farscreen.exe from the outside: start, a command and shutdown with `--headless --stdio`,
 //! standby, the end of the session with a slow core, WM_CLOSE from another program and the count
-//! of starts that did not last (ARCHITECTURE.md 2.6, 2.7, 7.2, 8).
+//! of starts that did not last (ARCHITECTURE.md 2.6, 2.7, 7.2, 8). What only Linux has, signals and
+//! logind among it, is in `process/linux.rs`.
 //!
-//! Every copy binds 127.0.0.1 on a port of its own in 4878-4889 and keeps its data in a temp
+//! Every copy binds 127.0.0.1 on a port of its own in 4878-4899 and keeps its data in a temp
 //! folder. Each is killed by its process handle if a test fails.
 
 mod support;
+
+#[cfg(target_os = "linux")]
+#[path = "process/linux.rs"]
+mod linux;
 
 use farscreen_core::testing::TempFolder;
 use serde_json::json;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use support::{EXE, Farscreen, QUIT_LIMIT, START_LIMIT, log, not_first_run};
+#[cfg(windows)]
+use support::not_first_run;
+use support::{EXE, Farscreen, QUIT_LIMIT, START_LIMIT, log};
+
+/// What a second copy on the same data says.
+const OTHER_COPY: &str = if cfg!(windows) {
+    "An older version of Farscreen is still running"
+} else {
+    "Another copy of Farscreen is still running"
+};
+/// A line of `muted-devices.txt` for a device that does not exist.
+const NO_DEVICE: &str = if cfg!(windows) {
+    "farscreen-test-no-such-device"
+} else {
+    "mute\tfarscreen-test-no-such-device"
+};
 
 #[test]
 fn start_a_command_and_quit_within_limits() {
@@ -60,7 +80,7 @@ fn the_end_of_stdin_quits() {
 fn a_device_left_muted_by_a_crash_is_unmuted_at_the_start() {
     let data = TempFolder::new();
     let marker = data.path().join("muted-devices.txt");
-    std::fs::write(&marker, "farscreen-test-no-such-device").unwrap();
+    std::fs::write(&marker, NO_DEVICE).unwrap();
     let mut app = Farscreen::start(data.path(), 4878, &["--headless"]);
     app.report("ready", START_LIMIT);
     app.send(json!({ "control": "quit" }));
@@ -123,7 +143,9 @@ fn the_end_of_the_session_does_not_wait_for_a_slow_core() {
     assert_eq!(app.exit(QUIT_LIMIT), Some(0));
 }
 
-/// The real shell, without a window that takes focus: another program closes us.
+/// The real shell, without a window that takes focus: another program closes us. For Linux see
+/// `process/linux.rs`.
+#[cfg(windows)]
 #[test]
 fn wm_close_from_outside_runs_the_shutdown() {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -178,6 +200,7 @@ fn wm_close_from_outside_runs_the_shutdown() {
 
 /// A panic on the core thread ends the program, tray included, instead of leaving an icon whose
 /// menu does nothing; the start counts as one that did not last (7.2).
+#[cfg(windows)]
 #[test]
 fn a_broken_core_thread_ends_the_program() {
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
@@ -263,10 +286,7 @@ fn a_second_copy_on_the_same_data_does_not_start() {
         .expect("the second copy runs");
     assert_eq!(second.status.code(), Some(1));
     let said = String::from_utf8_lossy(&second.stderr);
-    assert!(
-        said.contains("An older version of Farscreen is still running"),
-        "{said}"
-    );
+    assert!(said.contains(OTHER_COPY), "{said}");
     // The count of the first start is left as it was (7.2).
     let starts = std::fs::read_to_string(data.path().join("starts")).unwrap_or_default();
     assert_eq!(starts.trim(), "1");

@@ -23,6 +23,28 @@ use crate::error::{Result, ShellError};
 /// Its name has stayed the same through all versions with this interface.
 const LIBRARY: &CStr = c"libwebkit2gtk-4.1.so.0";
 
+/// GLib's own way to load a library, which glib-sys does not have.
+#[repr(C)]
+struct GModule {
+    _private: [u8; 0],
+}
+
+const G_MODULE_BIND_LAZY: c_int = 1;
+const G_MODULE_BIND_LOCAL: c_int = 2;
+
+#[link(name = "gmodule-2.0")]
+unsafe extern "C" {
+    fn g_module_open(name: *const c_char, flags: c_int) -> *mut GModule;
+    fn g_module_symbol(
+        module: *mut GModule,
+        name: *const c_char,
+        symbol: *mut *mut c_void,
+    ) -> gboolean;
+    fn g_module_error() -> *const c_char;
+    #[cfg(test)]
+    fn g_module_close(module: *mut GModule) -> gboolean;
+}
+
 pub type UriSchemeCallback = unsafe extern "C" fn(*mut GObject, gpointer);
 
 macro_rules! functions {
@@ -33,13 +55,14 @@ macro_rules! functions {
 
         impl WebKit {
             /// # Safety
-            /// `library` is WebKitGTK 4.1, from `dlopen`.
-            unsafe fn load(library: *mut c_void) -> Result<Self, String> {
+            /// `library` is WebKitGTK 4.1, from `g_module_open`.
+            unsafe fn load(library: *mut GModule) -> Result<Self, String> {
                 $(
                     let name = concat!(stringify!($name), "\0");
+                    let mut $name = std::ptr::null_mut();
                     // SAFETY: the name ends with zero. This also finds functions of the libraries
                     // that WebKitGTK needs itself.
-                    let $name = unsafe { libc::dlsym(library, name.as_ptr().cast()) };
+                    unsafe { g_module_symbol(library, name.as_ptr().cast(), &mut $name) };
                     if $name.is_null() {
                         return Err(format!("{} is missing", stringify!($name)));
                     }
@@ -102,14 +125,19 @@ functions! {
 }
 
 /// Loads it at the first call; it stays for the rest of the run, as GObject types cannot go again.
+///
+/// Not with `dlopen`: that holds the lock of the loader while libsoup, which comes with WebKitGTK,
+/// asks for the one of GModule as it starts. GStreamer loads its plugins on other threads, taking
+/// the same two locks the other way round, and then both wait for ever.
 pub fn webkit() -> Result<&'static WebKit> {
     static FOUND: OnceLock<Result<WebKit, String>> = OnceLock::new();
     let found = FOUND.get_or_init(|| {
-        // SAFETY: a constant name; `dlerror` belongs to the failed call right before it.
+        // SAFETY: a constant name; the message belongs to the failed call right before it.
         unsafe {
-            let library = libc::dlopen(LIBRARY.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            let flags = G_MODULE_BIND_LAZY | G_MODULE_BIND_LOCAL;
+            let library = g_module_open(LIBRARY.as_ptr(), flags);
             if library.is_null() {
-                let why = libc::dlerror();
+                let why = g_module_error();
                 return Err(if why.is_null() {
                     String::new()
                 } else {
@@ -131,4 +159,46 @@ pub fn webkit() -> Result<&'static WebKit> {
             why,
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::SeqCst},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    /// As the check of the encoders does in the first seconds of the program.
+    #[test]
+    fn loading_goes_well_beside_others_that_load() {
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let (begun, others) = mpsc::channel();
+        thread::spawn(move || {
+            while !stop.load(SeqCst) {
+                // SAFETY: a library that this program uses anyway, so it is not loaded anew. It is
+                // closed, as GModule would only look into its own list the next time.
+                unsafe {
+                    let name = c"libgtk-3.so.0".as_ptr();
+                    g_module_close(g_module_open(name, G_MODULE_BIND_LAZY));
+                }
+                let _ = begun.send(());
+            }
+        });
+        others.recv().unwrap();
+        let (tell, told) = mpsc::channel();
+        thread::spawn(move || tell.send(webkit().map(|_| ()).map_err(|e| e.to_string())));
+        let loaded = told.recv_timeout(Duration::from_secs(60));
+        done.store(true, SeqCst);
+        match loaded.expect("loading hangs") {
+            Ok(()) => {}
+            Err(why) => println!("not tested: {why}"),
+        }
+    }
 }

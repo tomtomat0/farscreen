@@ -4,6 +4,9 @@
 //! desktop's dialog if need be, and everybody who wants the same choice meanwhile waits for the
 //! same answer. When nobody wants its pictures any more, the session stays for a few seconds, so
 //! that a pipeline that starts over after a failure does not ask the user again.
+//!
+//! The dialog belongs to a wish of the user, see [`crate::portal::may_ask`]. A start without one, for
+//! a receiver that was away for example, takes up what was shared before or fails.
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
@@ -48,6 +51,12 @@ const IDLE_STEP: Duration = Duration::from_secs(1);
 /// How soon to look again when every buffer is in use.
 const RETRY_BUFFER: Duration = Duration::from_millis(4);
 
+/// How long a wish of the user counts. The receiver may first want a code that is typed in.
+const WISH: Duration = Duration::from_secs(180);
+/// How long the desktop may take to share again without a question. After that it has opened its
+/// dialog all the same, as for a window that is closed now.
+const UNASKED: Duration = Duration::from_secs(4);
+
 /// How often and how soon to try again to begin, before the dialog. The part of the portal that
 /// belongs to GNOME 46 crashes when a dialog is withdrawn, and takes a moment to come back.
 const RETRIES: u32 = 4;
@@ -62,12 +71,64 @@ const WHAT: &str = "ask the desktop to share the screen";
 /// The sessions of this process.
 static CASTS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
+/// What the user chose to send and nothing has started yet, and since when.
+static WISHES: Mutex<Vec<(Choice, Instant)>> = Mutex::new(Vec::new());
+/// The user stopped sharing in the desktop while no pipeline was there to hear it. Without the extra
+/// screen, then the extra screen.
+static STOPPED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+fn stopped(choice: Choice) -> &'static AtomicBool {
+    &STOPPED[usize::from(choice == Choice::Virtual)]
+}
+
+/// See [`crate::portal::may_ask`].
+pub(crate) fn may_ask(choice: Choice) {
+    stopped(choice).store(false, Ordering::Release);
+    let shared = (CASTS.lock().iter()).any(|e| e.users > 0 && e.is_usable(choice));
+    // Whoever starts now joins in, and the wish would be left for a start that nobody wished for.
+    if !shared {
+        wish(choice);
+    }
+}
+
+fn wish(choice: Choice) {
+    let mut wishes = WISHES.lock();
+    wishes.retain(|(other, _)| *other != choice);
+    wishes.push((choice, Instant::now()));
+}
+
+fn take_wish(choice: Choice) -> bool {
+    let mut wishes = WISHES.lock();
+    wishes.retain(|(_, since)| since.elapsed() < WISH);
+    let before = wishes.len();
+    wishes.retain(|(other, _)| *other != choice);
+    wishes.len() < before
+}
+
+#[cfg(test)]
+pub(crate) fn forget_wishes() {
+    WISHES.lock().clear();
+    for stopped in &STOPPED {
+        stopped.store(false, Ordering::Release);
+    }
+}
+
 struct Entry {
     choice: Choice,
     cast: Arc<Cast>,
     users: usize,
     /// Since when there are none.
     idle: Option<Instant>,
+}
+
+impl Entry {
+    fn is_outdated(&self) -> bool {
+        self.cast.board.outdated.load(Ordering::Acquire)
+    }
+
+    fn is_usable(&self, choice: Choice) -> bool {
+        self.choice == choice && !self.is_outdated() && !self.cast.board.is_closed()
+    }
 }
 
 /// A session, seen from all threads.
@@ -105,11 +166,16 @@ impl Cast {
 pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
     // Nobody should have to answer a dialog in vain.
     check_installed()?;
+    let wished = take_wish(choice);
     let mut casts = CASTS.lock();
-    if let Some(entry) = casts
-        .iter_mut()
-        .find(|entry| entry.choice == choice && !entry.cast.board.is_closed())
-    {
+    let mut found = casts.iter().position(|entry| entry.is_usable(choice));
+    if found.is_none() && choice == Choice::Last {
+        // What was chosen last may be shared already, as something new.
+        found = (casts.iter())
+            .position(|entry| entry.is_usable(Choice::New) && !entry.cast.board.is_asking());
+    }
+    if let Some(index) = found {
+        let entry = &mut casts[index];
         entry.users += 1;
         entry.idle = None;
         let cast = Arc::clone(&entry.cast);
@@ -126,20 +192,25 @@ pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
     std::thread::Builder::new()
         .name("farscreen-portal".into())
         .spawn(move || {
-            let work = || runtime()?.block_on(serve(&own, choice));
+            let work = || runtime()?.block_on(serve(&own, choice, wished));
             let result = catch("the portal thread", work).and_then(|result| result);
             if let Err(err) = &result {
                 tracing::info!(%err, ?choice, "sharing the screen ended");
             }
+            let ended = matches!(result, Err(VideoError::SourceGone));
             own.board.close(result.err());
             // Nobody will come for its last picture.
-            CASTS
-                .lock()
-                .retain(|entry| entry.users > 0 || !Arc::ptr_eq(&entry.cast, &own));
+            CASTS.lock().retain(|entry| {
+                let idle = entry.users == 0 && Arc::ptr_eq(&entry.cast, &own);
+                if idle && ended {
+                    stopped(choice).store(true, Ordering::Release);
+                }
+                !idle
+            });
         })
         .map_err(|err| VideoError::Thread(err.to_string()))?;
     // One that has ended is of no use to anybody new.
-    casts.retain(|entry| entry.choice != choice);
+    casts.retain(|entry| entry.choice != choice || entry.is_outdated());
     casts.push(Entry {
         choice,
         cast: Arc::clone(&cast),
@@ -149,16 +220,22 @@ pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
     Ok((board, Portal { cast }))
 }
 
-/// Ends the session of [`Choice::New`] that a stopped pipeline left behind, see
-/// [`crate::portal::ask_again`].
+/// Whoever starts from now on gets a session of its own, with a dialog, and one that a stopped pipeline left
+/// behind ends. See [`crate::portal::ask_again`].
 pub(crate) fn let_go(choice: Choice) {
+    stopped(choice).store(false, Ordering::Release);
+    wish(choice);
     let mut casts = CASTS.lock();
     casts.retain(|entry| {
-        let unused = entry.choice == choice && entry.users == 0;
-        if unused {
+        if entry.choice != choice {
+            return true;
+        }
+        let used = entry.users > 0;
+        entry.cast.board.outdated.store(true, Ordering::Release);
+        if !used {
             entry.cast.wake.notify_one();
         }
-        !unused
+        used
     });
 }
 
@@ -186,8 +263,9 @@ impl Drop for Portal {
         casts[index].idle = Some(Instant::now());
         let board = &self.cast.board;
         *board.step.lock() = IDLE_STEP;
-        if board.is_asking() || board.is_closed() {
-            // An open dialog goes away with those who wanted the answer.
+        if board.is_asking() || board.is_closed() || board.outdated.load(Ordering::Acquire) {
+            // An open dialog goes away with those who wanted the answer, and nobody comes back to
+            // what was replaced.
             self.cast.stop.store(true, Ordering::Release);
             casts.remove(index);
         }
@@ -195,8 +273,17 @@ impl Drop for Portal {
     }
 }
 
-/// The body of the thread. An error is what the board tells about the end.
-async fn serve(cast: &Arc<Cast>, choice: Choice) -> Result<()> {
+/// The body of the thread. An error is what the board tells about the end. The dialog may only open
+/// when the user `wished` for this.
+async fn serve(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
+    if !wished {
+        if stopped(choice).load(Ordering::Acquire) {
+            return Err(VideoError::SourceGone);
+        }
+        if token(choice).is_none() {
+            return Err(VideoError::NeedsDialog);
+        }
+    }
     let prepared = tokio::select! {
         biased;
         // The portal ends what has begun when the connection goes away.
@@ -210,6 +297,12 @@ async fn serve(cast: &Arc<Cast>, choice: Choice) -> Result<()> {
             tracing::debug!("nobody waits for the desktop's dialog any more");
             talk.cancel().await;
             return Ok(());
+        }
+        () = tokio::time::sleep(UNASKED), if !wished => {
+            tracing::info!(?choice, "the desktop asks what to share, but nobody has started it");
+            keep_token(choice, None);
+            talk.cancel().await;
+            return Err(VideoError::NeedsDialog);
         }
         answer = talk.answer() => answer,
     };
@@ -352,10 +445,7 @@ impl Talk {
         let bus = connect().await.map_err(failed)?;
         let offer = look(&bus).await.map_err(|err| {
             tracing::warn!(%err, "no portal");
-            failed(
-                "no portal answers; xdg-desktop-portal and the part of it that belongs to this \
-                 desktop have to be installed",
-            )
+            VideoError::Missing("xdg-desktop-portal with its part for this desktop")
         })?;
         if !offer.has(choice) {
             return Err(VideoError::CaptureUnsupported);

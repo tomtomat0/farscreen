@@ -4,6 +4,10 @@
 mod client;
 mod ffmpeg;
 mod geometry;
+#[cfg(target_os = "linux")]
+mod linux;
 mod player;
+#[cfg(target_os = "linux")]
+mod portal;
 mod real;
 mod sources;

@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use farscreen_codec::{CodecError, Wanted};
 use farscreen_core::{
-    AudioParams, DecoderFactory, EngineInput, FileInput, MediaPacket, PipelineChange,
+    ANSWER_LIMIT, AudioParams, DecoderFactory, EngineInput, FileInput, MediaPacket, PipelineChange,
     PipelineOutput, PipelineSpec, VideoParams, VideoWriter,
 };
-use farscreen_model::{ErrorCode, FarscreenError, SessionStats};
+use farscreen_model::{ErrorCode, FarscreenError, PortalSource, SessionStats};
 use farscreen_rtc::audio::{LocalMute, PcmSource, SoundSource, SystemAudio};
 use farscreen_rtc::rtc::{MediaKinds, RtcEvent, RtcOptions, RtcPeer};
 use farscreen_rtc::sound::SoundTrack;
@@ -33,6 +33,23 @@ use unit::{Target, TargetOut, Unit, UnitId};
 /// A pipeline that does not deliver within this time has failed. Below the 62 s that sessions
 /// wait, so that this message wins.
 pub(crate) const START_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a start may take altogether. Where the desktop asks what to share, the user gets time
+/// to answer first, and sessions wait as much longer.
+pub(crate) fn start_limit(input: &EngineInput) -> Duration {
+    START_LIMIT
+        + if asks(input) {
+            ANSWER_LIMIT
+        } else {
+            Duration::ZERO
+        }
+}
+
+/// Whether the desktop's own dialog picks what this shows.
+fn asks(input: &EngineInput) -> bool {
+    matches!(input, EngineInput::Desktop { source_id, .. } if PortalSource::of(source_id).is_some())
+}
+
 /// How often statistics are sent.
 const STATS_EVERY: Duration = Duration::from_secs(2);
 /// Part of the estimated bandwidth that a WebRTC picture may take.
@@ -124,11 +141,40 @@ struct Runner {
     paused: bool,
     running: bool,
     told: Option<(u32, u32, bool)>,
+    /// The limit for the start counts from here.
     opened_at: Instant,
+    /// Since when the desktop waits for the user to choose.
+    asking: Option<Instant>,
+    /// What was shown before that, for a user who does not choose anything else after all.
+    #[cfg(target_os = "linux")]
+    before: Option<PortalSource>,
+    /// That is what is shown again, although `input` still names the other choice.
+    #[cfg(target_os = "linux")]
+    back: Option<PortalSource>,
     stats: (Instant, farscreen_video::Stats),
 }
 
 impl Runner {
+    fn shows(&self, source: &str) -> bool {
+        matches!(&self.input, EngineInput::Desktop { source_id, .. } if source_id == source)
+    }
+
+    /// The desktop may be about to ask for something else than what is shown now.
+    #[cfg(target_os = "linux")]
+    fn remember(&mut self) {
+        let shown = match &self.input {
+            EngineInput::Desktop { source_id, .. } => PortalSource::of(source_id),
+            _ => None,
+        };
+        self.before = (self.back.take().or(shown))
+            .filter(|_| self.running)
+            // What is new now is what was chosen last then.
+            .map(|shown| match shown {
+                PortalSource::New => PortalSource::Chosen,
+                other => other,
+            });
+    }
+
     fn wants_video(&self) -> bool {
         self.video.is_some()
             && !matches!(self.out, Out::Pcm(_))
@@ -193,7 +239,7 @@ impl VideoWriter for Nowhere {
 pub(crate) struct RealBackend {
     post: Post<Self>,
     options: Arc<EngineOptions>,
-    /// media's ffmpeg decoder, for files that Windows cannot decode.
+    /// media's ffmpeg decoder, for files that codec cannot decode.
     decoder: Option<DecoderFactory>,
     video: VideoEngine,
     system: Option<Arc<SystemAudio>>,
@@ -259,7 +305,7 @@ impl RealBackend {
         if let EngineInput::Desktop { source_id, .. } = &input
             && farscreen_video::sources::resolve(source_id).is_none()
         {
-            return Err(OpenError::Farscreen(convert::source_gone()));
+            return Err(OpenError::Farscreen(convert::not_there(source_id)));
         }
         let (out, key_frame_every) = match output {
             PipelineOutput::Rtc => {
@@ -334,6 +380,11 @@ impl RealBackend {
             running: false,
             told: None,
             opened_at: now,
+            asking: None,
+            #[cfg(target_os = "linux")]
+            before: None,
+            #[cfg(target_os = "linux")]
+            back: None,
             stats: (now, farscreen_video::Stats::default()),
         };
         if let EngineInput::File(file) = &input {
@@ -399,7 +450,7 @@ impl RealBackend {
             let source = match &runner.input {
                 EngineInput::Desktop { source_id, .. } => {
                     let target = farscreen_video::sources::resolve(source_id)
-                        .ok_or_else(|| OpenError::Farscreen(convert::source_gone()))?;
+                        .ok_or_else(|| OpenError::Farscreen(convert::not_there(source_id)))?;
                     Some(PipelineSource::Capture(target))
                 }
                 EngineInput::File(_) => (runner.file.as_ref())
@@ -571,8 +622,19 @@ impl RealBackend {
     }
 
     fn fail(&mut self, id: Id, error: FarscreenError) {
-        if let Some(notes) = self.close(id) {
-            tracing::warn!("a pipeline failed: {}", error.message);
+        let Some(runner) = self.runners.get(&id) else {
+            return;
+        };
+        let notes = runner.notes.clone();
+        tracing::warn!("a pipeline failed: {}", error.message);
+        // The connection says that it is closed. A session that hears this before the reason takes it
+        // for a lost receiver and starts again, which would share anew what the user has just
+        // stopped in the desktop.
+        if cfg!(target_os = "linux") {
+            notes.send(Note::Stopped(Some(error)));
+            self.close(id);
+        } else {
+            self.close(id);
             notes.send(Note::Stopped(Some(error)));
         }
     }
@@ -630,7 +692,7 @@ impl RealBackend {
                 EngineInput::Desktop { source_id, .. } => {
                     // Going on with the old source would show what the user switched away from.
                     let target = farscreen_video::sources::resolve(source_id)
-                        .ok_or_else(|| OpenError::Farscreen(convert::source_gone()))?;
+                        .ok_or_else(|| OpenError::Farscreen(convert::not_there(source_id)))?;
                     new_source = Some(PipelineSource::Capture(target));
                     regroup |= shared;
                 }
@@ -640,6 +702,8 @@ impl RealBackend {
                     drop_sound = true;
                 }
             }
+            #[cfg(target_os = "linux")]
+            runner.remember();
             runner.input = input;
             // A player of the file before stops here.
             runner.file = None;
@@ -723,6 +787,42 @@ impl RealBackend {
         unit.follow_pauses();
     }
 
+    /// The user chose "something new" once more: the desktop asks again, now for the pipelines that
+    /// show it, else for the next one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ask_again(&mut self) {
+        farscreen_video::portal::ask_again();
+        let new = PortalSource::New.id();
+        let Some(target) = farscreen_video::sources::resolve(new) else {
+            return;
+        };
+        for runner in self.runners.values_mut().filter(|r| r.shows(new)) {
+            runner.remember();
+        }
+        let shows = |id: &Id| self.runners.get(id).is_some_and(|r| r.shows(new));
+        for unit in self.units.values() {
+            if unit.members.iter().any(shows) {
+                let source = PipelineSource::Capture(target);
+                unit.pipeline.set_source(Some(source));
+            }
+        }
+    }
+
+    /// Sessions call a source by the name under which the user chose it, but after a failure they
+    /// take up "something new" as what was chosen last.
+    fn shown_as<'a>(&self, source: &'a str) -> &'a str {
+        let new = PortalSource::of(source) == Some(PortalSource::New);
+        #[cfg(target_os = "linux")]
+        if let Some(back) = (self.runners.values().filter(|r| r.shows(source))).find_map(|r| r.back)
+        {
+            return back.id();
+        }
+        if new && !self.runners.values().any(|r| r.shows(source)) {
+            return PortalSource::Chosen.id();
+        }
+        source
+    }
+
     fn unit_of(&self, id: Id) -> Option<&Unit> {
         self.units.get(&self.runners.get(&id)?.unit?)
     }
@@ -795,10 +895,15 @@ impl RealBackend {
             return;
         };
         let refused = unit.pipeline.capture_failure();
-        if let Some(err) = &refused {
-            tracing::warn!(%err, "Windows refused the capture");
+        let members = unit.members.clone();
+        #[cfg(target_os = "linux")]
+        if matches!(refused, Some(farscreen_video::VideoError::Refused)) && self.go_back(unit_id) {
+            return;
         }
-        for id in unit.members.clone() {
+        if let Some(err) = &refused {
+            tracing::warn!(%err, "the system refused the capture");
+        }
+        for id in members {
             let copy = match &error {
                 Some(error) => FarscreenError::new(error.code, error.message.clone()),
                 None => self.source_closed(id, refused.as_ref()),
@@ -807,11 +912,39 @@ impl RealBackend {
         }
     }
 
+    /// Nobody chose anything else, so the pipeline shows again what it did before. For that the
+    /// desktop does not ask. False for one that only started.
+    #[cfg(target_os = "linux")]
+    fn go_back(&mut self, unit_id: UnitId) -> bool {
+        let Some(unit) = self.units.get(&unit_id) else {
+            return false;
+        };
+        let mut before = None;
+        for id in &unit.members {
+            if let Some(runner) = self.runners.get_mut(id) {
+                before = runner.before.take().or(before);
+                runner.back = before;
+                runner.asking = None;
+            }
+        }
+        let Some(target) = before.and_then(|b| farscreen_video::sources::resolve(b.id())) else {
+            return false;
+        };
+        tracing::info!("nothing else was chosen: the pipeline shows what it did before");
+        let source = PipelineSource::Capture(target);
+        unit.pipeline.set_source(Some(source));
+        true
+    }
+
     fn source_closed(
         &self,
         id: Id,
         refused: Option<&farscreen_video::VideoError>,
     ) -> FarscreenError {
+        #[cfg(target_os = "linux")]
+        if self.runners.get(&id).is_some_and(|r| asks(&r.input)) {
+            return convert::share_ended(refused);
+        }
         let listed = match self.runners.get(&id).map(|runner| &runner.input) {
             Some(EngineInput::Desktop { source_id, .. }) => {
                 farscreen_video::sources::resolve(source_id).is_some()
@@ -957,9 +1090,33 @@ impl Backend for RealBackend {
 
     fn tick(&mut self, now: Instant) {
         for id in self.ids() {
-            let late = (self.runners.get(&id))
-                .is_some_and(|r| !r.running && now.duration_since(r.opened_at) > START_LIMIT);
-            if late {
+            let asking = self
+                .unit_of(id)
+                .is_some_and(|unit| unit.pipeline.is_asking());
+            let Some(runner) = self.runners.get_mut(&id) else {
+                continue;
+            };
+            match runner.asking {
+                None if asking => runner.asking = Some(now),
+                Some(_) if !asking => {
+                    runner.asking = None;
+                    runner.opened_at = now;
+                }
+                _ => {}
+            }
+            let unanswered =
+                (runner.asking).is_some_and(|since| now.duration_since(since) > ANSWER_LIMIT);
+            let late =
+                !asking && !runner.running && now.duration_since(runner.opened_at) > START_LIMIT;
+            #[cfg(target_os = "linux")]
+            let unit_id = runner.unit;
+            #[cfg(target_os = "linux")]
+            if unanswered && unit_id.is_some_and(|unit| self.go_back(unit)) {
+                continue;
+            }
+            if unanswered {
+                self.fail(id, convert::unanswered());
+            } else if late {
                 self.fail(id, crate::control::start_timed_out());
             } else {
                 self.stats(id, now);
@@ -973,6 +1130,7 @@ impl Backend for RealBackend {
         max_width: u32,
         known: Option<u64>,
     ) -> Option<(Bytes, u64)> {
+        let source = self.shown_as(source);
         let target = farscreen_video::sources::resolve(source)?;
         match self.video.snapshot(target, max_width, known) {
             Ok(shot) => shot.map(|shot| (shot.jpeg, shot.picture)),

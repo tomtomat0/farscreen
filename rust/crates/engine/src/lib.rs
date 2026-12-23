@@ -33,6 +33,11 @@ use farscreen_core::{
     PipelineSpec, PreviewReady, Result, Task,
 };
 
+#[cfg(target_os = "linux")]
+use farscreen_model::{PortalSource, SourceSpec};
+#[cfg(target_os = "linux")]
+use farscreen_video::portal::Choice;
+
 pub use sources::{List, Sources};
 pub use thumbs::{Grab, grab};
 
@@ -48,7 +53,7 @@ pub struct EngineOptions {
     /// Offer the addresses of this computer's networks to WebRTC viewers, besides 127.0.0.1.
     /// Tests turn it off, because Windows asks about the firewall otherwise.
     pub rtc_network: bool,
-    /// Local ports for WebRTC; None lets Windows choose.
+    /// Local ports for WebRTC; None lets the system choose.
     pub rtc_ports: Option<RangeInclusive<u16>>,
 }
 
@@ -98,8 +103,9 @@ fn probe() -> EngineCapabilities {
             false
         }
     };
-    // Process loopback exists from Windows 10 2004 on, the device's loopback always: sound can
-    // be taken wherever there is a sound device, and its absence shows when a pipeline starts.
+    // Process loopback exists from Windows 10 2004 on, the device's loopback always, and PipeWire
+    // and PulseAudio have a monitor of every output: sound can be taken wherever there is a sound
+    // device, and its absence shows when a pipeline starts.
     EngineCapabilities {
         video,
         system_audio: true,
@@ -117,6 +123,22 @@ impl EngineClient for Engine {
 
     fn start(&self, spec: PipelineSpec) -> Task<Result<Opened<dyn Pipeline, PipelineEvent>>> {
         self.client.start(spec)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_chosen(&self, source: &SourceSpec) {
+        let Some(portal) = source.portal() else {
+            return;
+        };
+        farscreen_video::portal::may_ask(match portal {
+            PortalSource::Chosen => Choice::Last,
+            PortalSource::New => Choice::New,
+            PortalSource::Virtual => Choice::Virtual,
+        });
+        if portal == PortalSource::New {
+            // In turn with the starts, and without a thread there is nothing to ask again for.
+            self.client.job(RealBackend::ask_again);
+        }
     }
 
     fn set_preview_sources(&self, sources: &[String], every: Duration, max_width: u32) {

@@ -219,6 +219,8 @@ struct Task {
     due: Timestamp,
     look: Timestamp,
     check: Timestamp,
+    /// The source is looked for again then. A monitor that xrandr made goes away without an event.
+    find: Timestamp,
     /// Of the source without the pointer, once it has been still for a while.
     sum: Option<u32>,
     silent_changes: u32,
@@ -279,6 +281,7 @@ impl Task {
             due: now,
             look: now,
             check: now + CHECK,
+            find: now + CHECK,
             sum: None,
             silent_changes: 0,
             failing: None,
@@ -293,18 +296,18 @@ impl Task {
             if self.control.stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            if std::mem::take(&mut self.moved) {
+            let now = Timestamp::now();
+            if std::mem::take(&mut self.moved) || now >= self.find {
+                self.find = now + CHECK;
                 self.locate()?;
                 continue;
             }
-            let now = Timestamp::now();
             if self.dirty && self.place.is_some() && now >= self.due {
                 self.picture(now, false)?;
                 continue;
             }
             if now >= self.check {
                 self.check = now + CHECK;
-                self.locate()?;
                 if !self.dirty && self.place.is_some() {
                     self.picture(now, true)?;
                 }
@@ -326,7 +329,8 @@ impl Task {
             };
             let conn = &self.server.conn;
             conn.flush().context("talk to the X server")?;
-            self.control.wait(conn.stream(), next.min(self.check));
+            let next = next.min(self.check).min(self.find);
+            self.control.wait(conn.stream(), next);
         }
     }
 

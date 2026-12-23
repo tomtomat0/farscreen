@@ -86,6 +86,13 @@ pub fn resolve(id: &str) -> Option<CaptureTarget> {
     found.map(|source| source.target)
 }
 
+/// Whether [`VideoEngine::thumbnail`] of this window makes its program draw it again: it is
+/// covered, and no compositor keeps its picture. Too much for something that repeats.
+#[cfg(target_os = "linux")]
+pub fn needs_repaint(target: CaptureTarget) -> bool {
+    matches!(target, CaptureTarget::Window(handle) if system::needs_repaint(handle))
+}
+
 /// A JPEG of what a running capture shows.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
@@ -137,7 +144,8 @@ impl VideoEngine {
     /// picture, like a minimised window. The same picture gives the same bytes.
     ///
     /// Blocks for about 100 ms, up to a second. If the source is being captured already, that
-    /// capture is used; one that needs the desktop's dialog is never started for this. Before Windows 11, a yellow frame appears around the source for a moment.
+    /// capture is used; one that needs the desktop's dialog is never started for this. Before
+    /// Windows 11, a yellow frame appears around the source for a moment.
     pub fn thumbnail(&self, target: CaptureTarget) -> Result<Option<Bytes>> {
         if let CaptureTarget::Window(handle) = target
             && system::is_minimised(handle)

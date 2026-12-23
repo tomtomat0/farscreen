@@ -199,7 +199,10 @@ fn single_tracks_open_in_ffprobe() {
         let streams = probe(&path);
         assert!(streams.contains("codec_name=h264"), "{streams}");
         assert!(!streams.contains("codec_name=aac"), "{streams}");
-        assert_eq!(frames(&streams), [90], "{container:?}");
+        let mut counted = frames(&streams);
+        // ffprobe 4 names the one stream of a programme twice.
+        counted.dedup();
+        assert_eq!(counted, [90], "{container:?}");
     }
     let path = folder.path().join("sound.ts");
     std::fs::write(&path, whole(&package(Container::Ts, false))).unwrap();

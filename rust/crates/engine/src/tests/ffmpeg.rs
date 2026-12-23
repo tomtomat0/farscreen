@@ -113,6 +113,19 @@ fn a_failed_seek_is_an_error_of_the_next_read() {
     assert!(media.sound(WAIT).is_err());
 }
 
+/// Silence is an end after the last sound, and an error in place of the first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_song_without_any_sound_is_an_error() {
+    let file = FakeDecoders::new(0.0, 0.0);
+    let media = FfmpegMedia::open(&file.factory(), &request(0.0, false)).unwrap();
+    assert!(media.sound(WAIT).is_err());
+    media.seek(Duration::from_secs(1));
+    assert!(matches!(media.sound(WAIT), Ok(Next::End)));
+    let media = FfmpegMedia::open(&file.factory(), &request(3.0, false)).unwrap();
+    assert!(matches!(media.sound(WAIT), Ok(Next::End)));
+}
+
 /// Dropping the player's media ends the reader, which drops the decoder and so ends ffmpeg.
 #[test]
 fn ffmpeg_ends_with_the_player() {

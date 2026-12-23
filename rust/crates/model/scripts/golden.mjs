@@ -198,6 +198,11 @@ function pureTables(app) {
   return {
     constants,
     functions: functions.sort(),
+    portalSource: table([
+      ...specs,
+      ...['screen:portal', 'screen:portal-new', 'screen:portal-virtual', 'screen:portal-other'].map(sourceId => ({ kind: 'display', sourceId })),
+      { kind: 'window', sourceId: 'screen:portal' },
+    ], s => model.portalSource(s)),
     sameSource: table(pairs(specs, specs), ([a, b]) => model.sameSource(a, b)),
     resolveQuality: table(qualities, model.resolveQuality),
     isInputCommand: table([...commands.REMOTE_ALLOWED, 'app.quit', 'settings.update'], commands.isInputCommand),

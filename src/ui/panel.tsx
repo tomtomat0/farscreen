@@ -28,7 +28,11 @@ export function Panel(): JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && !e.defaultPrevented) void run({ type: 'app.hidePanel' }, true)
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      // WebKitGTK passes a key that nobody handled on to its window, and when that is hidden by then
+      // it swallows the first key after the panel is shown again.
+      e.preventDefault()
+      void run({ type: 'app.hidePanel' }, true)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)

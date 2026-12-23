@@ -1,5 +1,6 @@
 //! The clocks of capture, sound and the contract. `Instant`, video's `Timestamp` and `MediaTime`
-//! all count the performance counter, so one pair of readings converts between them for good.
+//! all count the performance counter, on Linux `CLOCK_MONOTONIC`, so one pair of readings converts
+//! between them for good.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};

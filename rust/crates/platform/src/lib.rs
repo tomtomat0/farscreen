@@ -30,6 +30,8 @@ mod tests;
 pub use service::{Platform, PlatformDeps};
 
 #[cfg(target_os = "linux")]
+pub use linux::login::config_home;
+#[cfg(target_os = "linux")]
 use linux::real_seams;
 #[cfg(windows)]
 use windows_calls::real_seams;

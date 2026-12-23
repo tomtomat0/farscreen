@@ -9,7 +9,7 @@
 use std::{collections::HashMap, path::Path, path::PathBuf};
 
 use ashpd::desktop::{
-    CreateSessionOptions, Session,
+    CreateSessionOptions, ResponseError, Session,
     global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut},
 };
 use futures_util::StreamExt;
@@ -31,6 +31,10 @@ const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
 const TAKEN: &str = "taken";
 /// The user was told that they do not work.
 const TOLD: &str = "told";
+
+/// What always works, as a second start shows the panel.
+const BY_HAND: &str =
+    "add one in the settings of the desktop that starts Farscreen, which opens the panel";
 
 type Keys = Vec<(u16, Hotkey)>;
 
@@ -73,12 +77,7 @@ pub(super) async fn run(
         let mut keys = first;
         loop {
             for (id, _) in keys.into_iter().filter(|_| news) {
-                refuse(
-                    id,
-                    "this desktop has no shortcuts for programs",
-                    "add one in the settings of the desktop that starts Farscreen, which opens the \
-                     panel",
-                );
+                refuse(id, "this desktop has no shortcuts for programs", BY_HAND);
             }
             // From here on the user has chosen them just now.
             news = true;
@@ -120,8 +119,8 @@ pub(super) async fn run(
             for (id, _) in keys.into_iter().filter(|_| news) {
                 refuse(
                     id,
-                    "the desktop was not asked for this shortcut yet",
-                    "choose it again in the settings",
+                    "the desktop was not asked for it yet",
+                    "choose it once more in Settings",
                 );
             }
             continue;
@@ -142,15 +141,23 @@ pub(super) async fn run(
                 session = Some(new);
                 let missing: Vec<_> = keys.iter().filter(|(id, _)| !taken.contains(id)).collect();
                 for (id, _) in &missing {
-                    refuse(*id, "the shortcut was not allowed", "by you or the desktop");
+                    // Plasma 5.27 says yes and takes none, for every program and every time.
+                    refuse(*id, "the desktop did not take it", BY_HAND);
                 }
                 if missing.is_empty() {
                     remember(&known, TAKEN, &keys);
                 }
             }
-            Err(e) => {
+            Err(ashpd::Error::Response(ResponseError::Cancelled)) => {
                 for (id, _) in keys {
-                    refuse(id, "the desktop refused the shortcut", &e.to_string());
+                    let advice = "choose it once more in Settings to be asked again";
+                    refuse(id, "it was not allowed", advice);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(%e, "the desktop refused the shortcuts");
+                for (id, _) in keys {
+                    refuse(id, "the desktop refused it", BY_HAND);
                 }
             }
         }

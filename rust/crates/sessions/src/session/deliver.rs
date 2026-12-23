@@ -6,13 +6,13 @@ use crate::plan::{LivePlan, PlanArgs, PlanSource, mirror_video, plan_live, same_
 use crate::queue::{Outcome, current_position};
 use crate::shared::Holder;
 use farscreen_core::{
-    EngineCapabilities, EngineInput, LiveFormat, LoadRequest, MirrorFormat, MirrorLink,
-    PipelineChange, PipelineOutput, PipelineSpec, PlayerAction, PreparedMedia, ReceiverConnection,
-    Result, Task, Want, ids, spawn_logged, within,
+    ANSWER_LIMIT, EngineCapabilities, EngineInput, LiveFormat, LoadRequest, MirrorFormat,
+    MirrorLink, PipelineChange, PipelineOutput, PipelineSpec, PlayerAction, PreparedMedia,
+    ReceiverConnection, Result, Task, Want, ids, spawn_logged, within,
 };
 use farscreen_model::{
-    ErrorCode, FarscreenError, LatencyClass, MediaKind, PlaybackState, PlaybackStatus, Receiver,
-    SourceSpec, TransportKind,
+    ErrorCode, FarscreenError, LatencyClass, MediaKind, PlaybackState, PlaybackStatus,
+    PortalSource, Receiver, SourceSpec, TransportKind,
 };
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -29,6 +29,10 @@ fn start_error(error: FarscreenError, plan: &LivePlan) -> FarscreenError {
         return error;
     };
     if !matches!(error.code, ErrorCode::Closed | ErrorCode::SourceGone) {
+        return error;
+    }
+    if PortalSource::of(source_id).is_some() {
+        // It was never there: the text says why the desktop did not share anything.
         return error;
     }
     let what = if source_id.starts_with("window:") {
@@ -81,8 +85,7 @@ impl Session {
             let text = "The receiver is no longer available.";
             return Err(failure(ErrorCode::Unreachable, text));
         };
-        let desired = self.desired();
-        match PlanSource::of(&desired) {
+        match self.plan_source() {
             None => self.deliver_media(&receiver).await?,
             Some(source) => self.deliver_live(&receiver, source, None).await?,
         }
@@ -290,7 +293,7 @@ impl Session {
             wanted: Rc::new(move || me.upgrade().and_then(|me| me.wanted_key())),
         };
         let acquiring = self.svc.streams.acquire(plan.clone(), holder);
-        let lease = within(self.svc.timeouts.capture_start, acquiring, || {
+        let lease = within(self.start_limit(&plan), acquiring, || {
             failure(ErrorCode::Internal, "The live stream could not be started.")
         })
         .await
@@ -486,17 +489,23 @@ impl Session {
         Ok(())
     }
 
+    /// Where the desktop asks what to share, the user gets time to answer on top.
+    fn start_limit(&self, plan: &LivePlan) -> Duration {
+        let asks = matches!(&plan.input, EngineInput::Desktop { source_id, .. }
+            if PortalSource::of(source_id).is_some());
+        let answer = if asks { ANSWER_LIMIT } else { Duration::ZERO };
+        self.svc.timeouts.capture_start + answer
+    }
+
     async fn start_pipeline(
         &self,
         spec: PipelineSpec,
         plan: &LivePlan,
     ) -> Result<farscreen_core::Opened<dyn farscreen_core::Pipeline, farscreen_core::PipelineEvent>>
     {
-        within(
-            self.svc.timeouts.capture_start,
-            self.svc.engine.start(spec),
-            || failure(ErrorCode::Internal, "The capture did not start."),
-        )
+        within(self.start_limit(plan), self.svc.engine.start(spec), || {
+            failure(ErrorCode::Internal, "The capture did not start.")
+        })
         .await
         .map_err(|e| start_error(e, plan))
     }

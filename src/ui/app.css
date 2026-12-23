@@ -67,6 +67,12 @@ strong { font-weight: 600; }
 input[type='text'], input[type='password'], select {
   min-height: 34px; padding: 4px 10px; border: 1px solid var(--control); border-radius: 8px; background: var(--surface); min-width: 0;
 }
+/* WebKitGTK paints a list in its own grey, whatever its background, and our text is not readable on it. */
+[data-platform='linux'] select {
+  -webkit-appearance: none; appearance: none; padding-right: 30px; background-repeat: no-repeat; background-size: 5px 5px;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(-45deg, transparent 50%, currentColor 50%);
+  background-position: right 17px top 55%, right 12px top 55%;
+}
 input[type='text'], input[type='password'] { -webkit-user-select: text; user-select: text; cursor: text; width: 240px; }
 input.short { width: 90px; }
 input::placeholder { color: var(--muted); opacity: 1; }
@@ -207,7 +213,7 @@ h1.phrase { margin-bottom: 8px; }
 .player-foot { display: flex; align-items: center; gap: 8px; }
 .player-foot > :first-child { margin-right: auto; min-width: 0; }
 .subtitle { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.subtitle select { min-height: 30px; max-width: 96px; background: transparent; border-color: var(--control); }
+.subtitle select { min-height: 30px; max-width: 96px; background-color: transparent; border-color: var(--control); }
 .subtitle option { background: #141a3a; color: #eef0fc; }
 
 .queue { display: grid; gap: 2px; margin-bottom: 12px; }

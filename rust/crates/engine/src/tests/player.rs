@@ -1,6 +1,7 @@
 //! `test/engine/capture-player.test.ts`: the player waits for main, and seeks only when told.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -18,8 +19,7 @@ use crate::player::{Media, Output, Playback, Player, PlayerEvent};
 async fn pcm_with_an_unusable_sound_output_does_not_report_running() {
     use farscreen_core::{EngineClient, EngineInput, PcmTarget, PipelineOutput, PipelineSpec};
     let folder = TempFolder::new();
-    let path = folder.path().join("quiet.wav");
-    std::fs::write(&path, wav(48_000, 24_000)).unwrap();
+    let path = quiet(&folder, "quiet", 48_000, 24_000);
     let engine = crate::Engine::new(crate::EngineOptions {
         mute_marker: None,
         rtc_network: false,
@@ -269,8 +269,39 @@ fn reports_come_on_change_and_twice_a_second_while_playing() {
     assert!(playback.report(now + Duration::from_millis(600)).is_some());
 }
 
+/// A silent file that codec reads by itself, without ffmpeg.
+pub(super) fn quiet(folder: &TempFolder, name: &str, rate: u32, frames: u32) -> PathBuf {
+    #[cfg(windows)]
+    let (kind, data) = ("wav", wav(rate, frames));
+    #[cfg(target_os = "linux")]
+    let (kind, data) = ("aiff", aiff(rate, frames));
+    let path = folder.path().join(name).with_extension(kind);
+    std::fs::write(&path, data).unwrap();
+    path
+}
+
 /// Stereo with 16 bits, silent.
-pub(super) fn wav(rate: u32, frames: u32) -> Vec<u8> {
+#[cfg(target_os = "linux")]
+fn aiff(rate: u32, frames: u32) -> Vec<u8> {
+    let sound = frames * 4;
+    let mut file = Vec::from(*b"FORM");
+    file.extend((4 + 8 + 18 + 8 + 8 + sound).to_be_bytes());
+    file.extend(b"AIFFCOMM\0\0\0\x12\0\x02");
+    file.extend(frames.to_be_bytes());
+    file.extend(b"\0\x10");
+    // The rate is a number with 80 bits.
+    let exponent = rate.ilog2();
+    file.extend((16_383 + exponent as u16).to_be_bytes());
+    file.extend((u64::from(rate) << (63 - exponent)).to_be_bytes());
+    file.extend(b"SSND");
+    file.extend((8 + sound).to_be_bytes());
+    file.resize(file.len() + 8 + sound as usize, 0);
+    file
+}
+
+/// Stereo with 16 bits, silent.
+#[cfg(windows)]
+fn wav(rate: u32, frames: u32) -> Vec<u8> {
     let mut file = Vec::from(*b"RIFF");
     file.extend((36 + frames * 4).to_le_bytes());
     file.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
@@ -287,8 +318,7 @@ pub(super) fn wav(rate: u32, frames: u32) -> Vec<u8> {
 #[test]
 fn a_real_file_plays_to_its_end_when_told() {
     let folder = TempFolder::new();
-    let path = folder.path().join("quiet.wav");
-    std::fs::write(&path, wav(48_000, 24_000)).unwrap();
+    let path = quiet(&folder, "quiet", 48_000, 24_000);
     let input = FileInput {
         path,
         ffmpeg: None,
@@ -336,8 +366,7 @@ fn a_real_file_plays_to_its_end_when_told() {
 #[test]
 fn dropping_a_player_discards_its_queued_actions() {
     let folder = TempFolder::new();
-    let path = folder.path().join("quiet.wav");
-    std::fs::write(&path, wav(48_000, 24_000)).unwrap();
+    let path = quiet(&folder, "quiet", 48_000, 24_000);
     let input = FileInput {
         path,
         ffmpeg: None,
@@ -421,17 +450,15 @@ async fn states_until_ended(
 
 /// capture-player.test.ts, case 1, through the real engine: a new file waits for play, and
 /// actions sent right after a switch reach the new file, which is still opening; the old one is
-/// only let go. Silent WAVs into a `Pcm` output: nothing is heard, no device is used.
+/// only let go. Silent files into a `Pcm` output: nothing is heard, no device is used.
 #[tokio::test(flavor = "local")]
 async fn actions_sent_after_a_switch_reach_the_new_file() {
     use farscreen_core::{
         EngineClient, EngineInput, Opened, PcmTarget, PipelineChange, PipelineOutput, PipelineSpec,
     };
     let folder = TempFolder::new();
-    let a = folder.path().join("a.wav");
-    let b = folder.path().join("b.wav");
-    std::fs::write(&a, wav(48_000, 24_000)).unwrap();
-    std::fs::write(&b, wav(44_100, 44_100)).unwrap();
+    let a = quiet(&folder, "a", 48_000, 24_000);
+    let b = quiet(&folder, "b", 44_100, 44_100);
     let file = |path: &std::path::Path| {
         EngineInput::File(FileInput {
             path: path.to_owned(),

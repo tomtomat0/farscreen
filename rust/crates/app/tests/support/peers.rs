@@ -38,7 +38,7 @@ pub fn program(name: &str) -> PathBuf {
         assert!(status.success(), "the helper programs do not build");
         target.join("debug")
     });
-    built.join(format!("{name}.exe"))
+    built.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// A child that prints JSON lines and ends with its stdin.
@@ -151,6 +151,16 @@ impl Peer {
         self.0.event(kind, limit)
     }
 
+    /// Has `chrome.ts` do something on the page, and waits until it is done.
+    pub fn obey(&mut self, order: &Value) {
+        self.0.tell(order);
+        let ours = order.to_string();
+        let answer = self.0.line("answer", Duration::from_secs(20), |line| {
+            matches!(line["event"].as_str(), Some("done" | "failed")) && line["order"] == ours
+        });
+        assert_eq!(answer["event"], "done", "{answer}");
+    }
+
     /// Ends the peer and returns its last line.
     pub fn finish(mut self) -> Value {
         self.0.end();
@@ -182,20 +192,40 @@ impl TestWindow {
     }
 
     pub fn close(mut self) {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-
         self.program.end();
         let last = self.program.said.last().cloned().unwrap_or_default();
         println!("test window: {last}");
         assert_eq!(last["hadFocus"], false, "{last}");
-        // SAFETY: only asks whether the handle is still a window.
-        let open = unsafe { IsWindow(Some(HWND(self.handle as *mut _))) }.as_bool();
-        assert!(!open, "the test window is gone");
+        assert!(!is_window(self.handle), "the test window is gone");
     }
 }
 
+#[cfg(windows)]
+fn is_window(handle: i64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    // SAFETY: only asks whether the handle is still a window.
+    unsafe { IsWindow(Some(HWND(handle as *mut _))) }.as_bool()
+}
+
+#[cfg(target_os = "linux")]
+fn is_window(handle: i64) -> bool {
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let (x, _) = x11rb::connect(None).expect("the X server answers");
+    let asked = x.get_window_attributes(handle as u32).unwrap();
+    asked.reply().is_ok()
+}
+
 /// Whether a program has its panel on the screen, and whether one of its windows has the focus.
+#[cfg(target_os = "linux")]
+pub fn panel_and_focus(pid: u32) -> (bool, bool) {
+    super::linux::window_and_focus(None, pid)
+}
+
+/// Whether a program has its panel on the screen, and whether one of its windows has the focus.
+#[cfg(windows)]
 pub fn panel_and_focus(pid: u32) -> (bool, bool) {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{

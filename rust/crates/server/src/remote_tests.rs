@@ -13,8 +13,8 @@ use farscreen_core::testing::{
 use farscreen_core::{BaseDeps, HttpService, Lease, Task, empty_state, spawn_scoped};
 use farscreen_model::{
     CaptureSource, CaptureSourceKind, Command, CommandOrigin, CommandResult, CommandType,
-    ErrorCode, FarscreenError, Notice, NoticeLevel, ReceiverFamily, RemoteToServer, ServerToRemote,
-    SourceSpec,
+    ErrorCode, FarscreenError, Notice, NoticeLevel, Platform, ReceiverFamily, RemoteToServer,
+    ServerToRemote, SourceSpec,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -330,6 +330,18 @@ async fn the_key_of_this_computer_works_only_from_loopback_and_is_new_at_every_s
     let other = Fakes::new();
     assert_ne!(other.remote.local_key(), local);
     assert_eq!(other.remote.local_key().len(), 32);
+}
+
+/// Phones name keys after the system of the computer. Windows sends what it always sent.
+#[test]
+fn a_phone_learns_the_system_where_it_is_not_windows() {
+    let mut s = empty_state("1.0.0");
+    s.platform = Platform::Windows;
+    let sent = serde_json::to_value(project(&s, "x")).unwrap();
+    assert_eq!(sent.get("platform"), None);
+    s.platform = Platform::Linux;
+    let sent = serde_json::to_value(project(&s, "x")).unwrap();
+    assert_eq!(sent["platform"], "linux");
 }
 
 #[test]

@@ -134,13 +134,14 @@ pub struct Receiver {
 )]
 pub enum SourceSpec {
     /// A whole display. `source_id` (`screen:<n>:<m>`) is a position in the list of displays;
-    /// `display_id`, when known, tells which monitor it meant when it was chosen.
+    /// `display_id`, when known, tells which monitor it meant when it was chosen. Where Wayland
+    /// shows the windows it is one of those that [`PortalSource`] tells apart.
     Display {
         source_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         display_id: Option<String>,
     },
-    /// A single application window, `window:<hwnd>:<n>`.
+    /// A single application window, `window:<hwnd>:<n>`, with the X server's id on Linux.
     Window { source_id: String },
     /// Computer audio only.
     Audio,
@@ -148,7 +149,45 @@ pub enum SourceSpec {
     Media,
 }
 
+string_enum! {
+    /// What Linux lists on Wayland instead of screens and windows: the desktop's own dialog picks,
+    /// so these have no picture, no size and no name of what they show.
+    pub enum PortalSource {
+        /// What was chosen in the dialog last time, else the dialog.
+        Chosen = "chosen",
+        /// Always the dialog. Listed once something was chosen before.
+        New = "new",
+        /// A screen that exists only on the receiver.
+        Virtual = "virtual",
+    }
+}
+
+impl PortalSource {
+    /// The id of the source that stands for this.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Chosen => "screen:portal",
+            Self::New => "screen:portal-new",
+            Self::Virtual => "screen:portal-virtual",
+        }
+    }
+
+    /// From the id of a source; None for a real screen or window.
+    pub fn of(source_id: &str) -> Option<Self> {
+        let mut all = Self::ALL.iter().copied();
+        all.find(|portal| portal.id() == source_id)
+    }
+}
+
 impl SourceSpec {
+    /// Which of the desktop's own dialogs picks what this shows, if any.
+    pub fn portal(&self) -> Option<PortalSource> {
+        match self {
+            Self::Display { source_id, .. } => PortalSource::of(source_id),
+            _ => None,
+        }
+    }
+
     /// Whether both mean the same thing to send. The display id does not count.
     pub fn is_same(&self, other: &Self) -> bool {
         match (self, other) {
@@ -503,6 +542,15 @@ string_enum! {
     }
 }
 
+impl Platform {
+    /// The one this program was built for.
+    pub const OWN: Self = if cfg!(target_os = "linux") {
+        Self::Linux
+    } else {
+        Self::Windows
+    };
+}
+
 /// Pushed to the app's windows. Phones see a part of it, `RemoteState`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -536,25 +584,27 @@ pub struct AppState {
 }
 
 string_enum! {
-    /// The Bluetooth radio of this computer, as Windows reports it.
+    /// The Bluetooth radio of this computer, as the system reports it.
     pub enum BluetoothState {
         On = "on",
         /// Switched off, also by flight mode.
         Off = "off",
-        /// This computer has no Bluetooth radio.
+        /// This computer has no Bluetooth radio, or on Linux none that can be used.
         None = "none",
     }
 }
 
 string_enum! {
     pub enum UpdateStatus {
-        /// This copy cannot update itself (not installed with the installer).
+        /// This copy cannot update itself (not installed with the installer), or on Linux cannot
+        /// look for updates.
         Unavailable = "unavailable",
         Idle = "idle",
         Checking = "checking",
         /// `version` is on its way.
         Downloading = "downloading",
-        /// `version` installs when Farscreen quits.
+        /// `version` installs when Farscreen quits. On Linux it is available: the package manager
+        /// installs it, and Farscreen only opens the page of the release.
         Ready = "ready",
         Error = "error",
     }

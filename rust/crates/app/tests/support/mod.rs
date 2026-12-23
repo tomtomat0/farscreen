@@ -6,8 +6,10 @@
 // An installed app ignores --port, --data-dir and --headless: it would take the user's settings and
 // listen on every network.
 #[cfg(farscreen_release)]
-compile_error!("these tests start Farscreen.exe: build them without FARSCREEN_RELEASE");
+compile_error!("these tests start Farscreen: build them without FARSCREEN_RELEASE");
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod peers;
 pub mod steps;
 
@@ -36,6 +38,16 @@ pub struct Farscreen {
 
 impl Farscreen {
     pub fn start(data: &Path, port: u16, extra: &[&str]) -> Self {
+        Self::start_with(data, port, extra, |_| {})
+    }
+
+    /// `prepare` may change the environment.
+    pub fn start_with(
+        data: &Path,
+        port: u16,
+        extra: &[&str],
+        prepare: impl FnOnce(&mut Command),
+    ) -> Self {
         let instance = format!("farscreen-test-{}-{port}", std::process::id());
         let mut command = Command::new(EXE);
         command
@@ -47,6 +59,7 @@ impl Farscreen {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        prepare(&mut command);
         let mut child = command.spawn().expect("Farscreen.exe starts");
         let stdout = child.stdout.take().expect("stdout is piped");
         let (send, lines) = mpsc::channel();

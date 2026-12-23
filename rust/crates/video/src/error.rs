@@ -22,10 +22,19 @@ pub enum VideoError {
         error("this screen or window cannot be captured on this desktop")
     )]
     CaptureUnsupported,
+    /// A part of the system that Farscreen needs is not there. The text names it, for the user too.
+    #[cfg(target_os = "linux")]
+    #[error("{0} has to be installed")]
+    Missing(&'static str),
     /// Somebody said no in the desktop's own dialog.
     #[cfg(target_os = "linux")]
     #[error("sharing the screen was not allowed")]
     Refused,
+    /// The desktop would have to open its dialog, and nobody has just asked for that. See
+    /// [`portal::may_ask`](crate::portal::may_ask).
+    #[cfg(target_os = "linux")]
+    #[error("sharing the screen again needs the desktop's dialog")]
+    NeedsDialog,
     #[error("the screen or window is gone")]
     SourceGone,
     #[error("the encoder {0} accepted no frames or returned none for too long")]

@@ -65,6 +65,11 @@ function App({ thumbUrl }: { thumbUrl: ThumbUrl }): JSX.Element | null {
     else document.documentElement.dataset.theme = theme
   }, [theme])
 
+  const platform = state?.platform
+  useEffect(() => {
+    if (platform) document.documentElement.dataset.platform = platform
+  }, [platform])
+
   return (
     <>
       {state && (

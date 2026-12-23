@@ -1,5 +1,6 @@
 //! The engine with the real screen, encoders and sound of this computer. Read only: nothing is
 //! shown, played or changed. Run with `--ignored --test-threads=1`; the numbers are printed.
+//! On Linux `tests/desktop.sh` makes a desktop for this that nobody sees or hears.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -18,13 +19,18 @@ use tokio::sync::mpsc;
 
 use crate::{Engine, EngineOptions};
 
-fn engine() -> Rc<Engine> {
-    Engine::new(EngineOptions {
+pub(super) fn engine() -> Rc<Engine> {
+    let options = EngineOptions {
         // Never the real switch of the computer's sound.
         mute_marker: None,
         rtc_network: false,
         rtc_ports: Some(4867..=4869),
-    })
+    };
+    #[cfg(windows)]
+    return Engine::new(options);
+    // As app does it: only ffmpeg plays nearly all files.
+    #[cfg(target_os = "linux")]
+    Engine::with_decoder(options, farscreen_media::decoder_factory())
 }
 
 fn primary() -> String {
@@ -39,13 +45,13 @@ fn video_fixture() -> EngineInput {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/black-h264.mp4");
     EngineInput::File(FileInput {
         path,
-        ffmpeg: None,
+        ffmpeg: cfg!(target_os = "linux").then(|| "/usr/bin/ffmpeg".into()),
         has_video: true,
         start_sec: 0.0,
     })
 }
 
-fn video() -> VideoParams {
+pub(super) fn video() -> VideoParams {
     VideoParams {
         max_width: 1280,
         max_height: 720,
@@ -56,7 +62,7 @@ fn video() -> VideoParams {
     }
 }
 
-fn packets(source: &str) -> (PipelineSpec, mpsc::Receiver<MediaPacket>) {
+pub(super) fn packets(source: &str) -> (PipelineSpec, mpsc::Receiver<MediaPacket>) {
     let (to, from) = mpsc::channel(256);
     let spec = PipelineSpec {
         input: EngineInput::Desktop {
@@ -73,9 +79,9 @@ fn packets(source: &str) -> (PipelineSpec, mpsc::Receiver<MediaPacket>) {
     (spec, from)
 }
 
-type Started = Opened<dyn Pipeline, PipelineEvent>;
+pub(super) type Started = Opened<dyn Pipeline, PipelineEvent>;
 
-async fn start(engine: &Engine, spec: PipelineSpec) -> (Started, Duration) {
+pub(super) async fn start(engine: &Engine, spec: PipelineSpec) -> (Started, Duration) {
     let began = Instant::now();
     let opened = engine.start(spec).await.unwrap();
     (opened, began.elapsed())
@@ -99,7 +105,7 @@ fn stopped(events: &mut EventStream<PipelineEvent>) -> bool {
         .any(|e| matches!(e, PipelineEvent::Stopped(_)))
 }
 
-async fn sleep(ms: u64) {
+pub(super) async fn sleep(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
 }
 
@@ -113,10 +119,11 @@ async fn screen_start_distinguishes_capture_failure_from_a_disconnected_display(
         Ok(opened) => opened.handle.stop().await,
         Err(error) if farscreen_video::sources::resolve(&source).is_some() => {
             assert_eq!(error.code, farscreen_model::ErrorCode::Internal);
-            assert_eq!(
-                error.message,
-                "Windows could not capture this window or screen."
-            );
+            #[cfg(windows)]
+            let text = "Windows could not capture this window or screen.";
+            #[cfg(target_os = "linux")]
+            let text = "This window or screen could not be captured.";
+            assert_eq!(error.message, text);
         }
         Err(error) => panic!("the display disconnected during the test: {error}"),
     }
@@ -125,7 +132,8 @@ async fn screen_start_distinguishes_capture_failure_from_a_disconnected_display(
 
 /// Encodes a one-second synthetic clip without desktop capture or a receiver.
 #[tokio::test(flavor = "local")]
-#[ignore = "needs Media Foundation and an H.264 encoder"]
+#[cfg_attr(windows, ignore = "needs Media Foundation and an H.264 encoder")]
+#[cfg_attr(target_os = "linux", ignore = "needs ffmpeg and an H.264 encoder")]
 async fn file_video_packets_start_with_annex_b_and_parameter_sets() {
     let engine = engine();
     let (to, mut received) = mpsc::channel(64);
@@ -443,11 +451,11 @@ async fn pcm_and_mirror_deliver() {
 /// A silent file played into `Packets`: it waits paused until main says play, and the end is
 /// reported without stopping the pipeline.
 #[tokio::test(flavor = "local")]
-#[ignore = "needs the AAC encoder of Windows"]
+#[cfg_attr(windows, ignore = "needs the AAC encoder of Windows")]
+#[cfg_attr(target_os = "linux", ignore = "needs an AAC encoder")]
 async fn a_file_plays_into_packets() {
     let folder = TempFolder::new();
-    let path = folder.path().join("quiet.wav");
-    std::fs::write(&path, super::player::wav(48_000, 48_000)).unwrap();
+    let path = super::player::quiet(&folder, "quiet", 48_000, 48_000);
     let engine = engine();
     let (to, mut from) = mpsc::channel(256);
     let spec = PipelineSpec {
@@ -592,6 +600,7 @@ async fn every_output_runs_a_minute() {
 }
 
 /// Handles this process has open.
+#[cfg(windows)]
 fn handle_count() -> u32 {
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
     let mut count = 0;
@@ -601,6 +610,7 @@ fn handle_count() -> u32 {
 }
 
 /// Threads of this process.
+#[cfg(windows)]
 fn thread_count() -> u32 {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -625,6 +635,7 @@ fn thread_count() -> u32 {
     count
 }
 
+#[cfg(windows)]
 fn private_bytes() -> usize {
     use windows::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
@@ -644,6 +655,26 @@ fn private_bytes() -> usize {
     }
     .unwrap();
     counters.PrivateUsage
+}
+
+/// Files, sockets and events this process has open.
+#[cfg(target_os = "linux")]
+fn handle_count() -> u32 {
+    std::fs::read_dir("/proc/self/fd").unwrap().count() as u32
+}
+
+/// Threads of this process.
+#[cfg(target_os = "linux")]
+fn thread_count() -> u32 {
+    std::fs::read_dir("/proc/self/task").unwrap().count() as u32
+}
+
+#[cfg(target_os = "linux")]
+fn private_bytes() -> usize {
+    let text = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+    let private = text.lines().filter(|line| line.starts_with("Private_"));
+    let sizes = private.map(|line| line.split_whitespace().nth(1).unwrap());
+    sizes.map(|kb| kb.parse::<usize>().unwrap() * 1024).sum()
 }
 
 /// Acceptance of WP19: 20 restarts do not grow memory. Each start delivers pictures and ends
@@ -703,8 +734,7 @@ async fn twenty_restarts_do_not_grow_memory() {
 #[ignore = "needs a sound device"]
 async fn a_new_input_flushes_once_and_counts_on() {
     let folder = TempFolder::new();
-    let path = folder.path().join("quiet.wav");
-    std::fs::write(&path, super::player::wav(48_000, 96_000)).unwrap();
+    let path = super::player::quiet(&folder, "quiet", 48_000, 96_000);
     let engine = engine();
     let sound = Arc::new(Counts::default());
     let spec = PipelineSpec {

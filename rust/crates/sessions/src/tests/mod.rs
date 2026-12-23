@@ -3,6 +3,7 @@
 mod live;
 mod media;
 mod mirror;
+mod portal;
 
 use crate::{SessionDeps, SessionTimeouts, Sessions};
 use farscreen_core::testing::{

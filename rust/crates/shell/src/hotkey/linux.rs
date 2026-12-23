@@ -96,9 +96,10 @@ impl Grabs {
                 .as_ref()
                 .map_err(|e| ShellError::system("the keyboard could not be read", e))?;
             let missing = "this keyboard does not have the key";
+            let without = || format!("pick a shortcut without {}", named(hotkey.key).1);
             let code = keyboard
                 .code(hotkey.key)
-                .ok_or_else(|| ShellError::system(missing, named(hotkey.key).1))?;
+                .ok_or_else(|| ShellError::system(missing, without()))?;
             Ok(Held {
                 id,
                 code,
@@ -175,10 +176,10 @@ fn grab(x: &RustConnection, root: Window, held: &Held) -> Result<(), ShellError>
     }
     Err(match error {
         ReplyError::X11Error(e) if e.error_kind == ErrorKind::Access => ShellError::system(
-            "the shortcut is not free",
-            "another program or the desktop uses it",
+            "another program or the desktop already uses it",
+            "pick a different shortcut in Settings",
         ),
-        other => ShellError::system("the X server refused the shortcut", other),
+        other => ShellError::system("the X server refused it", other),
     })
 }
 

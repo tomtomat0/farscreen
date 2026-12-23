@@ -385,7 +385,12 @@ fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
             "--window" => spec.source = Some(CaptureTarget::Window(value.trim().parse()?).into()),
             "--source" => {
                 let target = farscreen_video::sources::resolve(&value);
-                spec.source = Some(target.context("there is no such source")?.into());
+                let target = target.context("there is no such source")?;
+                #[cfg(target_os = "linux")]
+                if let CaptureTarget::Portal(choice) = target {
+                    farscreen_video::portal::may_ask(choice);
+                }
+                spec.source = Some(target.into());
             }
             #[cfg(target_os = "linux")]
             "--token-file" => farscreen_video::portal::set_token_file(value),

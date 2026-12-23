@@ -6,7 +6,7 @@ use crate::{
     VideoParams, VideoWriter, events,
 };
 use bytes::Bytes;
-use farscreen_model::{CaptureSource, ErrorCode, FarscreenError, RtcSignal};
+use farscreen_model::{CaptureSource, ErrorCode, FarscreenError, RtcSignal, SourceSpec};
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -33,6 +33,8 @@ pub struct FakeEngine {
     pub start_answers: Answers,
     pub capabilities: Cell<EngineCapabilities>,
     pub preview_sources: RefCell<Vec<String>>,
+    /// What the user picked.
+    pub chosen: RefCell<Vec<SourceSpec>>,
     asked: Cell<bool>,
     refusing: Cell<bool>,
     jpegs: RefCell<BTreeMap<String, (Bytes, u64)>>,
@@ -50,6 +52,7 @@ impl FakeEngine {
                 system_audio: true,
             }),
             preview_sources: RefCell::default(),
+            chosen: RefCell::default(),
             asked: Cell::new(false),
             refusing: Cell::new(false),
             jpegs: RefCell::default(),
@@ -123,6 +126,10 @@ impl EngineClient for FakeEngine {
             Ok(Opened { handle, events })
         })
     }
+    fn source_chosen(&self, source: &SourceSpec) {
+        self.chosen.borrow_mut().push(source.clone());
+    }
+
     fn set_preview_sources(&self, sources: &[String], _every: Duration, _max_width: u32) {
         *self.preview_sources.borrow_mut() = sources.to_vec();
     }

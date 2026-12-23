@@ -1,13 +1,15 @@
 //! The monitors and windows that an X server knows. Where Wayland shows the windows, programs do
 //! not get to know them, and the list has the ways to ask for them.
 
+use x11rb::connection::Connection as _;
+use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState, Window, WindowClass};
 
 use super::{DisplayInfo, SourceInfo, number_duplicates, stable_id};
 use crate::capture::{Backend, CaptureTarget};
 use crate::error::Result;
-use crate::portal::{self, Choice};
+use crate::portal::{self, Choice, Offer};
 use crate::x11::{Monitor, Server};
 
 /// `_NET_WM_DESKTOP` of a window that is on all of them.
@@ -17,14 +19,8 @@ const ICONIC: u32 = 3;
 
 pub(super) fn sources() -> Vec<SourceInfo> {
     if Backend::choose() == Backend::Portal {
-        let Some(Some(offer)) = portal::offer() else {
-            return Vec::new();
-        };
-        let listed = |choice: &Choice| {
-            // Before anything was chosen, the first one opens the dialog as well.
-            offer.has(*choice) && (*choice != Choice::New || portal::has_last())
-        };
-        return (Choice::ALL.into_iter().filter(listed))
+        let offer = portal::offer().flatten();
+        return listed(offer, portal::has_last())
             .map(describe_choice)
             .collect();
     }
@@ -34,6 +30,18 @@ pub(super) fn sources() -> Vec<SourceInfo> {
     let mut found = displays_of(&server);
     found.extend(open_windows(&server));
     found
+}
+
+/// The first one is there in any case, and opens the dialog as long as nothing was chosen. Without a
+/// portal, starting it tells what to install, while an empty list would only look as if this
+/// computer had no screen.
+fn listed(offer: Option<Offer>, chosen: bool) -> impl Iterator<Item = Choice> {
+    let offered = move |choice| offer.is_some_and(|offer| offer.has(choice));
+    Choice::ALL.into_iter().filter(move |choice| match choice {
+        Choice::Last => true,
+        Choice::New => chosen && offered(Choice::New),
+        Choice::Virtual => offered(Choice::Virtual),
+    })
 }
 
 /// With the portal also what [`sources`] does not list now: the portal may not have answered yet,
@@ -65,6 +73,22 @@ pub(super) fn is_open(handle: isize) -> bool {
 pub(super) fn is_minimised(handle: isize) -> bool {
     let found = server().zip(u32::try_from(handle).ok());
     found.is_some_and(|(server, window)| is_hidden(&server, window))
+}
+
+pub(super) fn needs_repaint(handle: isize) -> bool {
+    let Some((server, window)) = server().zip(u32::try_from(handle).ok()) else {
+        return false;
+    };
+    let Ok(frame) = server.frame_of(window) else {
+        return false;
+    };
+    server.use_composite();
+    let named = server.conn.generate_id().is_ok_and(|id| {
+        let named = server.conn.composite_name_window_pixmap(frame, id);
+        named.is_ok_and(|cookie| cookie.check().is_ok())
+    });
+    // The name goes away with this connection.
+    !named && server.is_covered(frame).unwrap_or(false)
 }
 
 /// None without an X server that may be asked.
@@ -127,6 +151,12 @@ fn displays_of(server: &Server) -> Vec<SourceInfo> {
                 is_virtual: false,
             }),
         });
+    }
+    // An X server need not have a primary monitor. Then the first one counts as it.
+    if !monitors.iter().any(|monitor| monitor.primary)
+        && let Some(display) = found.first_mut().and_then(|first| first.display.as_mut())
+    {
+        display.primary = true;
     }
     found.sort_by_key(|source| !source.display.as_ref().is_some_and(|d| d.primary));
     number_duplicates(&mut found);
@@ -272,6 +302,27 @@ pub(super) fn is_monitor(target: CaptureTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portal::tests::offer_of;
+
+    #[test]
+    fn there_is_always_a_way_to_send_the_screen() {
+        let ids = |offer, chosen| -> Vec<String> {
+            let sources = listed(offer, chosen).map(describe_choice);
+            sources.map(|source| source.id).collect()
+        };
+        let (last, new, extra) = (
+            "screen:portal",
+            "screen:portal-new",
+            "screen:portal-virtual",
+        );
+        // No portal, one that has not answered yet, and one that only opens files.
+        assert_eq!(ids(None, false), [last]);
+        assert_eq!(ids(None, true), [last]);
+        assert_eq!(ids(Some(offer_of(0)), true), [last]);
+        assert_eq!(ids(Some(offer_of(3)), false), [last]);
+        assert_eq!(ids(Some(offer_of(3)), true), [last, new]);
+        assert_eq!(ids(Some(offer_of(7)), true), [last, new, extra]);
+    }
 
     #[test]
     fn displays_tell_their_model() {

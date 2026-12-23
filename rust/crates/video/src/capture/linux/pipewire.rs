@@ -38,11 +38,7 @@ pub(super) fn check_installed() -> Result<()> {
     let _runtime = Runtime::enter()?;
     match gst::ElementFactory::find(SOURCE) {
         Some(_) => Ok(()),
-        None => Err(VideoError::System {
-            what: "receive the screen",
-            detail: "GStreamer has no \"pipewiresrc\"; its plugin for PipeWire has to be installed"
-                .into(),
-        }),
+        None => Err(VideoError::Missing("GStreamer's plugin for PipeWire")),
     }
 }
 

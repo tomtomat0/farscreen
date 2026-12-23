@@ -70,6 +70,12 @@ impl<B: Backend> Client<B> {
         }
     }
 
+    /// Runs `job` on the control thread, if there is one yet.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn job(&self, job: impl FnOnce(&mut B) + Send + 'static) {
+        self.inner.send(Msg::Job(Box::new(job)));
+    }
+
     /// Runs `look` on the control thread and returns its answer. For tests.
     #[cfg(test)]
     pub(crate) async fn inspect<R: Send + 'static>(
@@ -214,11 +220,12 @@ impl<B: Backend> EngineClient for Client<B> {
             inner.next_id.set(id + 1);
             let mut standby = inner.standby.subscribe();
             drop(inner);
+            let limit = crate::backend::start_limit(&spec.input);
             let (notes, mut taken) = Notes::new();
             post.send(Msg::Open { id, spec, notes });
             let mut close = CloseOnDrop(Some((post.clone(), id)));
             let (sender, events) = events::<PipelineEvent>();
-            let deadline = tokio::time::sleep(crate::backend::START_LIMIT);
+            let deadline = tokio::time::sleep(limit);
             tokio::pin!(deadline);
             loop {
                 let note = tokio::select! {

@@ -1,7 +1,7 @@
 //! The public side of a pipeline: how to start one, steer it and receive its pictures.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -181,6 +181,8 @@ pub(crate) struct Counters {
     pub height: AtomicU32,
     /// Why the source was reported closed last, see [`Pipeline::capture_failure`].
     pub capture_failure: Mutex<Option<VideoError>>,
+    /// See [`Pipeline::is_asking`].
+    pub asking: AtomicBool,
 }
 
 pub(crate) type Sink = Arc<Outlet<VideoEvent>>;
@@ -358,6 +360,7 @@ impl VideoEngine {
         let mut open = cell.lock();
         if let Some(capture) = open.upgrade()
             && !capture.is_closed()
+            && !capture.is_outdated()
             && capture.is_on(device)
         {
             return Ok(capture);
@@ -449,6 +452,11 @@ impl Pipeline {
     /// `None` when the source is gone. Set before the event is sent; cleared when a source opens.
     pub fn capture_failure(&self) -> Option<VideoError> {
         self.counters.capture_failure.lock().clone()
+    }
+
+    /// The desktop asks the user what to show, which can take a minute. Always false on Windows.
+    pub fn is_asking(&self) -> bool {
+        self.counters.asking.load(Ordering::Relaxed)
     }
 
     pub fn stats(&self) -> Stats {

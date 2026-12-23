@@ -4,8 +4,8 @@
 //! What arrives from a page is read with [`crate::validate`].
 
 use crate::{
-    CaptureSource, Command, CommandResult, MediaKind, MediaQueueState, Notice, PlaybackState,
-    QualityPreset, Receiver, Session, Settings, SourceSpec, json,
+    CaptureSource, Command, CommandResult, MediaKind, MediaQueueState, Notice, Platform,
+    PlaybackState, QualityPreset, Receiver, Session, Settings, SourceSpec, json,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -250,6 +250,10 @@ impl From<&Settings> for RemoteSettings {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteState {
     pub host_name: String,
+    /// The system of this computer, for the names of its keys. Missing means Windows, which sends
+    /// what it always sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
     pub selected_source: Option<SourceSpec>,
     pub sources: Vec<CaptureSource>,
     pub receivers: Vec<Receiver>,

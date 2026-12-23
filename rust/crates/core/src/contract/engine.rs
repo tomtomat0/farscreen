@@ -3,7 +3,9 @@
 use super::newer_player;
 use crate::{Event, Events, Opened, Result, Task};
 use bytes::Bytes;
-use farscreen_model::{CaptureSource, FarscreenError, PlaybackState, RtcSignal, SessionStats};
+use farscreen_model::{
+    CaptureSource, FarscreenError, PlaybackState, RtcSignal, SessionStats, SourceSpec,
+};
 use std::fmt;
 use std::ops::{Add, Sub};
 use std::path::PathBuf;
@@ -14,8 +16,8 @@ use tokio::sync::mpsc;
 
 // ---- pictures and sound -------------------------------------------------------------------------------
 
-/// 100 ns steps of the performance counter, the clock of capture, sound and encoder. All media is
-/// stamped with it.
+/// 100 ns steps of the performance counter, on Linux of `CLOCK_MONOTONIC`: the clock of capture,
+/// sound and encoder. All media is stamped with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MediaTime(pub i64);
 
@@ -318,6 +320,11 @@ impl Event for PreviewReady {
     }
 }
 
+/// How long the user may take to answer the dialog in which a Linux desktop asks what to share.
+/// The engine ends a start that waits longer, and sessions wait this much longer for a source that
+/// may ask.
+pub const ANSWER_LIMIT: Duration = Duration::from_secs(62);
+
 pub trait EngineClient {
     /// Looks for an encoder on first use, which can take a second, and remembers the answer.
     fn capabilities(&self) -> Task<EngineCapabilities>;
@@ -325,7 +332,7 @@ pub trait EngineClient {
     fn known_capabilities(&self) -> Option<EngineCapabilities>;
     /// Returns once the pipeline runs: capture or file are open and deliver. An `Rtc` output does
     /// not wait for its connection. Fails with `SourceGone` when the window or screen disappears
-    /// before that.
+    /// before that, and when the user declines the dialog in which the desktop asks what to share.
     ///
     /// A file opens paused on its first picture at `start_sec` and waits for
     /// [`PlayerAction::Play`], which the session sends once the receiver is there.
@@ -333,6 +340,11 @@ pub trait EngineClient {
     /// Refused from [`stop_all`](Self::stop_all) until [`allow_start`](Self::allow_start).
     /// Dropping the task also stops a pipeline that comes up too late.
     fn start(&self, spec: PipelineSpec) -> Task<Result<Opened<dyn Pipeline, PipelineEvent>>>;
+    /// The user picked this source, perhaps once more, or a receiver for it. Only then may the next
+    /// start open the desktop's dialog; every other one, after a failure for example, goes on
+    /// with what is shared already or fails with `SourceGone`. "Something new" opens the dialog
+    /// again in any case: at its next start, and at once in pipelines that show it.
+    fn source_chosen(&self, _source: &SourceSpec) {}
     /// Keeps previews of these sources up to date. Replaces the list given before.
     fn set_preview_sources(&self, sources: &[String], every: Duration, max_width: u32);
     /// The JPEG and its version.

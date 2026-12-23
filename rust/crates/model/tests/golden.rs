@@ -100,6 +100,7 @@ fn string_unions_have_the_same_values() {
             "MediaKind": MediaKind,
             "NoticeLevel": NoticeLevel,
             "PlaybackState": PlaybackState,
+            "PortalSource": PortalSource,
             "QualityPreset": QualityPreset,
             "ReceiverAuth": ReceiverAuth,
             "ReceiverFamily": ReceiverFamily,
@@ -286,6 +287,11 @@ fn pure_functions_give_the_same_results() {
             "FarscreenError" | "errorCode" | "errorMessage" => {}
             "isInputCommand" => table(&pure["isInputCommand"], |input, out| {
                 assert_eq!(read::<CommandType>(input).is_input(), *out, "{input}");
+            }),
+            "portalSource" => table(&pure["portalSource"], |input, out| {
+                let source: Option<SourceSpec> = read(input);
+                let portal = source.as_ref().and_then(SourceSpec::portal);
+                assert_eq!(&json_of(portal), out, "{input}");
             }),
             "resolveQuality" => table(&pure["resolveQuality"], |input, out| {
                 let resolved = resolve_quality(

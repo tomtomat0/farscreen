@@ -71,6 +71,8 @@ struct Board {
     step: Mutex<Duration>,
     /// The desktop asks somebody what to show.
     asking: AtomicBool,
+    /// Somebody wants to choose something else, so nobody new may share this.
+    outdated: AtomicBool,
     closed: AtomicBool,
     failure: Mutex<Option<VideoError>>,
 }
@@ -260,6 +262,11 @@ impl Capture {
     /// The desktop asks somebody what to show, which can take a minute.
     pub fn is_asking(&self) -> bool {
         self.board.is_asking()
+    }
+
+    /// Goes on for those who have it, but whoever starts now gets another one.
+    pub fn is_outdated(&self) -> bool {
+        self.board.outdated.load(Ordering::Acquire)
     }
 
     pub fn device(&self) -> &Arc<Device> {

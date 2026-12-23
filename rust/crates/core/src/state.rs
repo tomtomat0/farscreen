@@ -25,7 +25,7 @@ impl Event for Arc<AppState> {
 pub fn empty_state(version: &str) -> AppState {
     AppState {
         app_version: version.to_owned(),
-        platform: Platform::Windows,
+        platform: Platform::OWN,
         settings: Settings::default(),
         selected_source: None,
         sources: Vec::new(),

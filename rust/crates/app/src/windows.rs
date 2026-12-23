@@ -16,6 +16,34 @@ const UNINSTALL_KEY: &str =
 /// Beside the exe of an installed copy.
 const UNINSTALLER: &str = "Uninstall Farscreen.exe";
 
+/// What sessions say when the session of Windows ends.
+pub const SESSION_ENDS: &str = "Windows is shutting down.";
+/// The sign-in entry could not be written.
+pub const LOGIN_ITEM_FAILED: &str =
+    "Windows did not let Farscreen change whether it starts at sign-in.";
+
+/// Where the data folder of every profile is: `%APPDATA%`.
+pub fn data_home() -> PathBuf {
+    std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+/// The name of this computer.
+pub fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+/// Why the data folder cannot be used.
+pub fn lock_failed(_data_dir: &Path, _error: &std::io::Error) -> String {
+    "An older version of Farscreen is still running. Quit it from its icon next to the clock, then \
+     open Farscreen again."
+        .into()
+}
+
+/// Ends the process.
+pub fn end_process(code: i32) -> ! {
+    std::process::exit(code)
+}
+
 /// Sets the app id of this process, before any window exists.
 pub fn set_app_id() {
     // SAFETY: the string outlives the call.

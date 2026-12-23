@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use farscreen_codec::CodecError;
 use farscreen_core::{PipelineOutput, RtcLink, VideoParams};
-use farscreen_model::{ErrorCode, FarscreenError, RtcSignal};
+use farscreen_model::{ErrorCode, FarscreenError, PortalSource, RtcSignal};
 use farscreen_rtc::AudioError;
 use farscreen_rtc::RtcError;
 use farscreen_rtc::rtc::{RtcSignal as PeerSignal, RtcState};
@@ -57,6 +57,77 @@ pub(crate) fn link(state: RtcState) -> RtcLink {
     }
 }
 
+#[cfg(windows)]
+const UNSUPPORTED: &str = "Windows cannot capture this window or screen.";
+#[cfg(target_os = "linux")]
+const UNSUPPORTED: &str = "This desktop does not let programs capture this window or screen.";
+#[cfg(windows)]
+const FAILED: &str = "Windows could not capture this window or screen.";
+#[cfg(target_os = "linux")]
+const FAILED: &str = "This window or screen could not be captured.";
+#[cfg(windows)]
+const NO_ENCODER: &str = "This computer cannot encode video.";
+#[cfg(target_os = "linux")]
+const NO_ENCODER: &str = "This computer cannot encode video. GStreamer's \"ugly\" plugins, which \
+                          contain the encoder x264, have to be installed.";
+#[cfg(target_os = "linux")]
+const DECLINED: &str = "Sharing the screen was declined in your desktop's dialog. Choose a device \
+                        to be asked again.";
+
+#[cfg(target_os = "linux")]
+const NEEDS_DIALOG: &str = "Your desktop would have to ask you again what to share. Choose a device \
+                            to be asked.";
+
+#[cfg(target_os = "linux")]
+fn missing(what: &str) -> FarscreenError {
+    let text = format!("The screen cannot be sent before {what} is installed.");
+    FarscreenError::new(ErrorCode::Unsupported, text)
+}
+
+/// Nobody answered the desktop's dialog.
+pub(crate) fn unanswered() -> FarscreenError {
+    let text = "Nobody chose in your desktop's dialog what to share. Choose a device to be asked \
+                again.";
+    FarscreenError::new(ErrorCode::SourceGone, text)
+}
+
+/// The source `id` stands for nothing now.
+pub(crate) fn not_there(id: &str) -> FarscreenError {
+    match PortalSource::of(id) {
+        Some(PortalSource::Virtual) => {
+            let text = "This desktop cannot make an extra screen.";
+            FarscreenError::new(ErrorCode::Unsupported, text)
+        }
+        Some(_) => {
+            let text = "This desktop offers no dialog to share the screen. xdg-desktop-portal has \
+                        to be installed, with its part for this desktop.";
+            FarscreenError::new(ErrorCode::Unsupported, text)
+        }
+        None => source_gone(),
+    }
+}
+
+/// Why something stopped that was shared through the desktop's dialog. Never `Internal`, which
+/// sessions would try again: that could open the dialog unasked, or share again what the user has
+/// just stopped.
+#[cfg(target_os = "linux")]
+pub(crate) fn share_ended(failure: Option<&VideoError>) -> FarscreenError {
+    let text = match failure {
+        Some(
+            error @ (VideoError::Refused
+            | VideoError::NeedsDialog
+            | VideoError::Missing(_)
+            | VideoError::CaptureUnsupported),
+        ) => return video_error(error.clone()),
+        Some(error) => {
+            let text = "Your desktop did not share the screen. Try again.";
+            return FarscreenError::new(ErrorCode::Unsupported, text).with_source(error.clone());
+        }
+        None => "Your desktop stopped sharing, or the window that you shared was closed.",
+    };
+    FarscreenError::new(ErrorCode::SourceGone, text)
+}
+
 pub(crate) fn source_gone() -> FarscreenError {
     FarscreenError::new(
         ErrorCode::SourceGone,
@@ -67,25 +138,27 @@ pub(crate) fn source_gone() -> FarscreenError {
 pub(crate) fn video_error(error: VideoError) -> FarscreenError {
     let (code, text) = match &error {
         VideoError::SourceGone => return source_gone().with_source(error),
-        VideoError::CaptureUnsupported => (
-            ErrorCode::Unsupported,
-            "Windows cannot capture this window or screen.",
-        ),
-        VideoError::NoEncoder(_) => (ErrorCode::Unsupported, "This computer cannot encode video."),
+        VideoError::CaptureUnsupported => (ErrorCode::Unsupported, UNSUPPORTED),
+        VideoError::NoEncoder(_) => (ErrorCode::Unsupported, NO_ENCODER),
+        #[cfg(target_os = "linux")]
+        VideoError::Refused => (ErrorCode::SourceGone, DECLINED),
+        #[cfg(target_os = "linux")]
+        VideoError::NeedsDialog => (ErrorCode::SourceGone, NEEDS_DIALOG),
+        #[cfg(target_os = "linux")]
+        VideoError::Missing(what) => return missing(what).with_source(error),
         _ => (ErrorCode::Internal, "The capture failed."),
     };
     FarscreenError::new(code, text).with_source(error)
 }
 
-/// Why a captured screen or window stopped. `refused` is video's typed failure: Windows refused a
+/// Why a captured screen or window stopped. `refused` is video's typed failure: the system refused a
 /// capture of a source that may still be there. `listed` tells whether the source still resolves,
 /// for a refusal that video can only report as a source that is gone (opening the capture item).
 pub(crate) fn source_closed(refused: Option<&VideoError>, listed: bool) -> FarscreenError {
-    let text = "Windows could not capture this window or screen.";
     match refused {
         Some(error @ VideoError::CaptureUnsupported) => video_error(error.clone()),
-        Some(error) => FarscreenError::new(ErrorCode::Internal, text).with_source(error.clone()),
-        None if listed => internal(text),
+        Some(error) => FarscreenError::new(ErrorCode::Internal, FAILED).with_source(error.clone()),
+        None if listed => internal(FAILED),
         None => source_gone(),
     }
 }
@@ -242,21 +315,34 @@ mod tests {
         }
     }
 
-    /// A refused capture names Windows, a source that is gone says so, and video's typed failure
+    /// A refused capture names the system, a source that is gone says so, and video's typed failure
     /// wins over the guess from the list of sources.
     #[test]
     fn a_refused_capture_is_told_apart_from_a_disconnected_display() {
         // E_ACCESSDENIED, what Windows Graphics Capture answered in a session that may not capture.
-        let access_denied = windows::core::HRESULT(0x8007_0005_u32 as i32);
+        #[cfg(windows)]
         let denied = VideoError::Windows {
             what: "start the capture",
-            source: windows::core::Error::from_hresult(access_denied),
+            source: windows::core::Error::from_hresult(windows::core::HRESULT(
+                0x8007_0005_u32 as i32,
+            )),
+        };
+        #[cfg(target_os = "linux")]
+        let denied = VideoError::System {
+            what: "connect to the X server",
+            detail: "Connection refused".into(),
         };
         let refused = source_closed(Some(&denied), false);
         assert_eq!(refused.code, ErrorCode::Internal);
+        #[cfg(windows)]
         assert_eq!(
             refused.message,
             "Windows could not capture this window or screen."
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            refused.message,
+            "This window or screen could not be captured."
         );
         assert!(refused.source.is_some(), "the cause goes to the log");
         let unsupported = source_closed(Some(&VideoError::CaptureUnsupported), true);
@@ -277,5 +363,44 @@ mod tests {
             video_error(VideoError::Thread("x".into())).code,
             ErrorCode::Internal
         );
+    }
+
+    /// Sessions try `Internal` again. After the desktop's dialog nothing may be tried again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_end_of_a_share_says_why_and_is_not_tried_again() {
+        let failed = VideoError::System {
+            what: "ask the desktop to share the screen",
+            detail: "PipeWire does not answer".into(),
+        };
+        let ends = [
+            (Some(VideoError::Refused), ErrorCode::SourceGone, "declined"),
+            (
+                Some(VideoError::NeedsDialog),
+                ErrorCode::SourceGone,
+                "ask you again",
+            ),
+            (None, ErrorCode::SourceGone, "stopped sharing"),
+            (Some(failed), ErrorCode::Unsupported, "Try again"),
+            (
+                Some(VideoError::Missing("GStreamer's plugin for PipeWire")),
+                ErrorCode::Unsupported,
+                "before GStreamer's plugin for PipeWire is installed",
+            ),
+            (
+                Some(VideoError::CaptureUnsupported),
+                ErrorCode::Unsupported,
+                "This desktop",
+            ),
+        ];
+        for (failure, code, part) in ends {
+            let error = share_ended(failure.as_ref());
+            assert_eq!(error.code, code, "{error:?}");
+            assert!(error.message.contains(part), "{}", error.message);
+            assert!(!error.message.contains("Windows"), "{}", error.message);
+        }
+        assert_eq!(unanswered().code, ErrorCode::SourceGone);
+        assert_eq!(not_there("screen:portal").code, ErrorCode::Unsupported);
+        assert_eq!(not_there("screen:0").code, ErrorCode::SourceGone);
     }
 }

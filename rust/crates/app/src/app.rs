@@ -6,6 +6,7 @@ use crate::helpers::{
     KeepAwake, SharedWatching, WatchView, allowed_external_url, fill_server_info,
 };
 use crate::profile::Profile;
+use crate::system::{LOGIN_ITEM_FAILED, SESSION_ENDS};
 use crate::toasts::ToastFeed;
 use farscreen_core::{
     BaseDeps, Drivers, EngineClient, HttpService, Lease, MediaLibrary, NetworkInfo,
@@ -25,9 +26,9 @@ use farscreen_sessions::{SessionDeps, Sessions};
 use farscreen_shell::{Hotkey, ShellHandle, WindowKind};
 use farscreen_store::LockFile;
 use farscreen_streams::{LiveDeps, LiveStreams};
-use farscreen_update::{
-    CHECK_INTERVAL, FIRST_CHECK, FeedOptions, GitHub, Launcher, UpdateDeps, Updater,
-};
+#[cfg(windows)]
+use farscreen_update::Launcher;
+use farscreen_update::{CHECK_INTERVAL, FIRST_CHECK, FeedOptions, GitHub, UpdateDeps, Updater};
 use serde_json::Value;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::future::ready;
@@ -37,9 +38,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-/// How long standby may take before Windows goes to sleep anyway (2.6).
+/// How long standby may take before the computer goes to sleep anyway (2.6).
 pub const SUSPEND_LIMIT: Duration = Duration::from_millis(1800);
-/// How long the end of the Windows session may take (2.6).
+/// How long the end of the user's session may take (2.6).
 pub const END_SESSION_LIMIT: Duration = Duration::from_millis(2800);
 /// The firewall is checked again when the panel opens after this long.
 const FIREWALL_RECHECK: Duration = Duration::from_secs(5 * 60);
@@ -73,7 +74,7 @@ pub enum ToCore {
     Suspend(std::sync::mpsc::Sender<()>),
     /// Awake again.
     Resume,
-    /// Windows ends the session or an installer ends us; answer when everything is saved.
+    /// The system ends the session or an installer ends us; answer when everything is saved.
     EndSession(std::sync::mpsc::Sender<()>),
     /// Shut down and end the core thread.
     Quit,
@@ -92,8 +93,8 @@ pub enum AppEvent {
     Pinned { pinned: bool, remember: bool },
     /// A global shortcut was pressed.
     Hotkey(u16),
-    /// Windows refused a global shortcut.
-    HotkeyRefused(u16),
+    /// The system refused a global shortcut. Without a `reason` another app has it.
+    HotkeyRefused { id: u16, reason: Option<String> },
     /// The settings window opened: tools and the virtual display are looked at again.
     SettingsOpened,
 }
@@ -114,6 +115,7 @@ pub struct Parts {
     pub discovery: DiscoveryOptions,
     /// The folder of an installed copy; `None` turns updates off.
     pub install_dir: Option<PathBuf>,
+    #[cfg(windows)]
     pub launcher: Rc<dyn Launcher>,
     /// Filled once the shell exists; empty when headless.
     pub shell: Rc<OnceCell<ShellHandle>>,
@@ -173,11 +175,14 @@ pub struct App {
     firewall_checked: Cell<Option<Instant>>,
     /// Commands are refused while the computer sleeps.
     standby: RefCell<Option<Lease>>,
-    /// The session of Windows ends: nothing comes back.
+    /// The user's session ends: nothing comes back.
     ending: Cell<bool>,
     stopping: Cell<bool>,
     port_changes: RefCell<Option<mpsc::UnboundedSender<()>>>,
     awake: KeepAwake,
+    /// Something happened that needed memory for a while.
+    #[cfg(target_os = "linux")]
+    news: Rc<tokio::sync::Notify>,
     toasts: RefCell<ToastFeed>,
     /// Listeners that end with the first step of the shutdown.
     leases: RefCell<Vec<Lease>>,
@@ -199,6 +204,7 @@ impl App {
             decode_probe,
             discovery,
             install_dir,
+            #[cfg(windows)]
             launcher,
             shell,
             lock,
@@ -277,7 +283,14 @@ impl App {
                 FeedOptions::default(),
                 pending,
             ),
+            #[cfg(windows)]
             launcher,
+            #[cfg(target_os = "linux")]
+            open_page: Rc::new({
+                let platform = platform.clone();
+                move |page: String| platform.open_url(&page)
+            }),
+            #[cfg(windows)]
             quit: Rc::new({
                 let to_core = to_core.clone();
                 move || {
@@ -320,6 +333,8 @@ impl App {
             stopping: Cell::new(false),
             port_changes: RefCell::default(),
             awake,
+            #[cfg(target_os = "linux")]
+            news: Rc::default(),
             toasts: RefCell::default(),
             leases: RefCell::default(),
         });
@@ -355,7 +370,7 @@ impl App {
             && settings.launch_at_login
             && self.platform.login_item() != Some(true)
         {
-            // People switch start-up apps off in Windows itself; show that instead of undoing it.
+            // People switch start-up apps off in the system itself; show that instead of undoing it.
             let patch = SettingsPatch(serde_json::json!({ "launchAtLogin": false }));
             let _ = self.base.store.update_settings(patch);
         }
@@ -387,6 +402,8 @@ impl App {
             Ok(())
         });
         self.look_at_tools();
+        #[cfg(target_os = "linux")]
+        self.news.notify_one();
     }
 
     /// Tool detection and the virtual display, at the start and when the settings open.
@@ -432,9 +449,23 @@ impl App {
                 let Some(app) = me.upgrade() else { break };
                 let keep = app.base.store.settings().keep_awake;
                 app.awake.update(&app.sessions.list(), keep);
+                #[cfg(target_os = "linux")]
+                app.news.notify_one();
             }
             Ok(())
         }));
+        #[cfg(target_os = "linux")]
+        {
+            let (news, me) = (self.news.clone(), self.me.clone());
+            let is_busy = move || {
+                me.upgrade()
+                    .is_some_and(|app| !app.sessions.list().is_empty())
+            };
+            leases.push(farscreen_core::spawn_scoped("memory", async move {
+                crate::linux::give_memory_back(news, is_busy).await;
+                Ok(())
+            }));
+        }
         let mut states = self.base.state.events().subscribe();
         let me = self.me.clone();
         leases.push(farscreen_core::spawn_scoped("state out", async move {
@@ -481,7 +512,7 @@ impl App {
             let text = if error.code == ErrorCode::Unsupported {
                 error.message
             } else {
-                "Windows did not let Farscreen change whether it starts at sign-in.".into()
+                LOGIN_ITEM_FAILED.into()
             };
             self.base.notices.add(NoticeLevel::Warning, text, None);
         }
@@ -507,23 +538,26 @@ impl App {
                 Ok(key) => keys.push((id, key)),
                 Err(error) => {
                     tracing::warn!("shortcut {text} was refused: {error}");
-                    self.hotkey_refused(id);
+                    self.hotkey_refused(id, None);
                 }
             }
         }
         shell.set_hotkeys(keys);
     }
 
-    fn hotkey_refused(&self, id: u16) {
+    fn hotkey_refused(&self, id: u16, reason: Option<String>) {
         let settings = self.base.store.settings();
         let (keys, what) = match id {
             PANEL_HOTKEY => (&settings.panel_shortcut, "open Farscreen"),
             _ => (&settings.stop_shortcut, "stop sending"),
         };
         let shown = keys.replace("CommandOrControl", "Ctrl");
-        let text = format!(
-            "Another app already uses {shown}. Pick a different shortcut to {what} in Settings."
-        );
+        let text = match reason {
+            Some(reason) => format!("{shown} cannot {what}: {reason}"),
+            None => format!(
+                "Another app already uses {shown}. Pick a different shortcut to {what} in Settings."
+            ),
+        };
         self.base.notices.add(NoticeLevel::Warning, text, None);
     }
 
@@ -672,7 +706,14 @@ impl App {
     fn own_command(&self, command: Command, origin: CommandOrigin) -> Task<Result<()>> {
         let done = |result| -> Task<Result<()>> { Box::pin(ready(result)) };
         match command {
-            Command::SettingsUpdate { patch } => done(self.base.store.update_settings(patch)),
+            Command::SettingsUpdate { patch } => {
+                let again = cfg!(target_os = "linux") && self.repeats_a_shortcut(&patch);
+                let updated = self.base.store.update_settings(patch);
+                if again && updated.is_ok() {
+                    self.apply_hotkeys();
+                }
+                done(updated)
+            }
             Command::SettingsReset => {
                 self.base.store.reset_settings();
                 done(Ok(()))
@@ -724,6 +765,15 @@ impl App {
             }
             _ => done(Ok(())),
         }
+    }
+
+    /// Whether somebody chose a shortcut that is set already. Nothing changes then, but a Wayland
+    /// desktop is only asked for a shortcut that was chosen, and this is how to be asked again.
+    fn repeats_a_shortcut(&self, patch: &SettingsPatch) -> bool {
+        let settings = self.base.store.settings();
+        let same = |key: &str, now: &str| !now.is_empty() && patch.0[key] == now;
+        same("panelShortcut", &settings.panel_shortcut)
+            || same("stopShortcut", &settings.stop_shortcut)
     }
 
     /// The file dialog, then `media.add`; from the tray it also selects the queue and opens the
@@ -778,6 +828,8 @@ impl App {
         match event {
             AppEvent::PanelVisible(visible) => {
                 self.panel_watch.set_watching(visible);
+                #[cfg(target_os = "linux")]
+                self.news.notify_one();
                 let stale = self
                     .firewall_checked
                     .get()
@@ -809,7 +861,7 @@ impl App {
                     Ok(())
                 });
             }
-            AppEvent::HotkeyRefused(id) => self.hotkey_refused(id),
+            AppEvent::HotkeyRefused { id, reason } => self.hotkey_refused(id, reason),
             AppEvent::SettingsOpened => self.look_at_tools(),
         }
     }
@@ -853,7 +905,7 @@ impl App {
         });
     }
 
-    /// Windows ends the session or an installer ends us: save, then stop sending. Never undone.
+    /// The system ends the session or an installer ends us: save, then stop sending. Never undone.
     pub fn end_session(&self) -> Task<()> {
         self.ending.set(true);
         let refusal = (self.base.bus).refuse(CommandOrigin::ALL, "Farscreen is stopping.");
@@ -869,9 +921,7 @@ impl App {
                 tracing::warn!("saving at the end of the session: {error}");
             }
             let Some(app) = me.upgrade() else { return };
-            let sessions = app
-                .sessions
-                .stop_all(Some("Windows is shutting down.".into()));
+            let sessions = app.sessions.stop_all(Some(SESSION_ENDS.into()));
             let engine = app.engine.stop_all();
             drop(app);
             let left = END_SESSION_LIMIT.saturating_sub(started.elapsed());
@@ -980,9 +1030,10 @@ impl App {
         })
     }
 
-    /// Whether an installer was downloaded, so the end needs the installer's budget (2.7).
+    /// Whether an installer was downloaded, so the end needs the installer's budget (2.7). Never on
+    /// Linux, where `Ready` only means that a newer version is available.
     pub fn update_ready(&self) -> bool {
-        self.updater.info().status == UpdateStatus::Ready
+        cfg!(windows) && self.updater.info().status == UpdateStatus::Ready
     }
 
     /// After the shutdown: starts the installer of a downloaded update. True when it did.

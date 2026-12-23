@@ -41,6 +41,10 @@ url.workspace = true
 [dev-dependencies]
 farscreen-core = { workspace = true, features = ["testing"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { workspace = true, features = ["xtest"] }
+zbus.workspace = true
+
 [build-dependencies]
 winresource.workspace = true
 
@@ -60,4 +64,5 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+farscreen-video.workspace = true
 libc.workspace = true

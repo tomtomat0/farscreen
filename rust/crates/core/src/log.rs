@@ -134,9 +134,13 @@ impl LogSubscriber {
 
 impl Subscriber for LogSubscriber {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        let ours = metadata.target().starts_with("farscreen");
-        let limit = if ours {
+        let target = metadata.target();
+        let limit = if target.starts_with("farscreen") {
             self.level
+        } else if target.starts_with("zbus") {
+            // The D-Bus library of Linux warns about every portal object that has no properties,
+            // which is most of them. What matters comes back to us as an error.
+            self.level.min(LevelFilter::ERROR)
         } else {
             self.level.min(LevelFilter::WARN)
         };
@@ -350,6 +354,7 @@ mod tests {
             tracing::debug!(target: "farscreen_core", "hidden");
             tracing::info!(target: "str0m", "hidden");
             tracing::warn!(target: "str0m::ice", "shown");
+            tracing::warn!(target: "zbus::proxy", "hidden");
         });
         let lines: Vec<_> = text.lines().map(|l| l.split_once(' ').unwrap()).collect();
         assert_eq!(

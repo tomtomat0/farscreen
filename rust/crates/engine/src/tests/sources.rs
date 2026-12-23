@@ -283,11 +283,14 @@ fn the_real_list_leaves_out_own_windows() {
     assert!(list.iter().take(screens).all(|s| s.display.is_some()));
     assert!(own.visible());
     let id = format!("window:{}", own.handle());
+    // The list knows it, only not as something of ours.
+    #[cfg(target_os = "linux")]
+    assert!(farscreen_video::sources::resolve(&id).is_some());
     assert!(
         list.iter().all(|s| s.id != id),
         "a window of Farscreen is listed"
     );
-    // PrintWindow on a window that answers: our own, on this thread.
+    // On Windows PrintWindow of a window that answers: our own, on this thread.
     let jpeg = crate::thumbs::grab(&window(own.handle(), "own")).unwrap();
     assert!(jpeg.starts_with(&[0xff, 0xd8]));
 }
@@ -318,7 +321,27 @@ fn a_real_screen_thumbnail_fits_the_box() {
     assert_eq!((columns, rows), (width, height));
 }
 
+/// The desktop's portal gives a picture only after its dialog, which nobody asked for here.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_only_the_desktop_can_share_has_no_thumbnail() {
+    use farscreen_video::portal::Choice;
+    for choice in [Choice::Last, Choice::New, Choice::Virtual] {
+        let source = SourceInfo {
+            id: "screen:portal".into(),
+            name: "Shared screen or window".into(),
+            target: CaptureTarget::Portal(choice),
+            display: None,
+        };
+        assert!(crate::thumbs::grab(&source).is_none());
+    }
+}
+
+#[cfg(target_os = "linux")]
+use super::linux::window as own_window;
+
 /// A window of this process that does not take the focus and sits outside every screen.
+#[cfg(windows)]
 mod own_window {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{

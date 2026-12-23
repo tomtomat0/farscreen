@@ -498,7 +498,16 @@ fn times(kind: Kind) {
     println!("{kind:?}: delivered after captured, in ms: {delays:.1?}");
     assert!(errors.len() >= 10, "{}", errors.len());
     let settled = &errors[errors.len() / 2..];
-    assert!(settled.iter().all(|error| error.abs() < 25.0));
+    // PipeWire 0.3.48 of Ubuntu 22.04 tells its delay less exactly: up to 60 ms were measured.
+    let old = kind == Kind::PipeWire && pipewire_before_1();
+    let limit = if old { 80.0 } else { 25.0 };
+    assert!(settled.iter().all(|error| error.abs() < limit));
+}
+
+fn pipewire_before_1() -> bool {
+    let said = Command::new("pipewire").arg("--version").output().unwrap();
+    // "Linked with libpipewire 0.3.48"
+    String::from_utf8_lossy(&said.stdout).contains("libpipewire 0.")
 }
 
 fn follows(kind: Kind) {
