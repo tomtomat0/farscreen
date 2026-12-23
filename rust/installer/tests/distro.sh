@@ -6,7 +6,8 @@
 #
 # FARSCREEN_REPO_URL names a server that holds the packages the way GitHub does, and CURL_CA_BUNDLE
 # its certificate. Programs that only the test needs are installed first and apart, so that they
-# cannot stand in for a dependency that the package forgot to name.
+# cannot stand in for a dependency that the package forgot to name. A font is among them: every
+# desktop has one, and without it the panel shows no text.
 set -eu
 
 repo=$1
@@ -28,17 +29,18 @@ step "$PRETTY_NAME"
 if command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -q
-  apt-get install -qy --no-install-recommends curl ca-certificates procps xvfb dbus imagemagick >/dev/null
+  apt-get install -qy --no-install-recommends curl ca-certificates procps xvfb dbus imagemagick \
+    fonts-dejavu-core >/dev/null
 elif command -v dnf >/dev/null; then
   dnf install -qy /usr/bin/Xvfb /usr/bin/dbus-run-session /usr/bin/import /usr/bin/pgrep \
-    /usr/bin/su /usr/bin/awk /usr/sbin/useradd
+    /usr/bin/su /usr/bin/awk /usr/sbin/useradd dejavu-sans-fonts
 elif command -v zypper >/dev/null; then
   zypper --non-interactive --quiet refresh
   zypper --non-interactive --quiet install --no-recommends curl gawk util-linux shadow procps \
-    xorg-x11-server-Xvfb dbus-1-daemon ImageMagick
+    xorg-x11-server-Xvfb dbus-1-daemon ImageMagick dejavu-fonts
 elif command -v pacman >/dev/null; then
   # The .tar.gz names what it needs and leaves installing it to the user.
-  pacman -Syu --noconfirm --quiet --needed curl procps-ng xorg-server-xvfb dbus imagemagick \
+  pacman -Syu --noconfirm --quiet --needed curl procps-ng xorg-server-xvfb dbus imagemagick ttf-dejavu \
     gtk3 webkit2gtk-4.1 libpulse gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly \
     gst-libav gst-plugin-pipewire ffmpeg >/dev/null
 else
@@ -103,8 +105,14 @@ for _ in $(seq 40); do
   sleep 1
 done
 sleep 5
-as_tester "DISPLAY=:77 import -window root '$out/panel.png'" || echo 'no picture was taken'
+as_tester "DISPLAY=:77 import -window root '$out/panel.png'" || fail 'no picture was taken'
 [ -n "$ok" ] || fail 'the panel did not open'
+# A page that stayed empty has a handful of colours; text and icons bring hundreds.
+colours=$(identify -format '%k' "$out/panel.png")
+echo "::group::The panel, $colours colours (base64 of the PNG)"
+base64 "$out/panel.png"
+echo '::endgroup::'
+[ "$colours" -ge 150 ] || fail "the panel looks empty: $colours colours"
 
 step 'End'
 kill "$(pgrep -x farscreen)"
