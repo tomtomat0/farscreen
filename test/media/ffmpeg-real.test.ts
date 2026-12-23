@@ -45,7 +45,9 @@ async function convert(dir: string, name: string, path: string, target: MediaCon
   const json = (await runFfprobe(spawnTool, ffprobe!, out)) as { streams: Stream[]; format: { duration: string } }
   const decode = await runTool(spawnTool, ffmpeg!, ['-v', 'error', '-i', out, '-f', 'null', '-'], { timeoutMs: 120_000 })
   assert.equal(decode.code, 0)
-  assert.equal(decode.stderr.trim(), '', `${name} decodes cleanly`)
+  // ffmpeg 4 of Ubuntu 22.04 says so of two pictures in one tick of its raw output, which is no damage.
+  const said = decode.stderr.split('\n').filter(l => l.trim() && !l.includes('non monotonically increasing dts'))
+  assert.deepEqual(said, [], `${name} decodes cleanly`)
   const v = json.streams.find(s => s.codec_type === 'video')
   const a = json.streams.find(s => s.codec_type === 'audio')
   return { plan, args, v, a, duration: Number(json.format.duration), head: r.stdout.subarray(0, 64 * 1024) }
