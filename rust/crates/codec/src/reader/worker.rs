@@ -10,9 +10,11 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use super::aiff::{self, Aiff};
+#[cfg(windows)]
 use super::mp4;
 use super::shared::{Item, Job, Lane, Shared};
 use super::sound::{Timeline, cut};
+#[cfg(windows)]
 use super::source_reader::{self, Answered, Hints};
 use super::{FileInfo, Picture, PictureFormat, Sound, SoundFormat, Track, Wanted};
 use crate::error::{CodecError, Result};
@@ -31,8 +33,10 @@ const GO_BACK_MOST: Duration = Duration::from_secs(24);
 pub(super) enum Message {
     /// Something in `Shared` changed.
     Wake,
+    #[cfg(windows)]
     Answered(Answered),
     /// The source with this number dropped everything it was asked for.
+    #[cfg(windows)]
     Flushed(u32),
 }
 
@@ -44,14 +48,20 @@ pub(super) trait Source {
     /// Asks for the next piece. `None`: it comes as a message.
     fn request(&mut self, lane: Lane) -> Result<Option<Answer>>;
     /// `None` for a message that belongs to another source.
+    #[cfg(windows)]
     fn answer(&mut self, message: Answered) -> Option<(Lane, Result<Answer>)>;
 }
 
 #[derive(Debug)]
 pub(super) enum Answer {
     Sound(Sound),
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(dead_code, reason = "AIFF files have no pictures")
+    )]
     Picture(Picture),
     /// Ask again.
+    #[cfg(windows)]
     Nothing,
     End,
 }
@@ -108,7 +118,7 @@ impl Drop for CrashGuard {
 
 fn read_file(
     path: &Path,
-    mut wanted: Wanted,
+    wanted: Wanted,
     shared: &Shared,
     inbox: &Receiver<Message>,
     outbox: &Sender<Message>,
@@ -126,11 +136,39 @@ fn read_file(
         };
         return Reading::new(shared, inbox, open).run().map(drop);
     }
+    read_other(path, wanted, &begin, file, shared, inbox, outbox)
+}
+
+/// ffmpeg plays everything else.
+#[cfg(target_os = "linux")]
+fn read_other(
+    _path: &Path,
+    _wanted: Wanted,
+    begin: &[u8; 12],
+    _file: File,
+    _shared: &Shared,
+    _inbox: &Receiver<Message>,
+    _outbox: &Sender<Message>,
+) -> Result<()> {
+    let text = format!("not an AIFF file: {:02x?}", &begin[..8]);
+    Err(CodecError::Unsupported(text))
+}
+
+#[cfg(windows)]
+fn read_other(
+    path: &Path,
+    mut wanted: Wanted,
+    begin: &[u8; 12],
+    file: File,
+    shared: &Shared,
+    inbox: &Receiver<Message>,
+    outbox: &Sender<Message>,
+) -> Result<()> {
     let mut hints = Hints {
         seek_from_start: begin.starts_with(b"fLaC"),
         ..Hints::default()
     };
-    if has_begin && mp4::is_mp4(&begin) {
+    if mp4::is_mp4(begin) {
         shared.calling();
         hints.shifts = mp4::shifts(&mut BufReader::new(file));
     }
@@ -229,6 +267,7 @@ impl<'a> Reading<'a> {
                 continue;
             }
             match self.inbox.recv() {
+                #[cfg(windows)]
                 Ok(Message::Answered(message)) => {
                     if let Some((lane, answer)) = self.open.source.answer(message)
                         && let Some(lost) = self.take(lane, answer)?
@@ -236,7 +275,9 @@ impl<'a> Reading<'a> {
                         return Ok(lost);
                     }
                 }
-                Ok(Message::Wake | Message::Flushed(_)) => {}
+                Ok(Message::Wake) => {}
+                #[cfg(windows)]
+                Ok(Message::Flushed(_)) => {}
                 Err(_) => return Ok(Outcome::Stopped),
             }
         }
@@ -297,6 +338,7 @@ impl<'a> Reading<'a> {
             Lane::Picture => self.open.picture.is_none(),
         };
         match answer {
+            #[cfg(windows)]
             Ok(Answer::Nothing) => return Ok(None),
             Ok(Answer::Sound(sound)) => {
                 let sample_rate = sound.sample_rate;

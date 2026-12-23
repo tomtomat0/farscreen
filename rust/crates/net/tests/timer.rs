@@ -27,7 +27,7 @@ fn wakes_within_a_millisecond_at_8_ms() {
     println!("lateness: median {median:?}, 95% {p95:?}, max {max:?}");
     assert!(
         high_resolution,
-        "Windows 10 1803 and later have high-resolution timers"
+        "Linux, and Windows from 10 1803 on, have high-resolution timers"
     );
     assert!(median < Duration::from_millis(1), "median {median:?}");
     // Other programs run on this computer too, so a few late wakes are allowed.

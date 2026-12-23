@@ -2,6 +2,7 @@
 
 use farscreen_core::testing::TempFolder;
 use farscreen_store::LockFile;
+#[cfg(windows)]
 use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ fn a_second_copy_does_not_get_the_lock_file() {
     let lock = LockFile::try_acquire(temp.path()).unwrap();
     assert!(lock.path().exists());
     assert!(LockFile::try_acquire(temp.path()).is_err());
+    #[cfg(windows)]
     assert!(fs::read(lock.path()).is_err(), "not even for reading");
     lock.release();
     assert!(!temp.path().join("lockfile").exists(), "deleted on close");
@@ -48,4 +50,64 @@ fn acquire_gives_up_after_the_wait() {
     let waited = start.elapsed();
     assert!(waited >= Duration::from_millis(200), "{waited:?}");
     assert!(waited < Duration::from_secs(2), "{waited:?}");
+}
+
+/// A copy that is killed lets go, and the file it leaves behind stops nobody. The test runs
+/// itself again as that copy.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_copy_lets_go() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    const FOLDER: &str = "FARSCREEN_STORE_LOCK_CHILD";
+    if let Some(dir) = std::env::var_os(FOLDER) {
+        let _lock = LockFile::try_acquire(dir.as_ref()).unwrap();
+        println!("\nLOCKED");
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
+    let temp = TempFolder::new();
+    let mut copy = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_killed_copy_lets_go", "--nocapture"])
+        .env(FOLDER, temp.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(copy.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap() == "LOCKED"));
+    let held = LockFile::try_acquire(temp.path()).unwrap_err();
+    assert_eq!(held.kind(), std::io::ErrorKind::WouldBlock);
+    copy.kill().unwrap();
+    copy.wait().unwrap();
+    assert!(temp.path().join("lockfile").exists(), "left behind");
+    let lock = LockFile::try_acquire(temp.path()).unwrap();
+    lock.release();
+    assert!(!temp.path().join("lockfile").exists());
+}
+
+/// Taking, removing and letting go at the same time on several threads: never two holders.
+#[cfg(target_os = "linux")]
+#[test]
+fn there_is_never_a_second_holder() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let temp = TempFolder::new();
+    let (holders, turns) = (AtomicU32::new(0), AtomicU32::new(0));
+    let end = Instant::now() + Duration::from_millis(500);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while Instant::now() < end {
+                    let Ok(lock) = LockFile::try_acquire(temp.path()) else {
+                        continue;
+                    };
+                    assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0, "two holders");
+                    turns.fetch_add(1, Ordering::SeqCst);
+                    thread::yield_now();
+                    holders.fetch_sub(1, Ordering::SeqCst);
+                    lock.release();
+                }
+            });
+        }
+    });
+    assert!(turns.into_inner() > 10);
 }

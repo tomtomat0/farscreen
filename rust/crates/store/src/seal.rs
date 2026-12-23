@@ -3,19 +3,22 @@
 //! A sealed secret is `v10`, a 12-byte nonce, the ciphertext and a 16-byte tag: AES-256-GCM. The
 //! key is in `Local State` at `os_crypt.encrypted_key`: base64 of `DPAPI` followed by the key
 //! wrapped with `CryptProtectData`. Electron and this crate open each other's secrets.
+//!
+//! On Linux the sealed form is the same, and the key is in a file of its own, `secret.key`.
 
-use crate::dpapi;
+#[cfg(target_os = "linux")]
+#[path = "seal/linux.rs"]
+mod key_file;
+#[cfg(windows)]
+#[path = "seal/windows.rs"]
+mod key_file;
+
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 const PREFIX: &[u8] = b"v10";
-const KEY_PREFIX: &[u8] = b"DPAPI";
 const KEY_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 
@@ -26,12 +29,19 @@ pub enum SealError {
     #[error("no key for secrets: {0}")]
     NoKey(&'static str),
     /// `Local State` exists but holds no usable key.
+    #[cfg(windows)]
     #[error("Local State cannot be used: {0}")]
     LocalState(String),
-    /// `Local State` could not be read or made.
-    #[error("Local State cannot be read or written")]
+    /// `secret.key` exists but holds no usable key.
+    #[cfg(target_os = "linux")]
+    #[error("secret.key cannot be used: {0}")]
+    KeyFile(String),
+    /// The file with the key could not be read or made.
+    #[cfg_attr(windows, error("Local State cannot be read or written"))]
+    #[cfg_attr(not(windows), error("secret.key cannot be read or written"))]
     Io(#[from] io::Error),
     /// DPAPI failed, for example for data of another Windows account.
+    #[cfg(windows)]
     #[error("Windows refused to protect or unprotect data")]
     Dpapi(#[from] windows::core::Error),
     /// The secret does not open with this key.
@@ -51,28 +61,29 @@ pub trait Sealer {
 
 enum KeyState {
     NotRead,
-    /// No `Local State` yet: one is made at the first seal.
+    /// No file with a key yet: one is made at the first seal.
     Missing,
     Ready(Box<LessSafeKey>),
     /// The file exists but gives no key. It is never replaced, so secrets stay unavailable.
     Unusable,
 }
 
-/// The sealer of Electron's `safeStorage`, with the key in `<data>\Local State`.
+/// The sealer of Electron's `safeStorage`, with the key in `<data>\Local State`, on Linux in
+/// `<data>/secret.key`.
 ///
-/// Rules (section 6): an existing `Local State` is never changed or deleted. One is created only
+/// Rules (section 6): an existing file is never replaced or deleted. One is created only
 /// when it is missing, before the first secret. The file is read once, on first use, on the
 /// calling thread: it is small and read at most once per run.
 pub struct OsCrypt {
-    local_state: Option<PathBuf>,
+    key_file: Option<PathBuf>,
     key: RefCell<KeyState>,
 }
 
 impl OsCrypt {
-    /// Uses `Local State` in the data folder.
+    /// Uses `Local State` in the data folder, on Linux `secret.key`.
     pub fn new(data_dir: &Path) -> Self {
         Self {
-            local_state: Some(data_dir.join(crate::LOCAL_STATE)),
+            key_file: Some(data_dir.join(key_file::FILE)),
             key: RefCell::new(KeyState::NotRead),
         }
     }
@@ -84,7 +95,7 @@ impl OsCrypt {
             Err(_) => KeyState::Unusable,
         };
         Self {
-            local_state: None,
+            key_file: None,
             key: RefCell::new(state),
         }
     }
@@ -93,7 +104,7 @@ impl OsCrypt {
         if !matches!(*self.key.borrow(), KeyState::NotRead) {
             return;
         }
-        let state = match &self.local_state {
+        let state = match &self.key_file {
             None => KeyState::Missing,
             Some(path) => match read_key(path) {
                 Ok(Some(key)) => KeyState::Ready(Box::new(key)),
@@ -107,44 +118,17 @@ impl OsCrypt {
         *self.key.borrow_mut() = state;
     }
 
-    /// Makes a key and writes a new `Local State` with it. Never replaces a file.
+    /// Makes a key and a new file with it. Never replaces a file.
     fn create(&self) -> Result<(), SealError> {
-        let path = self
-            .local_state
-            .as_ref()
-            .ok_or(SealError::NoKey("no file"))?;
+        let path = self.key_file.as_ref().ok_or(SealError::NoKey("no file"))?;
         let mut raw = [0u8; KEY_LEN];
         aws_lc_rs::rand::fill(&mut raw).map_err(|_| SealError::NoKey("no random numbers"))?;
         let key = aes_key(&raw)?;
-        let mut wrapped = KEY_PREFIX.to_vec();
-        wrapped.extend(dpapi::protect(&raw)?);
-        let text = json!({ "os_crypt": { "encrypted_key": STANDARD.encode(&wrapped) } });
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let opened = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path);
-        let mut file = match opened {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // Somebody else made one in the meantime: use theirs, never replace it.
-                *self.key.borrow_mut() = KeyState::NotRead;
-                self.load();
-                return Ok(());
-            }
-            // The file was not made by this call, so it is left alone.
-            Err(error) => return Err(error.into()),
-        };
-        let written = file
-            .write_all(text.to_string().as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(error) = written {
-            // Only this call made the file. Half written it would block secrets for good.
-            let _ = fs::remove_file(path);
-            return Err(error.into());
+        if !key_file::create(path, &raw)? {
+            // Somebody else made one in the meantime: use theirs, never replace it.
+            *self.key.borrow_mut() = KeyState::NotRead;
+            self.load();
+            return Ok(());
         }
         tracing::info!("made a new key for secrets");
         *self.key.borrow_mut() = KeyState::Ready(Box::new(key));
@@ -157,7 +141,7 @@ impl Sealer for OsCrypt {
         self.load();
         match *self.key.borrow() {
             KeyState::Ready(_) => true,
-            KeyState::Missing => self.local_state.is_some(),
+            KeyState::Missing => self.key_file.is_some(),
             KeyState::NotRead | KeyState::Unusable => false,
         }
     }
@@ -169,22 +153,20 @@ impl Sealer for OsCrypt {
         }
         match &*self.key.borrow() {
             KeyState::Ready(key) => seal_with(key, plain),
-            KeyState::Missing | KeyState::NotRead => Err(SealError::NoKey("no Local State")),
-            KeyState::Unusable => Err(SealError::NoKey("Local State has no usable key")),
+            KeyState::Missing | KeyState::NotRead => Err(SealError::NoKey(key_file::NO_FILE)),
+            KeyState::Unusable => Err(SealError::NoKey(key_file::NO_USABLE_KEY)),
         }
     }
 
     fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
         if !sealed.starts_with(PREFIX) {
-            // Chromium before version 80 wrapped each secret with DPAPI itself; it still opens
-            // those, so this does too.
-            return Ok(dpapi::unprotect(sealed)?);
+            return key_file::open_unprefixed(sealed);
         }
         self.load();
         match &*self.key.borrow() {
             KeyState::Ready(key) => open_with(key, sealed),
-            KeyState::Missing | KeyState::NotRead => Err(SealError::NoKey("no Local State")),
-            KeyState::Unusable => Err(SealError::NoKey("Local State has no usable key")),
+            KeyState::Missing | KeyState::NotRead => Err(SealError::NoKey(key_file::NO_FILE)),
+            KeyState::Unusable => Err(SealError::NoKey(key_file::NO_USABLE_KEY)),
         }
     }
 }
@@ -196,28 +178,7 @@ fn aes_key(raw: &[u8]) -> Result<LessSafeKey, SealError> {
 
 /// `Ok(None)` when there is no file. A file without a usable key is an error.
 fn read_key(path: &Path) -> Result<Option<LessSafeKey>, SealError> {
-    let text = match fs::read(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let bad = |why: &str| SealError::LocalState(why.to_owned());
-    let state: Value = serde_json::from_slice(&text).map_err(|_| bad("not JSON"))?;
-    let encoded = state
-        .pointer("/os_crypt/encrypted_key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad("no os_crypt.encrypted_key"))?;
-    let wrapped = STANDARD
-        .decode(encoded)
-        .map_err(|_| bad("the key is not base64"))?;
-    let wrapped = wrapped
-        .strip_prefix(KEY_PREFIX)
-        .ok_or_else(|| bad("the key is not wrapped with DPAPI"))?;
-    let raw = dpapi::unprotect(wrapped)?;
-    if raw.len() != KEY_LEN {
-        return Err(bad("the key has the wrong length"));
-    }
-    aes_key(&raw).map(Some)
+    key_file::read(path)?.map(|raw| aes_key(&raw)).transpose()
 }
 
 fn seal_with(key: &LessSafeKey, plain: &[u8]) -> Result<Vec<u8>, SealError> {
@@ -250,6 +211,7 @@ fn open_with(key: &LessSafeKey, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn sealed_form_is_prefix_nonce_ciphertext_tag() {
@@ -263,6 +225,7 @@ mod tests {
     }
 
     /// A `Local State` that appears after the first look is used or left alone, never replaced.
+    #[cfg(windows)]
     #[test]
     fn a_local_state_made_by_somebody_else_meanwhile_survives() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -289,6 +252,79 @@ mod tests {
         assert!(sealer.seal(b"x").is_err());
         drop(held);
         assert_eq!(fs::read_to_string(&path).unwrap(), "held open");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same for `secret.key`, also when it cannot be read: a folder in its place gives an
+    /// error to every user, root included.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_file_made_by_somebody_else_meanwhile_survives() {
+        let dir = std::env::temp_dir().join(format!("farscreen-seal-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.key");
+
+        let sealer = OsCrypt::new(&dir);
+        assert!(sealer.available(), "missing: one can be made");
+        fs::write(&path, "made by somebody else").unwrap();
+        assert!(sealer.seal(b"x").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "made by somebody else");
+
+        // A usable one is used.
+        fs::remove_file(&path).unwrap();
+        let sealer = OsCrypt::new(&dir);
+        assert!(sealer.available());
+        fs::write(&path, [9; KEY_LEN]).unwrap();
+        let sealed = sealer.seal(b"x").unwrap();
+        assert_eq!(OsCrypt::from_key([9; 32]).open(&sealed).unwrap(), b"x");
+
+        // Root reads it all the same.
+        let locked = <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o0);
+        fs::set_permissions(&path, locked).unwrap();
+        if fs::read(&path).is_err() {
+            assert!(!OsCrypt::new(&dir).available(), "there, but not readable");
+            assert!(OsCrypt::new(&dir).seal(b"x").is_err());
+        }
+
+        fs::remove_file(&path).unwrap();
+        let sealer = OsCrypt::new(&dir);
+        assert!(sealer.available());
+        fs::create_dir(&path).unwrap();
+        assert!(sealer.seal(b"x").is_err());
+        assert!(!OsCrypt::new(&dir).available(), "there, but not readable");
+        assert!(path.is_dir());
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temp file is left"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Many at once: one file, complete, and every sealer uses its key.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_file_made_by_many_at_once_is_one_file() {
+        let dir = std::env::temp_dir().join(format!("farscreen-seals-{}", std::process::id()));
+        let start = std::sync::Barrier::new(8);
+        let sealed: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let sealer = OsCrypt::new(&dir);
+                        assert!(sealer.available());
+                        start.wait();
+                        sealer.seal(b"x").unwrap()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let later = OsCrypt::new(&dir);
+        for sealed in &sealed {
+            assert_eq!(later.open(sealed).unwrap(), b"x");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,16 +1,28 @@
-//! The input thread: sends actions with `SendInput` in order, merges pointer motion and lets go
+//! The input thread: sends actions in order (`SendInput` on Windows, XTEST or a portal on Linux), merges pointer motion and lets go
 //! of buttons that a vanished remote left pressed.
 
+use super::SENDER;
 use super::map::{Action, MAX_MOVE, MAX_WHEEL, Step, steps};
 use farscreen_model::{PointerAction, PointerButton};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-/// Hands steps to Windows. Returns how many were delivered.
+/// Hands steps to the system.
 pub(crate) trait Sink: Send + Sync {
+    /// Returns how many were delivered.
     fn send(&self, steps: &[Step]) -> usize;
+    /// What the user reads when some were not.
+    fn blocked(&self) -> &'static str {
+        super::BLOCKED
+    }
+    /// The input thread ends, because nothing came for a while or because of `close`.
+    fn rest(&self) {}
+    /// Remote input was switched off or the program ends. Called on the input thread, or on the
+    /// core thread when there is none: must not wait.
+    fn close(&self) {}
 }
 
 pub(crate) enum Msg {
@@ -42,17 +54,19 @@ struct Pending {
 
 struct Worker {
     sink: Arc<dyn Sink>,
-    blocked: tokio::sync::mpsc::Sender<()>,
+    blocked: tokio::sync::mpsc::Sender<&'static str>,
     pending: Pending,
     held: [bool; 3],
 }
 
-/// Runs until `Stop` or until the sender is gone, then lets go of held buttons.
+/// Runs until `Stop` or until the sender is gone, then lets go of held buttons. `off` says whether
+/// the sink is closed as well.
 pub(crate) fn run(
     inbox: Receiver<Msg>,
     sink: Arc<dyn Sink>,
     timing: ThreadTiming,
-    blocked: tokio::sync::mpsc::Sender<()>,
+    blocked: tokio::sync::mpsc::Sender<&'static str>,
+    off: &AtomicBool,
 ) {
     let mut w = Worker {
         sink,
@@ -60,12 +74,16 @@ pub(crate) fn run(
         pending: Pending::default(),
         held: [false; 3],
     };
-    // Windows keeps a pressed button down until it hears otherwise, also after a panic here.
+    // The system keeps a pressed button down until it hears otherwise, also after a panic here.
     let served = std::panic::catch_unwind(AssertUnwindSafe(|| serve(&mut w, &inbox, timing)));
     if served.is_err() {
         tracing::error!("the input thread broke; letting go of held buttons");
     }
     w.release_held();
+    w.sink.rest();
+    if off.load(Ordering::Acquire) {
+        w.sink.close();
+    }
 }
 
 /// Sends what comes in until `Stop` or until the sender is gone.
@@ -153,9 +171,9 @@ impl Worker {
         }
         let sent = self.sink.send(&steps);
         if sent < steps.len() {
-            tracing::debug!("SendInput delivered {sent} of {}", steps.len());
+            tracing::debug!("{SENDER} delivered {sent} of {}", steps.len());
             // Full means a report is already waiting.
-            let _ = self.blocked.try_send(());
+            let _ = self.blocked.try_send(self.sink.blocked());
         }
     }
 }

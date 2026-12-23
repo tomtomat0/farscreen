@@ -16,10 +16,14 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+#[cfg(target_os = "linux")]
+mod bluez;
 #[cfg(test)]
 pub(crate) mod fake;
 #[cfg(windows)]
 mod winrt;
+#[cfg(target_os = "linux")]
+pub use bluez::BlueZ;
 #[cfg(windows)]
 pub use winrt::WindowsBluetooth;
 
@@ -181,12 +185,12 @@ pub trait BluetoothSource {
     fn scan(&self, sink: BleSink) -> Lease;
 }
 
-/// The Bluetooth source of the release profile: the Windows one, none elsewhere.
+/// The Bluetooth source of the release profile: that of the system. Making it touches nothing.
 pub fn default_source() -> Option<std::rc::Rc<dyn BluetoothSource>> {
     #[cfg(windows)]
     return Some(std::rc::Rc::new(WindowsBluetooth));
-    #[cfg(not(windows))]
-    return None;
+    #[cfg(target_os = "linux")]
+    return Some(std::rc::Rc::new(BlueZ::new()));
 }
 
 // ---- what was heard, and the limits on probing ---------------------------------------------------------

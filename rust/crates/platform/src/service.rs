@@ -1,43 +1,39 @@
 //! The platform service: virtual display, Cast panel, firewall check, remote input, keep-awake,
-//! sign-in entry, URLs and the file dialog.
+//! sign-in entry, URLs and the file dialog. What only one system does is in `system`.
 
-use crate::classify::{
-    DriverKind, INVENTORY_SCRIPT, Inventory, VDD_NAME, derive_info, is_virtual_label,
-    parse_inventory, virtual_adapters, virtual_monitor_names,
-};
-use crate::firewall::{Verdict, firewall_script, parse_facts, verdict};
+#[cfg(target_os = "linux")]
+#[path = "service/linux.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "service/windows.rs"]
+mod system;
+
+#[cfg(all(test, windows))]
+pub(crate) use system::{CAST_FALLBACK_URI, CAST_URI};
+
 use crate::input::Input;
-use crate::scripts::last_json_line;
-use crate::seams::{Elevated, Seams, login_command, program_of};
-use crate::system_root;
+use crate::seams::Seams;
 use farscreen_core::{
     BaseDeps, Events, HoldPanel, Lease, PlatformService, Result, Task, spawn_logged, spawn_scoped,
     within,
 };
 use farscreen_model::{
-    Command, CommandOrigin, CommandType, ErrorCode, FarscreenError, SettingsKey, VirtualDisplayInfo,
+    Command, CommandType, ErrorCode, FarscreenError, SettingsKey, VirtualDisplayInfo,
 };
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::{Future, ready};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use url::{Host, Url};
 
-/// Undocumented but long-standing URI of the "Connect to a wireless display" flyout (Win+K).
-pub(crate) const CAST_URI: &str = "ms-settings-connectabledevices:devicediscovery";
-pub(crate) const CAST_FALLBACK_URI: &str = "ms-settings:display";
-const CAST_SCHEME: &str = "ms-settings-connectabledevices";
-
-const INVENTORY_LIMIT: Duration = Duration::from_secs(30);
-const FIREWALL_LIMIT: Duration = Duration::from_secs(20);
 const FIREWALL_CACHE: Duration = Duration::from_secs(60);
 const MAX_URL: usize = 2048;
-/// Opening a URI may wait on Windows; the caller gives up after this.
+/// Opening a URI may wait on the system; the caller gives up after this.
 const OPEN_LIMIT: Duration = Duration::from_secs(10);
 
 /// What [`Platform`] is made with.
@@ -86,7 +82,7 @@ impl<T: Clone + 'static> Joined<T> {
     }
 }
 
-/// The Windows services of Farscreen. Registers `virtualDisplay.*`, `app.openSystemCast` and
+/// The system services of Farscreen. Registers `virtualDisplay.*`, `app.openSystemCast` and
 /// `input.*`, and provides the `virtualDisplay` state slice.
 pub struct Platform {
     me: Weak<Self>,
@@ -95,12 +91,12 @@ pub struct Platform {
     seams: Seams,
     login_allowed: bool,
     info: RefCell<VirtualDisplayInfo>,
-    inventory: RefCell<Option<Inventory>>,
-    names: RefCell<BTreeSet<String>>,
+    #[cfg(windows)]
+    machine: system::Machine,
     refreshing: Joined<VirtualDisplayInfo>,
     switching: Cell<bool>,
-    firewall: Cell<Option<(Instant, bool)>>,
-    firewall_run: Joined<bool>,
+    firewall: RefCell<Option<(Instant, system::Firewall)>>,
+    firewall_run: Joined<system::Firewall>,
     input: Rc<Input>,
     awake: RefCell<BTreeMap<u64, Box<dyn Any>>>,
     awake_next: Cell<u64>,
@@ -110,10 +106,11 @@ pub struct Platform {
 }
 
 impl Platform {
-    /// The service with the real Windows calls.
+    /// The service with the real system calls.
     pub fn new(deps: PlatformDeps) -> Rc<Self> {
         let login_allowed = !deps.base.app.dev;
-        Self::with_seams(deps, crate::real_seams(), login_allowed)
+        let seams = crate::real_seams(&deps.base.app);
+        Self::with_seams(deps, seams, login_allowed)
     }
 
     pub(crate) fn with_seams(deps: PlatformDeps, seams: Seams, login_allowed: bool) -> Rc<Self> {
@@ -133,11 +130,11 @@ impl Platform {
                 active: false,
                 hint: None,
             }),
-            inventory: RefCell::new(None),
-            names: RefCell::default(),
+            #[cfg(windows)]
+            machine: system::Machine::default(),
             refreshing: Joined::new(),
             switching: Cell::new(false),
-            firewall: Cell::new(None),
+            firewall: RefCell::default(),
             firewall_run: Joined::new(),
             input,
             awake: RefCell::default(),
@@ -164,7 +161,7 @@ impl Platform {
         self.input.close();
         let awake = std::mem::take(&mut *self.awake.borrow_mut());
         drop(awake);
-        self.seams.scripts.end_all();
+        self.end_helpers();
     }
 
     fn rc(&self) -> Option<Rc<Self>> {
@@ -183,127 +180,10 @@ impl Platform {
     fn refresh(me: &Rc<Self>) -> impl Future<Output = VirtualDisplayInfo> + 'static {
         let work = me.clone();
         let wait = me.refreshing.join("virtual display refresh", move || {
-            Box::pin(do_refresh(work))
+            Box::pin(system::do_refresh(work))
         });
         let me = me.clone();
         async move { wait.await.unwrap_or_else(|| me.virtual_display()) }
-    }
-
-    async fn switch(me: Rc<Self>, enabled: bool) -> Result<VirtualDisplayInfo> {
-        let info = Self::refresh(&me).await;
-        if info.active == enabled {
-            return Ok(info);
-        }
-        let adapter = me.inventory.borrow().as_ref().and_then(|inv| {
-            let mut adapters = virtual_adapters(inv).into_iter();
-            adapters.find(|a| a.kind == DriverKind::Vdd)
-        });
-        if !info.driver_installed
-            || !info.controllable
-            || info.driver_name.as_deref() != Some(VDD_NAME)
-        {
-            let text = info.hint.unwrap_or_else(|| {
-                "No virtual display driver that Farscreen can switch is installed.".into()
-            });
-            return Err(FarscreenError::new(ErrorCode::Unsupported, text));
-        }
-        if enabled {
-            match adapter {
-                Some(a) if !a.enabled => me.set_adapter(&a.instance_id, true).await?,
-                // The adapter runs but shows no monitor: re-initialise it (at least one screen).
-                _ => me.seams.vdd.reload().await.map_err(|e| {
-                    let text = "The Virtual Display Driver did not respond. Restart it in Device Manager and try again.";
-                    FarscreenError::new(ErrorCode::Unreachable, text).with_source(e)
-                })?,
-            }
-        } else {
-            // The driver always keeps one screen, so off means switching the adapter off.
-            let Some(a) = adapter else {
-                let text = "Windows did not report the Virtual Display Driver adapter, so it cannot be switched off from here.";
-                return Err(FarscreenError::new(ErrorCode::Unsupported, text));
-            };
-            me.set_adapter(&a.instance_id, false).await?;
-        }
-        Self::wait_for_active(me, enabled).await
-    }
-
-    /// `pnputil /enable-device` or `/disable-device`, through the administrator prompt.
-    async fn set_adapter(&self, instance_id: &str, on: bool) -> Result<()> {
-        if !safe_instance_id(instance_id) {
-            let text = "The display adapter has an unexpected name.";
-            return Err(FarscreenError::new(ErrorCode::Internal, text));
-        }
-        let program = format!("{}\\System32\\pnputil.exe", system_root());
-        let verb = if on {
-            "/enable-device"
-        } else {
-            "/disable-device"
-        };
-        let state = if on { "on" } else { "off" };
-        match self
-            .seams
-            .elevator
-            .run(program, format!("{verb} \"{instance_id}\""))
-            .await
-        {
-            Elevated::Ok => Ok(()),
-            Elevated::Cancelled => Err(FarscreenError::new(
-                ErrorCode::Cancelled,
-                format!(
-                    "The virtual display was not switched {state} because Windows did not get administrator permission."
-                ),
-            )),
-            Elevated::Failed => Err(FarscreenError::new(
-                ErrorCode::Rejected,
-                format!(
-                    "Windows could not switch the virtual display {state}. Try it in Device Manager under Display adapters."
-                ),
-            )),
-        }
-    }
-
-    async fn wait_for_active(me: Rc<Self>, enabled: bool) -> Result<VirtualDisplayInfo> {
-        let deadline = Instant::now() + me.seams.switch_wait;
-        loop {
-            tokio::time::sleep(me.seams.switch_poll).await;
-            if me.closed.get() {
-                return Ok(me.virtual_display());
-            }
-            let info = Self::refresh(&me).await;
-            if info.active == enabled {
-                return Ok(info);
-            }
-            if Instant::now() >= deadline {
-                let text = if enabled {
-                    "The virtual display did not appear. Check the Virtual Display Driver in Device Manager."
-                } else {
-                    "The virtual display is still attached. Check the Virtual Display Driver in Device Manager."
-                };
-                return Err(FarscreenError::new(ErrorCode::Unreachable, text));
-            }
-        }
-    }
-
-    async fn read_firewall(me: Rc<Self>) -> bool {
-        let exe = me.seams.exe.display().to_string();
-        let result = me
-            .seams
-            .scripts
-            .run(firewall_script(&exe), FIREWALL_LIMIT)
-            .await;
-        let facts = last_json_line(&result.stdout)
-            .as_ref()
-            .and_then(parse_facts);
-        // Unknown means "do not alarm the user".
-        let verdict = facts.as_ref().map_or(Verdict::Undecided, verdict);
-        if verdict == Verdict::Blocked {
-            tracing::info!(
-                "Windows Firewall has a rule that blocks incoming connections to Farscreen"
-            );
-        }
-        let reachable = verdict != Verdict::Blocked;
-        me.firewall.set(Some((Instant::now(), reachable)));
-        reachable
     }
 
     async fn open(&self, target: &str) -> bool {
@@ -326,54 +206,6 @@ impl Platform {
     }
 }
 
-async fn do_refresh(me: Rc<Platform>) -> VirtualDisplayInfo {
-    if me.closed.get() {
-        return me.virtual_display();
-    }
-    let ping = me.seams.vdd.ping();
-    let script = me
-        .seams
-        .scripts
-        .run(INVENTORY_SCRIPT.into(), INVENTORY_LIMIT);
-    let (pipe, result) = tokio::join!(ping, script);
-    if me.closed.get() {
-        return me.virtual_display();
-    }
-    match last_json_line(&result.stdout)
-        .as_ref()
-        .and_then(parse_inventory)
-    {
-        Some(inventory) => *me.inventory.borrow_mut() = Some(inventory),
-        None => {
-            let late = if result.timed_out { " (timed out)" } else { "" };
-            tracing::warn!("display inventory unavailable{late}");
-        }
-    }
-    let names = me.inventory.borrow().as_ref().map(virtual_monitor_names);
-    let names = names.unwrap_or_default();
-    let changed = *me.names.borrow() != names;
-    *me.names.borrow_mut() = names;
-    let info = derive_info(me.inventory.borrow().as_ref(), pipe);
-    me.set_info(info);
-    if changed {
-        // Sources classify screens with these names. The command starts now; nobody waits.
-        drop(
-            me.base
-                .bus
-                .execute(Command::SourcesRefresh, CommandOrigin::Internal),
-        );
-    }
-    me.virtual_display()
-}
-
-/// Characters of a PnP instance id; anything else never reaches the command line.
-fn safe_instance_id(id: &str) -> bool {
-    (1..=200).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"\\&_.#{}-".contains(&b))
-}
-
 /// https anywhere, or http on this computer only. No user names or passwords in it.
 pub(crate) fn allowed_url(url: &str) -> Option<String> {
     if url.len() > MAX_URL {
@@ -394,11 +226,6 @@ pub(crate) fn allowed_url(url: &str) -> Option<String> {
         "http" if loopback => Some(parsed.into()),
         _ => None,
     }
-}
-
-fn same_program(a: &str, b: &Path) -> bool {
-    let norm = |s: &str| s.trim().replace('/', "\\").to_lowercase();
-    !a.trim().is_empty() && norm(a) == norm(&b.display().to_string())
 }
 
 fn watch_settings(base: &BaseDeps, input: Weak<Input>) -> Lease {
@@ -490,25 +317,14 @@ impl PlatformService for Platform {
     }
 
     fn is_virtual_monitor_name(&self, name: &str) -> bool {
-        !name.is_empty()
-            && (is_virtual_label(name) || self.names.borrow().contains(&name.trim().to_lowercase()))
+        !name.is_empty() && self.is_virtual_name(name)
     }
 
     fn open_system_cast(&self) -> Task<Result<()>> {
         let Some(me) = self.rc() else {
             return Box::pin(ready(Ok(())));
         };
-        Box::pin(async move {
-            // Explorer opens even an unknown scheme, with a "find an app" dialog: check first.
-            if me.seams.launcher.scheme_registered(CAST_SCHEME) && me.open(CAST_URI).await {
-                return Ok(());
-            }
-            if me.open(CAST_FALLBACK_URI).await {
-                return Ok(());
-            }
-            let text = "Windows did not open the Cast panel. Press Windows+K to open it.";
-            Err(FarscreenError::new(ErrorCode::Internal, text))
-        })
+        Box::pin(Self::open_cast(me))
     }
 
     fn input(&self, command: &Command) {
@@ -525,16 +341,21 @@ impl PlatformService for Platform {
             if me.closed.get() || port == 0 {
                 return true;
             }
-            if let Some((at, reachable)) = me.firewall.get()
+            let known = me.firewall.borrow().clone();
+            if let Some((at, firewall)) = known
                 && at.elapsed() < FIREWALL_CACHE
             {
-                return reachable;
+                return firewall.reachable(port);
             }
             let work = me.clone();
             let wait = me.firewall_run.join("firewall check", move || {
-                Box::pin(Self::read_firewall(work))
+                Box::pin(async move {
+                    let firewall = Self::read_firewall(work.clone()).await;
+                    *work.firewall.borrow_mut() = Some((Instant::now(), firewall.clone()));
+                    firewall
+                })
             });
-            wait.await.unwrap_or(true)
+            wait.await.is_none_or(|firewall| firewall.reachable(port))
         })
     }
 
@@ -555,7 +376,10 @@ impl PlatformService for Platform {
                 })
             }
             Err(e) => {
-                tracing::warn!("Windows did not take the request to stay awake: {e}");
+                tracing::warn!(
+                    "{} did not take the request to stay awake: {e}",
+                    system::NAME
+                );
                 Lease::none()
             }
         }
@@ -565,22 +389,7 @@ impl PlatformService for Platform {
         if !self.login_allowed {
             return Some(false);
         }
-        let command = match self.seams.login.command_line() {
-            Ok(Some(command)) => command,
-            Ok(None) => return Some(false),
-            Err(e) => {
-                tracing::warn!("could not read the sign-in entry: {e}");
-                return Some(false);
-            }
-        };
-        if !same_program(program_of(&command), &self.seams.exe) {
-            return Some(false);
-        }
-        match self.seams.login.approval() {
-            // People can switch start-up apps off in the Task Manager.
-            Ok(Some(bytes)) if bytes.first().is_some_and(|b| b & 1 == 1) => None,
-            _ => Some(true),
-        }
+        self.login_entry()
     }
 
     fn set_login_item(&self, on: bool) -> Result<()> {
@@ -588,18 +397,9 @@ impl PlatformService for Platform {
             let text = "Development copies of Farscreen do not start at sign-in.";
             return Err(FarscreenError::new(ErrorCode::Unsupported, text));
         }
-        let login = &self.seams.login;
-        let result = if on {
-            let command = login_command(&self.seams.exe);
-            login
-                .set_command_line(Some(&command))
-                .and_then(|()| login.clear_approval())
-        } else {
-            login.clear_approval().and(login.set_command_line(None))
-        };
-        result.map_err(|e| {
+        self.write_login_entry(on).map_err(|e| {
             tracing::warn!("could not change the sign-in entry: {e}");
-            let text = "Windows did not let Farscreen change whether it starts at sign-in.";
+            let text = system::LOGIN_REFUSED;
             FarscreenError::new(ErrorCode::Internal, text).with_source(e)
         })
     }
@@ -613,7 +413,7 @@ impl PlatformService for Platform {
             if me.open(&target).await {
                 Ok(())
             } else {
-                let text = "Windows did not open the link.";
+                let text = system::LINK_NOT_OPENED;
                 Err(FarscreenError::new(ErrorCode::Internal, text))
             }
         })

@@ -22,7 +22,7 @@
  */
 import type { Command, CommandResult } from './commands.ts'
 import type {
-  CaptureSource, MediaQueueState, Notice, PlaybackState, Receiver, Session, Settings, SourceSpec,
+  AppState, CaptureSource, MediaQueueState, Notice, PlaybackState, Receiver, Session, Settings, SourceSpec,
 } from './model.ts'
 import type { RtcSignal } from './engine.ts'
 
@@ -121,6 +121,8 @@ export type ServerToReceiver =
 /** The part of the app state a paired phone may see. File paths are reduced to names. */
 export interface RemoteState {
   hostName: string
+  /** System of the computer, for the names of its keys. Absent: Windows, as older versions send it. */
+  platform?: AppState['platform']
   selectedSource: SourceSpec | null
   sources: CaptureSource[]
   receivers: Receiver[]

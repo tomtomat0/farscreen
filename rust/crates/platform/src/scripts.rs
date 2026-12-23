@@ -3,7 +3,7 @@
 //! child belongs to a job object that ends it when we end.
 
 use crate::job::Job;
-use crate::system_root;
+use crate::windows_calls::system_root;
 use farscreen_core::Task;
 use serde_json::Value;
 use std::process::Stdio;

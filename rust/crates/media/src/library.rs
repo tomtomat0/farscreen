@@ -29,11 +29,13 @@ use std::sync::Arc;
 const QUEUE_KEY: &str = "media.queue";
 const MAX_QUEUE: usize = 5000;
 const MAX_ADD: usize = 1000;
-/// Longest path Windows takes, in UTF-16 units.
+/// Longest path Windows takes, in UTF-16 units. Linux takes less and says so itself.
 const MAX_PATH: usize = 32767;
 const PROBE_CONCURRENCY: usize = 3;
 const MAX_ART_BYTES: u64 = 4 * 1024 * 1024;
 const ART_NAMES: [&str; 5] = ["cover", "folder", "front", "albumart", "album"];
+const NOT_UTF8: &str =
+    "The name of this file or of its folder is not UTF-8 text. Rename it, then add it again.";
 const CLOSING: &str = "Farscreen is closing.";
 
 /// Whether Windows can decode one kind of track of a file.
@@ -396,6 +398,10 @@ impl Library {
             .map(str::to_owned)
             .filter(|p| !p.is_empty() && !p.contains('\0') && p.encode_utf16().count() <= MAX_PATH)
         else {
+            // Commands, the saved queue and ffmpeg's arguments are text.
+            if cfg!(target_os = "linux") && path.to_str().is_none() {
+                return Err(NOT_UTF8.into());
+            }
             return Err("That is not a valid file name.".into());
         };
         let name = file_name(&text).to_owned();

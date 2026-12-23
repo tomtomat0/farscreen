@@ -494,16 +494,19 @@ async fn refuses_bad_input_and_reports_unreachable_peers() {
 
 #[test]
 fn verified_settings_build_with_the_one_provider() {
-    let config = tls::verified_config().expect("the Windows verifier");
+    let config = tls::verified_config().expect("the verifier of the system");
     assert!(Arc::ptr_eq(config.crypto_provider(), &tls::provider()));
     let any = tls::any_certificate_config().expect("settings");
     assert!(Arc::ptr_eq(any.crypto_provider(), &tls::provider()));
 }
 
 /// Windows may ask Windows Update for root certificates when it meets an unknown root, which
-/// would send packets to another host from the user's computer.
+/// would send packets to another host from the user's computer. Linux reads local files only.
 #[tokio::test(flavor = "local")]
-#[ignore = "the Windows certificate check may contact Windows Update"]
+#[cfg_attr(
+    windows,
+    ignore = "the Windows certificate check may contact Windows Update"
+)]
 async fn the_verified_client_refuses_a_self_signed_certificate() {
     let server = serve(true, |_| ok("never")).await;
     let error = Client::default()
@@ -514,7 +517,7 @@ async fn the_verified_client_refuses_a_self_signed_certificate() {
     assert!(server.seen().is_empty());
 }
 
-/// `localhost` is answered by Windows itself, so the lookup sends nothing.
+/// `localhost` is answered by the system itself, so the lookup sends nothing.
 #[tokio::test(flavor = "local")]
 async fn looks_up_a_name_and_prefers_ipv4() {
     let server = serve(false, |_| ok("by name")).await;

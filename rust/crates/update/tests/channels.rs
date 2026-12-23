@@ -4,21 +4,11 @@
 
 mod support;
 
-use farscreen_net::Client;
-use farscreen_update::{FeedOptions, GitHub, feed};
+use farscreen_update::feed;
 use semver::Version;
-use support::{GITHUB, Server};
+use support::{GITHUB, Server, github};
 
-fn github(server: &Server, pending: &std::path::Path) -> GitHub {
-    let options = FeedOptions {
-        releases: server.releases(),
-        https_only: false,
-        ..FeedOptions::default()
-    };
-    GitHub::new(Client::new("Farscreen-test"), options, pending.to_owned())
-}
-
-/// Every tag of the fixture published with its `latest.yml`; returns what `own` takes.
+/// Every tag of the fixture published with its manifest; returns what `own` takes.
 async fn walk(fixture: &str, own: &str) -> Option<String> {
     let server = Server::start().await;
     server.feed(fixture);
@@ -176,7 +166,10 @@ fn cut_off_feeds_and_manifests_never_panic() {
     let yml = support::latest_yml("1.0.1", "Farscreen Setup 1.0.1.exe", b"MZ", 2);
     for end in (0..=yml.len()).filter(|&i| yml.is_char_boundary(i)) {
         if let Ok(manifest) = farscreen_update::manifest::Manifest::parse(&yml[..end]) {
+            #[cfg(windows)]
             let _ = manifest.installer();
+            #[cfg(target_os = "linux")]
+            let _ = manifest.check_packages();
         }
     }
 }

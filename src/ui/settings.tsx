@@ -1,9 +1,10 @@
 /** The settings window: one page per topic, changes apply at once. */
 import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useId, useRef, useState } from 'preact/hooks'
-import type { Settings } from '../shared/model.ts'
-import { acceleratorFrom, shortcutLabel, showReachable } from './logic.ts'
-import { CopyText, HelpLink, Icon, IconButton, Mark, receiverIcon, Slider, Switch, useApp } from './parts.tsx'
+import { portalSource } from '../shared/model.ts'
+import type { Settings, UpdateInfo } from '../shared/model.ts'
+import { acceleratorFrom, lastChecked, linuxUpdateHelp, releasePage, REPO_URL, shortcutLabel, showReachable } from './logic.ts'
+import { CopyText, FirewallCommands, HelpLink, Icon, IconButton, Mark, receiverIcon, Slider, Switch, useApp } from './parts.tsx'
 import type { IconName } from './parts.tsx'
 import { Notices } from './panel.tsx'
 import { AddByAddress, BrowserCard, ExtendedDisplay, RemoteCard, RemoteOptions } from './sheets.tsx'
@@ -136,11 +137,12 @@ function Shortcut({ setting, name, help }: { setting: 'panelShortcut' | 'stopSho
   const update = useUpdate()
   const [recording, setRecording] = useState(false)
   const value = state.settings[setting]
+  const shown = value ? shortcutLabel(value, state.platform) : ''
   return (
     <Row name={name} help={help}>
       <div class="field-row">
         <button
-          type="button" class={recording ? 'button recording' : 'button'} aria-label={`${name}: ${value ? shortcutLabel(value) : 'none'}. Press to change`}
+          type="button" class={recording ? 'button recording' : 'button'} aria-label={`${name}: ${shown || 'none'}. Press to change`}
           onClick={() => setRecording(true)} onBlur={() => setRecording(false)}
           onKeyDown={e => {
             if (!recording || e.key === 'Tab') return
@@ -155,7 +157,7 @@ function Shortcut({ setting, name, help }: { setting: 'panelShortcut' | 'stopSho
             void update({ [setting]: accelerator })
           }}
         >
-          {recording ? 'Press Ctrl or Alt and a key' : value ? shortcutLabel(value) : 'None'}
+          {recording ? 'Press Ctrl or Alt and a key' : shown || 'None'}
         </button>
         {value && !recording && <IconButton icon="close" size={14} label={`Remove shortcut: ${name}`} onClick={() => void update({ [setting]: '' })} />}
       </div>
@@ -168,16 +170,21 @@ function Shortcut({ setting, name, help }: { setting: 'panelShortcut' | 'stopSho
 function General(): JSX.Element {
   const { state } = useApp()
   const update = useUpdate()
+  const linux = state.platform === 'linux'
+  const wayland = state.sources.some(s => portalSource(s))
   return (
     <>
       <Row name="Name of this computer" help="Shown on the devices you send to.">
         <TextSetting label="Name of this computer" value={state.settings.deviceName} maxLength={63} onSave={deviceName => update({ deviceName })} />
       </Row>
-      <Choice setting="theme" name="Appearance" options={[['system', 'Same as Windows'], ['light', 'Light'], ['dark', 'Dark']]} />
-      <Toggle setting="launchAtLogin" name="Start when I sign in" help="Farscreen then waits next to the clock." />
+      <Choice setting="theme" name="Appearance" options={[['system', linux ? 'Same as the desktop' : 'Same as Windows'], ['light', 'Light'], ['dark', 'Dark']]} />
+      <Toggle setting="launchAtLogin" name="Start when I sign in" help={linux ? 'Farscreen then runs in the background.' : 'Farscreen then waits next to the clock.'} />
       <Toggle setting="showNotifications" name="Show notifications" help="When sending starts or fails while the panel is closed." />
       <Toggle setting="keepAwake" name="Keep the computer awake while sending" />
-      <Shortcut setting="panelShortcut" name="Shortcut to open Farscreen" help="Works in every app." />
+      <Shortcut
+        setting="panelShortcut" name="Shortcut to open Farscreen"
+        help={wayland ? 'Works in every app where your desktop offers this. It may ask you first.' : 'Works in every app.'}
+      />
       <Shortcut setting="stopShortcut" name="Shortcut to stop sending" help="Stops on all devices at once." />
     </>
   )
@@ -230,7 +237,9 @@ function Files(): JSX.Element {
         ) : (
           <>
             <p>Not found. Without it, files play only on devices that support their format.</p>
-            <HelpLink url="https://ffmpeg.org/download.html">Get ffmpeg</HelpLink>
+            {state.platform === 'linux'
+              ? <p>Install the package <code>ffmpeg</code> with the package manager of your system.</p>
+              : <HelpLink url="https://ffmpeg.org/download.html">Get ffmpeg</HelpLink>}
             <p class="muted">After installing it, close this window and open it again.</p>
           </>
         )}
@@ -292,7 +301,10 @@ function Display(): JSX.Element {
   const v = state.virtualDisplay
   return (
     <>
-      <p>Windows can have a screen that exists only on the device you send to, so you can move windows there and keep working here.</p>
+      <p>
+        {state.platform === 'linux' ? 'On Wayland, some desktops' : 'Windows'} can have a screen that exists only on the device you send to, so you can
+        move windows there and keep working here.
+      </p>
       <div class="card"><ExtendedDisplay full /></div>
       {v.driverName && <p class="muted">Driver: {v.driverName}</p>}
       {!v.driverInstalled && state.platform === 'win32' && (
@@ -321,6 +333,16 @@ function Network(): JSX.Element {
           onSave={text => update({ serverPort: /^\d+$/.test(text.trim()) ? Number(text.trim()) : text.trim() === '' ? 0 : -1 })}
         />
       </Row>
+      {state.platform === 'linux' && server.port > 0 && !server.firewallBlocked && (
+        <>
+          <h2>If devices cannot connect</h2>
+          <div class="card">
+            {/* Without the warning above: Farscreen cannot always see what the firewall does. */}
+            <p>A firewall on this computer may be in the way. Allow port {server.port} with the command for yours:</p>
+            <FirewallCommands />
+          </div>
+        </>
+      )}
       <h2>Receiver page</h2>
       <BrowserCard />
       {server.baseUrls.length > 1 && (
@@ -339,11 +361,10 @@ function FirewallStatus(): JSX.Element {
   return showReachable(state.server) ? <p class="muted">Other devices can reach Farscreen as far as it can tell.</p> : <></>
 }
 
-const REPO_URL = 'https://github.com/tomtomat0/farscreen'
-
 function Updates(): JSX.Element {
   const { state, run } = useApp()
   const update = state.update ?? { status: 'unavailable' }
+  if (state.platform === 'linux') return <LinuxUpdates update={update} />
   if (update.status === 'unavailable') {
     return (
       <Row name="Updates" help="This copy cannot update itself. Install Farscreen with the installer from GitHub to get updates.">
@@ -351,7 +372,7 @@ function Updates(): JSX.Element {
       </Row>
     )
   }
-  const checked = update.checkedAt ? new Date(update.checkedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : null
+  const checked = lastChecked(update)
   const help =
     update.status === 'checking' ? 'Looking for a new version…'
     : update.status === 'downloading' ? `Downloading Farscreen ${update.version}… ${update.percent ?? 0}%`
@@ -375,6 +396,27 @@ function Updates(): JSX.Element {
         )}
       </Row>
       <Toggle setting="autoUpdate" name="Download updates automatically" help="New versions download in the background and install when you quit Farscreen." />
+    </>
+  )
+}
+
+/** On Linux Farscreen only looks: the package manager, or the person, installs a new version. */
+function LinuxUpdates({ update }: { update: UpdateInfo }): JSX.Element {
+  const { state, run } = useApp()
+  const found = update.status === 'ready'
+  const looking = update.status === 'checking' || update.status === 'downloading'
+  return (
+    <>
+      <Row name="Updates" help={linuxUpdateHelp(update, state.settings.autoUpdate)}>
+        {found || update.status === 'unavailable' ? (
+          <HelpLink url={releasePage(update.version)}>{found ? 'Open the release page' : 'Releases'}</HelpLink>
+        ) : (
+          <button type="button" class="button" disabled={looking} onClick={() => void run({ type: 'app.checkForUpdates' })}>Check now</button>
+        )}
+      </Row>
+      {update.status !== 'unavailable' && (
+        <Toggle setting="autoUpdate" name="Look for updates automatically" help="Tells you when there is a new version. Farscreen does not install it itself." />
+      )}
     </>
   )
 }

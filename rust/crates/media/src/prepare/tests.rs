@@ -879,7 +879,11 @@ fn windows_must_decode_every_track_our_own_parse_found() {
 async fn hostile_ffprobe_answers_and_file_names_reach_nothing_but_a_local_file() {
     let rig = Rig::new(true, true);
     // Windows refuses | and : in names; what is left still looks like options to ffmpeg.
-    let name = "-i concat;a,b -f hls x.mkv";
+    let name = if cfg!(windows) {
+        "-i concat;a,b -f hls x.mkv"
+    } else {
+        "concat:a|b -i http:\\\\x \n-f hls x.mkv"
+    };
     let path = rig.file(name, data("mkv-plain.mkv"));
     rig.ff.probes.borrow_mut().insert(path.clone(), json!({
         "streams": [{ "index": "0; rm", "codec_type": "video", "codec_name": "h264\n-i http://x", "width": -5, "height": 1e300 }],
@@ -898,6 +902,8 @@ async fn hostile_ffprobe_answers_and_file_names_reach_nothing_but_a_local_file()
         ["file", "-i", &format!("file:{}", path.display())]
     );
     assert!(run.args.iter().all(|a| !a.contains("http://")));
+    #[cfg(target_os = "linux")]
+    assert_eq!(film.name, name, "a backslash is a part of the name");
 }
 
 // ---- found in review --------------------------------------------------------------------------------

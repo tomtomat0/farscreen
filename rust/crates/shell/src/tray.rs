@@ -29,7 +29,7 @@ use windows::{
 use crate::{
     assets::Assets,
     error::{Result, ShellError},
-    icon::Icon,
+    icon::{Icon, tray_image},
     menu::{Action, MenuItem},
     placement::Rect,
     state::cut,
@@ -78,11 +78,7 @@ impl Tray {
         sending: bool,
         tip: String,
     ) -> Result<()> {
-        let image = match (sending, dark_taskbar) {
-            (true, _) => "assets/tray-active.ico",
-            (false, true) => "assets/tray-light.ico",
-            (false, false) => "assets/tray-dark.ico",
-        };
+        let image = tray_image(sending, dark_taskbar);
         let size = icon_size(SM_CXSMICON).max(16);
         let next = Shown { image, size, tip };
         let added = self.added.get();

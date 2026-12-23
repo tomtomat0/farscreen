@@ -3,11 +3,12 @@ import assert from 'node:assert/strict'
 import { InputBatcher, TrackpadGestures } from '../../src/web/remote/gestures.ts'
 import type { InputCommand, Timers } from '../../src/web/remote/gestures.ts'
 import {
-  describeReceiver, fitFor, formatTime, moveCommand, nextRepeat, pictureUrl, positionAt, previewIds, sortReceivers, splitText,
+  choosesOnComputer, describeReceiver, displayLabel, effectiveSource, fitFor, formatTime, hasPicture, modifierLabel, moveCommand, nextRepeat, pictureUrl,
+  positionAt, previewIds, sortReceivers, sourcePhrase, splitText,
 } from '../../src/web/remote/logic.ts'
 import { isKey, keyStore, normalizeCode, phoneName, readHashKey } from '../../src/web/remote/pairing.ts'
 import type { StorageLike } from '../../src/web/remote/pairing.ts'
-import { sampleState } from './fake.ts'
+import { sampleState, waylandState } from './fake.ts'
 
 /** Timers driven by hand. */
 class FakeTimers implements Timers {
@@ -119,6 +120,37 @@ test('state helpers: time, position, text, queue moves, previews, receivers', ()
   const pin = state.receivers.find(r => r.id === 'airplay:bedroom')!
   assert.match(describeReceiver(pin, undefined, { ok: true }).text, /Finish pairing on the computer/)
   assert.equal(describeReceiver(pin, { ...state.sessions[0], state: 'error', error: 'It refused.' }, { ok: true }).tone, 'problem')
+})
+
+test('sources that the computer asks about: named, without a picture until sent, chosen on the computer', () => {
+  const state = waylandState()
+  assert.equal(choosesOnComputer(state), true)
+  assert.equal(choosesOnComputer(sampleState()), false)
+  // "Whole screen" or "Screen 2" would be a guess: only the dialog knows.
+  assert.deepEqual(state.sources.map((s, i) => displayLabel(s, i, state.sources.length)), ['Shared screen or window', 'Choose another screen or window', 'Extra screen'])
+  assert.equal(displayLabel(state.sources[0]!, 0, 1), 'Shared screen or window')
+  assert.equal(sourcePhrase(effectiveSource(state), state), 'a screen or window')
+  assert.deepEqual(previewIds(state), [])
+  const session = {
+    id: 's', receiverId: 'cast:living', source: { kind: 'display' as const, sourceId: 'screen:portal' }, state: 'connecting' as const, transport: null, latency: null,
+    startedAt: 1, volume: null, muted: false,
+  }
+  state.sessions = [session]
+  assert.deepEqual(previewIds(state), [], 'no picture while the dialog may be open')
+  const tv = state.receivers.find(r => r.id === 'cast:living')!
+  assert.match(describeReceiver(tv, session, { ok: true }).text, /choose it there/)
+  assert.equal(describeReceiver(tv, { ...session, source: { kind: 'audio' } }, { ok: true }).text, 'Connecting')
+  state.sessions = [{ ...session, state: 'active' }]
+  assert.deepEqual(previewIds(state), ['screen:portal'])
+  assert.deepEqual(state.sources.map(s => hasPicture(state, s)), [true, false, false])
+  assert.ok(sampleState().sources.every(s => hasPicture(sampleState(), s)))
+})
+
+test('the key between Ctrl and Alt has the name it has on the computer', () => {
+  assert.equal(modifierLabel('meta', 'linux'), 'Super')
+  assert.equal(modifierLabel('meta', 'win32'), 'Win')
+  assert.equal(modifierLabel('meta', undefined), 'Win')
+  assert.equal(modifierLabel('ctrl', 'linux'), 'Ctrl')
 })
 
 test('trackpad gestures: tap, long press, slop, two-finger scroll and tap', () => {

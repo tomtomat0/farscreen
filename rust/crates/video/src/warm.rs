@@ -5,12 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 
 use crate::catalog::EncoderInfo;
-use crate::d3d::Device;
+use crate::device::Device;
 use crate::encoder::Encoder;
-use crate::mf::Runtime;
+use crate::media::{DeviceManager, Runtime};
 
 /// Long enough for "stop here, start there", too short to count as using memory at idle.
 const KEEP: Duration = Duration::from_secs(10);
@@ -19,13 +18,14 @@ const KEEP: Duration = Duration::from_secs(10);
 /// in order.
 pub(crate) struct Kit {
     pub encoder: Encoder,
-    pub manager: IMFDXGIDeviceManager,
+    pub manager: DeviceManager,
     pub device: Arc<Device>,
     /// The manager is an object of Media Foundation, too.
     pub _runtime: Runtime,
 }
 
 // The device manager is free-threaded; for the others see there.
+#[cfg(windows)]
 unsafe impl Send for Kit {}
 
 #[derive(Default)]

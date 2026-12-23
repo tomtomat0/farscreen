@@ -1,5 +1,5 @@
 //! Turns remote input commands into actions for the input thread, and actions into the steps
-//! `SendInput` takes. Pure.
+//! `SendInput` takes. Pure. Linux starts from the same steps (`linux/events.rs`).
 //!
 //! `input.pointerMove` dx/dy are CSS pixels the finger moved (right and down positive).
 //! `input.scroll` dx/dy are like `WheelEvent.deltaX/deltaY`: dy > 0 scrolls the content down.

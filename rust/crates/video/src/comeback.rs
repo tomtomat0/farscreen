@@ -11,12 +11,12 @@ use crate::capture::Picture;
 use crate::catalog;
 use crate::clock::Timestamp;
 use crate::convert::Converter;
-use crate::d3d::adapters;
+use crate::device::{adapter_with, adapters};
 use crate::encoder::{Encoder, EncoderSettings, Tag};
 use crate::error::{Context, Result, VideoError, catch};
 use crate::faults::Spot;
 use crate::geometry::Size;
-use crate::mf::{Runtime, device_manager};
+use crate::media::{Runtime, device_manager};
 use crate::pipeline::VideoEngine;
 use crate::signal::{PreciseTimer, Signal};
 use crate::warm::{Closing, Kit};
@@ -147,9 +147,9 @@ fn try_out(
     let info = catalog::encoders(&adapters, None)
         .into_iter()
         .find(|info| info.name == name)
-        .ok_or_else(|| VideoError::NoEncoder(format!("{name} is gone")))?;
+        .ok_or_else(|| catalog::gone(name))?;
     attempt.check()?;
-    let adapter = adapters.iter().find(|a| Some(a.id) == info.adapter);
+    let adapter = info.adapter.and_then(|id| adapter_with(id, &adapters));
     let device = engine.device(adapter.context("find the graphics card")?)?;
     let manager = device_manager(&device)?;
     attempt.check()?;

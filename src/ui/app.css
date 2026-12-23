@@ -27,7 +27,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 html, body, #root { height: 100%; }
-body { margin: 0; background: var(--bg); color: var(--ink); overflow: hidden; user-select: none; -webkit-font-smoothing: antialiased; }
+body { margin: 0; background: var(--bg); color: var(--ink); overflow: hidden; -webkit-user-select: none; user-select: none; -webkit-font-smoothing: antialiased; }
 h1, h2, h3, p, ul, ol { margin: 0; padding: 0; }
 ul, ol { list-style: none; }
 button, input, select { font: inherit; color: inherit; }
@@ -67,7 +67,7 @@ strong { font-weight: 600; }
 input[type='text'], input[type='password'], select {
   min-height: 34px; padding: 4px 10px; border: 1px solid var(--control); border-radius: 8px; background: var(--surface); min-width: 0;
 }
-input[type='text'], input[type='password'] { user-select: text; cursor: text; width: 240px; }
+input[type='text'], input[type='password'] { -webkit-user-select: text; user-select: text; cursor: text; width: 240px; }
 input.short { width: 90px; }
 input::placeholder { color: var(--muted); opacity: 1; }
 input[aria-invalid='true'] { border-color: var(--bad); }
@@ -93,7 +93,7 @@ input[aria-invalid='true'] { border-color: var(--bad); }
 .notices:not(:empty) { margin-bottom: 12px; }
 .notice {
   display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: start; padding: 10px 8px 10px 12px; border-radius: 10px;
-  background: var(--surface); border: 1px solid var(--line); user-select: text;
+  background: var(--surface); border: 1px solid var(--line); -webkit-user-select: text; user-select: text;
 }
 .notice > .icon { margin-top: 1px; }
 .notice .icon-button { min-width: 24px; height: 24px; }
@@ -243,6 +243,8 @@ h1.phrase { margin-bottom: 8px; }
 .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .tile { display: grid; gap: 6px; width: 100%; padding: 6px; border: 0; border-radius: 12px; background: var(--surface); text-align: left; }
 .tile-name { padding: 0 4px 2px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile-name.whole { white-space: normal; }
+.muted + .tiles { margin-top: 8px; }
 .extend { display: flex; align-items: center; gap: 12px; margin-top: 10px; width: 100%; }
 .sheet .extend { padding: 4px 0 4px 8px; }
 .extend .row-note { white-space: normal; }
@@ -251,13 +253,17 @@ h1.phrase { margin-bottom: 8px; }
 .qr-card > div { display: grid; gap: 8px; justify-items: start; }
 .qr { width: 148px; height: 148px; border-radius: 8px; display: block; }
 .copy-text { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; }
-.address, .path { user-select: text; overflow-wrap: anywhere; }
+.address, .path { -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; }
 /* Addresses break at the <wbr> after "://" and "/" so the port stays in one piece; inside a piece only as a last resort. */
 .address { overflow-wrap: break-word; min-width: 0; }
 .address { font-weight: 600; }
 .copy-text .button { margin-left: -10px; }
+.command { margin-top: 8px; }
+code { font: 13px/1.4 ui-monospace, Consolas, monospace; }
+code.address { overflow-wrap: anywhere; }
+.offscreen { position: fixed; top: 0; left: -200vw; }
 .settings .copy-text .button { margin-left: 0; }
-.code { font: 600 26px/1.2 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: 0.06em; user-select: text; }
+.code { font: 600 26px/1.2 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: 0.06em; -webkit-user-select: text; user-select: text; }
 .field-row { display: flex; align-items: center; gap: 8px; }
 .card .field-row { width: 100%; }
 .card .field-row input { flex: 1; width: auto; max-width: 280px; }

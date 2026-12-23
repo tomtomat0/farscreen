@@ -3,13 +3,14 @@
 //! ```text
 //! cargo run --release -p farscreen-shell --features testing --example tray -- [options]
 //!   --dist <folder>    icons and pages (default: ../dist, the output of npm run build)
-//!   --data <folder>    browser profile (default: a folder in the temporary directory)
+//!   --data <folder>    data folder of the shell (default: one in the temporary directory)
 //!   --port <n>         serves thumbnails like the real app (default: 4810)
 //!   --linger <ms>      how long a hidden panel keeps its page (default: 60000)
-//!   --switches <text>  switches for the browser processes
+//!   --switches <text>  switches for the browser processes, on Windows
 //!   --dev              DevTools and context menu
 //!   --script           opens and closes the panel, prints timings and quits
 //!   --stdin            reads the same kind of steps from standard input, see `Script::step`
+//!   --focus            lets windows take the focus also with these two
 //! ```
 
 use std::{
@@ -125,6 +126,16 @@ impl Script {
                 let (title, text) = rest.split_once('|').unwrap_or((rest, ""));
                 self.shell.notify(title.trim(), text.trim());
             }
+            // `dialog 2000`: a dialog of the app over the panel is open for that long
+            "dialog" => {
+                let open = self.shell.dialog(Some(WindowKind::Panel));
+                let time = Duration::from_millis(rest.parse().unwrap_or(0));
+                println!("dialog over window {:?}", open.parent());
+                thread::spawn(move || {
+                    thread::sleep(time);
+                    drop(open);
+                });
+            }
             "visible" => println!("visible {}", self.shell.panel_visible()),
             "quit" => self.shell.quit(),
             "sleep" => thread::sleep(Duration::from_millis(rest.parse().unwrap_or(0))),
@@ -157,7 +168,7 @@ impl Script {
                 }
                 self.shell.state_changed();
             }
-            // `devtools panel Runtime.evaluate {"expression":"1+1"}`
+            // `devtools panel Runtime.evaluate {"expression":"1+1"}`, the only method on Linux
             "devtools" => {
                 let mut parts = rest.splitn(3, ' ');
                 let window = if parts.next() == Some("settings") {

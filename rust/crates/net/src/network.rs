@@ -23,7 +23,7 @@ pub trait Probes {
     fn default_route(&self) -> Option<Ipv4Addr>;
 }
 
-/// The adapters and routes of Windows.
+/// The adapters and routes of the system.
 pub struct SystemProbes;
 
 impl Probes for SystemProbes {

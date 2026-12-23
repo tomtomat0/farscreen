@@ -95,8 +95,22 @@ fn aac2() -> AudioStream {
     sound("aac", 2, Some(1))
 }
 
+/// Full path of a file that is only named.
+fn media(name: &str) -> String {
+    let folder = if cfg!(windows) { r"C:\m\" } else { "/m/" };
+    format!("{folder}{name}")
+}
+
 fn args(info: &ProbeInfo, plan: &ConvertPlan, start: f64, encoder: Option<&str>) -> Vec<String> {
-    ffmpeg_args(Path::new(r"C:\m\in.mkv"), info, plan, start, encoder, None).unwrap()
+    ffmpeg_args(
+        Path::new(&media("in.mkv")),
+        info,
+        plan,
+        start,
+        encoder,
+        None,
+    )
+    .unwrap()
 }
 
 fn after<'a>(args: &'a [String], name: &str) -> &'a str {
@@ -149,7 +163,7 @@ fn conversion_plans_copy_what_fits_encode_what_does_not_and_keep_5_1_only_where_
         (true, true, AudioPlan::Encode)
     );
     let wmv_args = ffmpeg_args(
-        Path::new(r"C:\m\x.wmv"),
+        Path::new(&media("x.wmv")),
         &wmv_info,
         &wmv,
         0.0,
@@ -163,7 +177,7 @@ fn conversion_plans_copy_what_fits_encode_what_does_not_and_keep_5_1_only_where_
             "-protocol_whitelist",
             "file",
             "-i",
-            r"file:C:\m\x.wmv",
+            &format!("file:{}", media("x.wmv")),
             "-map",
             "0:v:0",
             "-map",
@@ -177,7 +191,7 @@ fn conversion_plans_copy_what_fits_encode_what_does_not_and_keep_5_1_only_where_
         (p7.has_video, p7.encode_video, p7.audio, p7.mime),
         (false, false, AudioPlan::Encode, "audio/mpeg")
     );
-    let all = ffmpeg_args(Path::new(r"C:\m\a.mkv"), &flac, &p7, 0.0, None, None).unwrap();
+    let all = ffmpeg_args(Path::new(&media("a.mkv")), &flac, &p7, 0.0, None, None).unwrap();
     let expected = [
         "-hide_banner",
         "-loglevel",
@@ -186,7 +200,7 @@ fn conversion_plans_copy_what_fits_encode_what_does_not_and_keep_5_1_only_where_
         "-protocol_whitelist",
         "file",
         "-i",
-        r"file:C:\m\a.mkv",
+        &format!("file:{}", media("a.mkv")),
         "-map",
         "0:a:0?",
         "-sn",
@@ -273,7 +287,7 @@ fn seeking_with_copied_video_uses_noaccurate_seek() {
         "-protocol_whitelist",
         "file",
         "-i",
-        r"file:C:\m\in.mkv",
+        &format!("file:{}", media("in.mkv")),
     ];
     assert_eq!(a[..at(&a, "-i") + 2], head);
     assert!(!has(&a, "-copypriorss"));
@@ -378,9 +392,17 @@ fn ffprobe_pixel_formats_decide_whether_video_is_encoded_again() {
 fn every_h264_encoder_outputs_8_bit_4_2_0_and_libx264_picks_its_own_level() {
     for encoder in ENCODER_ORDER {
         let a = encoder_args(encoder, 24.0);
+        assert_eq!(after(&a, "-c:v"), encoder);
+        assert_eq!(after(&a, "-g"), "48");
+        // VAAPI takes pictures of the graphics card, so the format is that of the upload.
+        if encoder == "h264_vaapi" {
+            let vf = crate::tools::filter_args(encoder, None);
+            assert_eq!(after(&vf, "-vf"), "format=nv12,hwupload");
+            assert!(!has(&a, "-pix_fmt"));
+            continue;
+        }
         let pix = after(&a, "-pix_fmt");
         assert!(pix == "yuv420p" || pix == "nv12", "{encoder}: {pix}");
-        assert_eq!(after(&a, "-g"), "48");
     }
     assert!(!has(&encoder_args("libx264", 60.0), "-level:v"));
     assert_eq!(
@@ -438,9 +460,81 @@ fn leftover_conversion_folders_of_ended_runs_are_removed_and_live_ones_kept() {
     );
 }
 
+/// A height limit and the upload of VAAPI share one `-vf`: ffmpeg takes only the last of two.
+#[cfg(target_os = "linux")]
+#[test]
+fn vaapi_scales_before_the_upload() {
+    let mut tall = hevc10();
+    tall.height = Some(2160);
+    let i = info(Some(tall), vec![ac3x6()]);
+    let mut limited = FMP4;
+    limited.max_height = 1080;
+    let plan = plan_conversion(&i, limited, false);
+    let a = args(&i, &plan, 0.0, Some("h264_vaapi"));
+    assert_eq!(
+        after(&a, "-vf"),
+        "scale=-2:'min(1080,ih)',format=nv12,hwupload"
+    );
+    assert_eq!(a.iter().filter(|a| *a == "-vf").count(), 1);
+    let a = args(&i, &plan, 0.0, Some("libx264"));
+    assert_eq!(after(&a, "-vf"), "scale=-2:'min(1080,ih)'");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn conversions_are_written_to_the_users_cache() {
+    use super::hls::root_in;
+    let root = |vars: &[(&str, &str)]| {
+        let vars = vars.to_vec();
+        root_in(&move |key| {
+            let found = vars.iter().find(|(k, _)| *k == key);
+            found.map(|(_, value)| value.into())
+        })
+    };
+    let home = ("HOME", "/home/me");
+    let in_home = Path::new("/home/me/.cache/farscreen/convert");
+    assert_eq!(root(&[home]), in_home);
+    let cache = root(&[home, ("XDG_CACHE_HOME", "/var/me")]);
+    assert_eq!(cache, Path::new("/var/me/farscreen/convert"));
+    // Relative values are to be ignored, says the XDG specification.
+    assert_eq!(root(&[home, ("XDG_CACHE_HOME", "cache")]), in_home);
+    let elsewhere = std::env::temp_dir().join("farscreen-convert");
+    assert_eq!(root(&[]), elsewhere);
+    assert_eq!(root(&[("HOME", "/home/100%d")]), elsewhere);
+}
+
+/// Films of one user are nothing for the others.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn a_conversion_folder_is_for_its_owner_only() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = TempFolder::new();
+    let root = temp.path().join("farscreen").join("convert");
+    let hls = idle_hls(&root);
+    for dir in [root.as_path(), hls.dir()] {
+        assert_eq!(std::fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hls_output_arguments_on_linux() {
+    let fmp4 = hls_output_args(Path::new(r"/c/a\b/"), Segments::Fmp4);
+    assert_eq!(fmp4.last().unwrap(), r"/c/a\b/index.m3u8");
+    assert_eq!(
+        after(&fmp4, "-hls_segment_filename"),
+        r"/c/a\b/seg-%05d.m4s"
+    );
+}
+
 #[test]
 fn hls_output_arguments_complete_segments_event_playlist_fmp4_init_or_ts() {
-    let fmp4 = hls_output_args(Path::new(r"D:\c"), Segments::Fmp4);
+    let (folder, slash) = if cfg!(windows) {
+        (r"D:\c", r"D:\c\")
+    } else {
+        ("D:/c", "D:/c/")
+    };
+    let fmp4 = hls_output_args(Path::new(folder), Segments::Fmp4);
     assert_eq!(fmp4[..2], ["-f", "hls"]);
     assert_eq!(after(&fmp4, "-hls_playlist_type"), "event");
     assert_eq!(after(&fmp4, "-hls_flags"), "temp_file+independent_segments");
@@ -448,7 +542,7 @@ fn hls_output_arguments_complete_segments_event_playlist_fmp4_init_or_ts() {
     // Forward slashes: with backslashes ffmpeg put init.mp4 into its working directory.
     assert_eq!(fmp4.last().unwrap(), "D:/c/index.m3u8");
     assert_eq!(after(&fmp4, "-hls_segment_filename"), "D:/c/seg-%05d.m4s");
-    let ts = hls_output_args(Path::new(r"D:\c\"), Segments::MpegTs);
+    let ts = hls_output_args(Path::new(slash), Segments::MpegTs);
     assert!(!has(&ts, "-hls_fmp4_init_filename"));
     assert_eq!(after(&ts, "-hls_segment_filename"), "D:/c/seg-%05d.ts");
 }
@@ -459,7 +553,7 @@ fn hls_output_arguments_complete_segments_event_playlist_fmp4_init_or_ts() {
 async fn real_tools(needed: &[&str]) -> Option<(Spawner, Detected)> {
     let spawner: Spawner = Rc::new(spawn_system);
     let env = |key: &str| std::env::var_os(key);
-    let detected = detect(&spawner, find_candidates(&env, true)).await;
+    let detected = detect(&spawner, find_candidates(&env, cfg!(windows))).await;
     let complete = detected.ffmpeg.is_some()
         && detected.ffprobe.is_some()
         && needed.iter().all(|e| detected.encoders.contains(*e));
@@ -934,6 +1028,26 @@ async fn hls_real(spawner: &Spawner, tools: &Detected, video: &[&str], early: f6
     assert!(!dir.exists());
 }
 
+/// A conversion whose ffmpeg runs and writes nothing.
+fn idle_hls(root: &Path) -> HlsConversion {
+    let fake = crate::tools::fake::FakeFfmpeg::new();
+    *fake.script.borrow_mut() = Some(Rc::new(|_c| {}));
+    let options = HlsOptions {
+        spawner: fake.spawner(),
+        ffmpeg: crate::tools::fake::FFMPEG.into(),
+        args: Rc::new(|_, output| Ok(output)),
+        encoders: Rc::new(|| vec![None]),
+        encoder_failed: Rc::new(|_| {}),
+        segments: Segments::Fmp4,
+        first_segment: Duration::from_secs(1),
+        http: FakeHttp::new(),
+        headers: HeaderMap::new(),
+        host: None,
+        root: root.to_owned(),
+    };
+    HlsConversion::new("/media/h/", options).unwrap()
+}
+
 /// Found in review: a delivery's lease can outlive the runtime (a service dropped after it), and
 /// dropping the conversion then must not panic for want of a runtime to clean up on.
 #[test]
@@ -941,22 +1055,7 @@ fn a_conversion_dropped_after_the_runtime_is_gone_does_not_panic() {
     let root = TempFolder::new();
     let runtime = farscreen_core::local_runtime().unwrap();
     let hls = runtime.block_on(async {
-        let fake = crate::tools::fake::FakeFfmpeg::new();
-        *fake.script.borrow_mut() = Some(Rc::new(|_c| {})); // ffmpeg runs and writes nothing
-        let options = HlsOptions {
-            spawner: fake.spawner(),
-            ffmpeg: crate::tools::fake::FFMPEG.into(),
-            args: Rc::new(|_, output| Ok(output)),
-            encoders: Rc::new(|| vec![None]),
-            encoder_failed: Rc::new(|_| {}),
-            segments: Segments::Fmp4,
-            first_segment: Duration::from_secs(1),
-            http: FakeHttp::new(),
-            headers: HeaderMap::new(),
-            host: None,
-            root: root.path().to_owned(),
-        };
-        let hls = HlsConversion::new("/media/h/", options).unwrap();
+        let hls = idle_hls(root.path());
         tokio::task::yield_now().await;
         hls
     });

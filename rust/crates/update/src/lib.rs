@@ -1,11 +1,15 @@
 //! Update check, download and hand-over to the installer (`ARCHITECTURE.md`, section 7).
 //!
 //! - [`Updater`]: the service of app. Checks by itself only while `autoUpdate` is on (off by
-//!   default); "Check now" always works. A downloaded update installs when Farscreen quits.
+//!   default); "Check now" always works. On Windows a downloaded update installs when Farscreen
+//!   quits.
 //! - [`GitHub`]: the feed walk and the download alone, with only net and a folder, for the check
 //!   that app runs first after starts that did not last.
-//! - [`install`]: checks the downloaded file once more and starts it through a [`Launcher`].
+//! - `install` (Windows): checks the downloaded file once more and starts it through a `Launcher`.
 //! - [`channel`], [`feed`], [`manifest`]: the rules and the small readers behind them.
+//!
+//! On Linux nothing is downloaded or installed (`LINUX.md`, "Updates"): the updater tells that a
+//! version is there and opens its release page, and the package manager or the user does the rest.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_refcell_ref)]
@@ -14,12 +18,16 @@ pub mod channel;
 mod error;
 pub mod feed;
 mod github;
+#[cfg(windows)]
 mod install;
 pub mod manifest;
 mod updater;
 
 pub use error::UpdateError;
-pub use github::{Downloaded, FeedOptions, GitHub, Release};
+#[cfg(windows)]
+pub use github::Downloaded;
+pub use github::{FeedOptions, GitHub, Release};
+#[cfg(windows)]
 pub use install::{Launcher, SystemLauncher, install, installer_arguments};
 pub use updater::{CHECK_INTERVAL, FIRST_CHECK, UpdateDeps, Updater};
 

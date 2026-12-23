@@ -7,12 +7,8 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
-};
-use windows::core::w;
 
+use super::priority::prioritize;
 use super::timeline::{Counters, Timeline};
 use crate::AudioError;
 
@@ -243,26 +239,6 @@ fn serve(control: &Control, mut sink: PcmSink) {
     }
 }
 
-/// Better scheduling under load, until it is dropped on the same thread. Windows does not close the
-/// handle when the thread ends.
-pub(super) struct Priority(Option<HANDLE>);
-
-/// Threads work without it, too.
-pub(super) fn prioritize() -> Priority {
-    let mut task = 0;
-    // SAFETY: plain call with a constant name.
-    Priority(unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task) }.ok())
-}
-
-impl Drop for Priority {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            // SAFETY: from AvSetMmThreadCharacteristicsW, given back once.
-            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
-        }
-    }
-}
-
 /// The source's side of a subscription.
 pub(super) struct Consumer {
     mute_local: bool,
@@ -370,6 +346,12 @@ impl Consumers {
             consumer.timeline.flush();
             consumer.flush = true;
         }
+    }
+
+    /// How many seconds before `now` the last sound of a burst is heard, from now on. Below zero
+    /// when it is only heard later.
+    pub fn set_age(&mut self, seconds: f64) {
+        self.0.iter_mut().for_each(|c| c.timeline.age = seconds);
     }
 
     /// Takes sound that is heard now and passes on every block that is due.

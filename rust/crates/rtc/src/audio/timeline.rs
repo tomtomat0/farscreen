@@ -54,6 +54,11 @@ pub(crate) struct Timeline {
     dry: bool,
     /// Frames the queue should hold right after a burst.
     target: i64,
+    /// Seconds from the moment at which the last sound of a burst is heard to that of the burst.
+    /// Taken over now and then only, so that the times of the blocks do not jitter.
+    pub age: f64,
+    /// The same in frames, as it was taken over.
+    aged: i64,
     resampler: Option<(u32, Resampler)>,
     /// Smoothed error of the queue length, in seconds.
     excess: f64,
@@ -75,6 +80,8 @@ impl Timeline {
             queue: Vec::new(),
             dry: true,
             target: 0,
+            age: 0.0,
+            aged: 0,
             resampler: None,
             excess: 0.0,
             stretch: 0.0,
@@ -138,6 +145,7 @@ impl Timeline {
             self.excess = 0.0;
             self.stretch = 0.0;
             self.target = added as i64 + self.frames(CUSHION);
+            self.take_age();
             let missing = (self.target - level).max(0) as usize;
             self.queue
                 .splice(before..before, std::iter::repeat_n(0.0, missing * 2));
@@ -170,8 +178,13 @@ impl Timeline {
             // must not get much smaller.
             let shift = (self.excess * f64::from(self.rate)) as i64;
             self.target += shift.max(-self.frames(CUSHION) / 2);
+            self.take_age();
             self.excess = 0.0;
         }
+    }
+
+    fn take_age(&mut self) {
+        self.aged = (self.age * f64::from(self.rate)) as i64;
     }
 
     /// The device was closed, so what comes next does not continue what came before.
@@ -208,9 +221,14 @@ impl Timeline {
             self.fade();
             // Sound that is captured right now waits in the queue for the length of the target.
             let due_at = self.epoch + self.time(self.delivered);
-            let captured = due_at
-                .checked_sub(self.time(self.target as u64))
-                .unwrap_or(due_at);
+            let waited = self.target + self.aged;
+            let captured = if waited >= 0 {
+                due_at
+                    .checked_sub(self.time(waited as u64))
+                    .unwrap_or(due_at)
+            } else {
+                due_at + self.time(waited.unsigned_abs())
+            };
             sink(Block {
                 frame_index: self.delivered,
                 captured,
@@ -362,6 +380,25 @@ mod tests {
         let c = sim.timeline.counters;
         assert!(c.gaps <= 1 && c.correction_ppm.abs() < 20.0, "{c:?}");
         assert_eq!(sim.blocks, 799);
+    }
+
+    /// The sound server knows how long the sound took to get here, or will take to the loudspeaker.
+    #[test]
+    fn blocks_tell_when_their_sound_is_heard() {
+        for age in [0.0, 0.050, -0.200] {
+            let mut sim = Sim::new(48000, 480);
+            sim.timeline.age = age;
+            sim.play(1, 1000);
+            let start = sim.start;
+            let mut heard = None;
+            sim.timeline.deliver(start + MS * 1100, |b| {
+                heard.get_or_insert(b.captured);
+            });
+            // Block 99 begins 990 ms after the start and waited for a burst and the cushion.
+            let expected = 0.990 - 0.022 - age;
+            let measured = (heard.unwrap() - start).as_secs_f64();
+            assert!((measured - expected).abs() < 0.001, "{age}: {measured}");
+        }
     }
 
     #[test]

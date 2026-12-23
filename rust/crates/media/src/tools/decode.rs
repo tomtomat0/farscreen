@@ -1,13 +1,14 @@
-//! Decoding a file with ffmpeg for the engine, when Windows cannot (section 5.2, item 4).
+//! Decoding a file with ffmpeg for the engine, when Windows cannot (section 5.2, item 4). On Linux
+//! that is every file the engine plays.
 //!
 //! Blocking and without tokio: the engine reads on threads of its own. Two children per file,
-//! both started at the same position and both in a job object: one writes sound as s16le stereo
+//! both started at the same position and both ending with us (`job`): one writes sound as s16le stereo
 //! at 48 kHz, the other pictures as YUV4MPEG (its header gives size and rate), turned into NV12
 //! here. A seek starts both again. Departure from 5.2: two pipes on stdout in place of a named
 //! pipe for the pictures, which needs nothing beyond the standard library.
 
 use std::io::{self, BufRead, BufReader, Read};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -36,7 +37,11 @@ pub fn decoder_factory() -> DecoderFactory {
 
 /// A child that ends when it is dropped and when this process ends.
 pub(crate) struct Running {
-    child: Child,
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "held for its drop"))]
+    child: super::job::Tied,
+    #[cfg(windows)]
+    child: std::process::Child,
     #[cfg(windows)]
     _job: Option<super::job::Job>,
 }
@@ -49,13 +54,15 @@ impl Running {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.child.kill();
     }
 }
 
-/// Starts ffmpeg by its full path, without a window, in a job object of its own.
+/// Starts ffmpeg by its full path, without a window, in a job object of its own. On Linux it does
+/// not matter whether the calling thread ends before the child: `job` starts it on another one.
 pub(crate) fn start(
     ffmpeg: &std::path::Path,
     args: &[String],
@@ -75,7 +82,10 @@ pub(crate) fn start(
         use std::os::windows::process::CommandExt;
         command.creation_flags(super::CREATE_NO_WINDOW);
     }
+    #[cfg(windows)]
     let mut child = command.spawn()?;
+    #[cfg(target_os = "linux")]
+    let (child, stdout) = super::job::Tied::start(command)?;
     #[cfg(windows)]
     let job = {
         use std::os::windows::io::AsRawHandle;
@@ -86,10 +96,9 @@ pub(crate) fn start(
         job.inspect_err(|e| tracing::warn!("ffmpeg runs outside a job object: {e}"))
             .ok()
     };
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("no stdout"))?;
+    #[cfg(windows)]
+    let stdout = child.stdout.take();
+    let stdout = stdout.ok_or_else(|| io::Error::other("no stdout"))?;
     let running = Running {
         child,
         #[cfg(windows)]
@@ -423,7 +432,7 @@ mod tests {
     async fn real_ffmpeg_decodes_timestamped_nv12_and_pcm_and_seeks() {
         let spawner: Spawner = Rc::new(spawn_system);
         let env = |key: &str| std::env::var_os(key);
-        let tools = detect(&spawner, find_candidates(&env, true)).await;
+        let tools = detect(&spawner, find_candidates(&env, cfg!(windows))).await;
         let Some(ffmpeg) = tools.ffmpeg else {
             eprintln!("skipped: no ffmpeg on this computer");
             return;
@@ -481,7 +490,7 @@ mod tests {
     async fn sound_that_starts_after_the_picture_keeps_its_place() {
         let spawner: Spawner = Rc::new(spawn_system);
         let env = |key: &str| std::env::var_os(key);
-        let tools = detect(&spawner, find_candidates(&env, true)).await;
+        let tools = detect(&spawner, find_candidates(&env, cfg!(windows))).await;
         let Some(ffmpeg) = tools.ffmpeg else {
             eprintln!("skipped: no ffmpeg on this computer");
             return;
@@ -518,6 +527,59 @@ mod tests {
             (heard - 0.5).abs() < 0.03,
             "the sound starts at {heard:.3} s"
         );
+    }
+
+    /// The engine opens and seeks on a player's thread, reads on another one, and the first may be
+    /// gone long before the film ends. The parent death signal of Linux must not notice.
+    #[tokio::test(flavor = "local")]
+    async fn a_film_is_read_to_its_end_after_the_opening_thread_is_gone() {
+        let spawner: Spawner = Rc::new(spawn_system);
+        let env = |key: &str| std::env::var_os(key);
+        let tools = detect(&spawner, find_candidates(&env, cfg!(windows))).await;
+        let Some(ffmpeg) = tools.ffmpeg else {
+            eprintln!("skipped: no ffmpeg on this computer");
+            return;
+        };
+        let dir = TempFolder::new();
+        // To ffmpeg this must be nothing but a name.
+        let file = dir.path().join(if cfg!(windows) {
+            "-i %03d.mkv"
+        } else {
+            "concat:a|b -i %03d.mkv"
+        });
+        let mut args = strings(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+        args.extend(strings([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=25:d=4",
+        ]));
+        args.extend(strings(["-f", "lavfi", "-i", "sine=d=4:sample_rate=48000"]));
+        args.push(file.to_string_lossy().into_owned());
+        let made = run(&spawner, &ffmpeg, &args, Duration::from_secs(60), 1 << 20).await;
+        assert_eq!(made.code, Some(0), "{}", made.stderr);
+        let request = DecodeRequest {
+            ffmpeg,
+            path: file,
+            start_sec: 1.0,
+            sound: true,
+            picture: true,
+        };
+        // 3 s of pictures are 26 MB, far more than the pipe and the reader hold.
+        let mut decoder = std::thread::spawn(move || FfmpegDecoder::open(&request).unwrap())
+            .join()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let mut pictures = 0;
+        while decoder.read_picture().unwrap().is_some() {
+            pictures += 1;
+        }
+        assert!((74..=76).contains(&pictures), "{pictures} pictures in 3 s");
+        let mut samples = 0;
+        while let Some(chunk) = decoder.read_pcm(4800).unwrap() {
+            samples += chunk.samples.len() / 2;
+        }
+        assert!((143_000..=146_000).contains(&samples), "{samples} samples");
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! Why a check, a download or the hand-over failed. The user always sees one sentence
 //! ([`crate::CHECK_FAILED`]); the details go to the log.
 
-use crate::manifest::ManifestError;
+use crate::manifest::{MANIFEST, ManifestError};
 use farscreen_model::{ErrorCode, FarscreenError};
 use farscreen_net::HttpError;
+#[cfg(windows)]
 use std::io;
 
 /// Everything that can go wrong on the way from the feed to the installer.
@@ -17,7 +18,7 @@ pub enum UpdateError {
         /// What net reported.
         source: HttpError,
     },
-    /// An answer other than 200 (404 for `latest.yml` is not an error: that release is passed
+    /// An answer other than 200 (404 for [`MANIFEST`] is not an error: that release is passed
     /// over).
     #[error("{what}: HTTP {status}")]
     Status {
@@ -26,18 +27,19 @@ pub enum UpdateError {
         /// The status code.
         status: u16,
     },
-    /// `latest.yml` cannot be used.
+    /// [`MANIFEST`] cannot be used.
     #[error(transparent)]
     Manifest(#[from] ManifestError),
-    /// `latest.yml` names another version than its release.
-    #[error("latest.yml of {tag} names version {found}")]
+    /// [`MANIFEST`] names another version than its release.
+    #[error("{} of {tag} names version {found}", MANIFEST)]
     WrongVersion {
         /// The tag of the release.
         tag: String,
-        /// The version in its `latest.yml`.
+        /// The version in its [`MANIFEST`].
         found: String,
     },
     /// The installer is larger or smaller than `latest.yml` says.
+    #[cfg(windows)]
     #[error("the installer has {found} bytes instead of {expected}")]
     Size {
         /// From `latest.yml`.
@@ -46,12 +48,15 @@ pub enum UpdateError {
         found: u64,
     },
     /// The SHA-512 of the installer is not the one in `latest.yml`.
+    #[cfg(windows)]
     #[error("the SHA-512 of the installer does not match")]
     Hash,
     /// No answer, or no byte of the installer, for a minute.
+    #[cfg(windows)]
     #[error("the download stalled")]
     Stalled,
     /// Writing, reading or starting the installer.
+    #[cfg(windows)]
     #[error("{what}")]
     Io {
         /// What was being done.
@@ -62,6 +67,7 @@ pub enum UpdateError {
 }
 
 impl UpdateError {
+    #[cfg(windows)]
     pub(crate) fn io(what: &'static str) -> impl FnOnce(io::Error) -> Self {
         move |source| Self::Io { what, source }
     }
@@ -75,6 +81,7 @@ impl From<UpdateError> for FarscreenError {
     fn from(error: UpdateError) -> Self {
         let code = match &error {
             UpdateError::Http { source, .. } if source.is_unreachable() => ErrorCode::Unreachable,
+            #[cfg(windows)]
             UpdateError::Io { .. } => ErrorCode::Internal,
             _ => ErrorCode::Rejected,
         };

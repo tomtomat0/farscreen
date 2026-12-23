@@ -9,27 +9,23 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, ReleaseDC, SRCCOPY, StretchDIBits,
-};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_BOTTOM, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_POPUP,
-};
-use windows::core::w;
 
-use crate::convert::{Converter, Memory};
 use crate::faults;
-use crate::feed::Uploader;
 use crate::{
-    AccessUnit, CaptureTarget, CardPicture, Colors, EncoderChoice, FeedPicture, FrameFeed, Nv12,
-    Pacing, Pipeline, PipelineSpec, Profile, RateControl, Timestamp, VideoEngine, VideoError,
-    VideoEvent, VideoParams, adapters,
+    AccessUnit, CaptureTarget, Colors, EncoderChoice, FeedPicture, FrameFeed, Nv12, Pacing,
+    Pipeline, PipelineSpec, Profile, RateControl, Timestamp, VideoEngine, VideoError, VideoEvent,
+    VideoParams,
 };
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "linux")]
+use self::linux::{cpu, is_refusal, main_screen, paint_noise};
+#[cfg(windows)]
+use self::windows::{cpu, is_refusal, main_screen, paint_noise};
 
 type Log = Arc<Mutex<Vec<(Instant, VideoEvent)>>>;
 
@@ -103,21 +99,6 @@ fn failure(log: &Log) -> Option<(Instant, VideoError)> {
     })
 }
 
-/// Processor time of this process.
-fn cpu() -> Duration {
-    let mut times = [FILETIME::default(); 4];
-    let [created, exited, kernel, user] = &mut times;
-    unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) }.unwrap();
-    let ticks = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
-    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
-}
-
-fn main_screen() -> CaptureTarget {
-    let adapters = adapters().unwrap();
-    let monitor = adapters.iter().find_map(|adapter| adapter.monitors.first());
-    CaptureTarget::Monitor(*monitor.expect("a screen"))
-}
-
 /// A window of our own full of noise that changes all the time. Some failures of encoders only show
 /// with pictures that fill the bitrate. It lies behind all others and never takes the focus.
 struct NoiseWindow {
@@ -133,43 +114,7 @@ impl NoiseWindow {
         let running = Arc::new(AtomicBool::new(true));
         let go_on = Arc::clone(&running);
         let (tell, told) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || unsafe {
-            let (width, height) = Self::SIZE;
-            let class = w!("FarscreenNoiseWindow");
-            RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(noise_proc),
-                lpszClassName: class,
-                ..Default::default()
-            });
-            let window = CreateWindowExW(
-                WS_EX_NOACTIVATE,
-                class,
-                w!("Farscreen test window"),
-                WS_POPUP,
-                100,
-                100,
-                width,
-                height,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            SetWindowPos(window, Some(HWND_BOTTOM), 100, 100, width, height, flags).unwrap();
-            tell.send(window.0 as isize).unwrap();
-            let mut seed = 1;
-            while go_on.load(SeqCst) {
-                let mut message = MSG::default();
-                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&message);
-                }
-                paint_noise(window, &mut seed);
-                let _ = DwmFlush();
-            }
-            let _ = DestroyWindow(window);
-        });
+        let thread = std::thread::spawn(move || paint_noise(&go_on, &tell));
         Self {
             handle: told.recv().unwrap(),
             running,
@@ -189,49 +134,14 @@ impl Drop for NoiseWindow {
     }
 }
 
-unsafe extern "system" fn noise_proc(window: HWND, kind: u32, a: WPARAM, b: LPARAM) -> LRESULT {
-    unsafe { DefWindowProcW(window, kind, a, b) }
-}
-
-/// Blocks of 4x4 pixels in random greys.
-unsafe fn paint_noise(window: HWND, seed: &mut u32) {
+/// A picture with blocks of 4x4 pixels in random greys, one number per block.
+fn noise(seed: &mut u32) -> (i32, i32, Vec<u32>) {
     let (width, height) = NoiseWindow::SIZE;
     let (columns, rows) = (width / 4, height / 4);
-    let pixels: Vec<u32> = (0..columns * rows)
+    let pixels = (0..columns * rows)
         .map(|_| (random(seed) >> 24) * 0x01_01_01)
         .collect();
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: columns,
-            biHeight: -rows,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let bits = Some(pixels.as_ptr().cast());
-    unsafe {
-        let canvas = GetDC(Some(window));
-        StretchDIBits(
-            canvas,
-            0,
-            0,
-            width,
-            height,
-            0,
-            0,
-            columns,
-            rows,
-            bits,
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-        ReleaseDC(Some(window), canvas);
-    }
+    (columns, rows, pixels)
 }
 
 fn random(seed: &mut u32) -> u32 {
@@ -476,10 +386,7 @@ fn a_refused_capture_is_not_a_source_that_is_gone() {
         .unwrap();
     assert!(within(5000, || closed(&log) == 1));
     let refused = pipeline.capture_failure().expect("a refusal");
-    assert_eq!(
-        refused.hresult(),
-        Some(windows::Win32::Foundation::E_ACCESSDENIED)
-    );
+    assert!(is_refusal(&refused), "{refused}");
 
     // Allowed again: the screen opens and the failure is forgotten.
     engine.faults().capture_denied.store(false, SeqCst);
@@ -501,6 +408,9 @@ fn a_refused_capture_is_not_a_source_that_is_gone() {
 #[ignore = "captures the screen"]
 fn a_paused_stream_never_shows_the_live_screen() {
     let engine = VideoEngine::new();
+    // An X server for tests has an empty screen.
+    #[cfg(target_os = "linux")]
+    let _window = NoiseWindow::open();
     let (pipeline, log) = start(&engine, spec(None));
     pipeline.set_paused(true);
     pipeline.set_source(Some(main_screen().into()));
@@ -537,61 +447,6 @@ fn a_paused_stream_never_shows_the_live_screen() {
     assert!(largest(frozen).unwrap() > 2 * black);
     assert_eq!(ids(frozen), 1);
     pipeline.stop();
-}
-
-#[test]
-#[ignore = "needs a graphics card"]
-fn one_encoder_serves_all_formats_and_the_next_pipeline() {
-    let engine = VideoEngine::new();
-    let mut spec = spec(None);
-    let (pipeline, log) = start(&engine, spec.clone());
-    for (fps, width, height) in [(60, 1280, 720), (30, 640, 360), (30, 1280, 720)] {
-        spec.video.fps = fps;
-        (spec.video.max_width, spec.video.max_height) = (width, height);
-        let before = frames(&log).len();
-        pipeline.configure(spec.video);
-        pause(1000);
-        let new = frames(&log).split_off(before);
-        let first = new.iter().find(|unit| unit.key).unwrap();
-        assert_eq!((first.width, first.height), (width, height));
-        let info = first.config.as_ref().unwrap().info;
-        assert_eq!((info.width, info.height), (width, height));
-        assert!(new.len() as u32 + 8 > fps, "{} at {fps}", new.len());
-        assert_eq!(new.iter().filter(|unit| unit.key).count(), 1);
-    }
-    pipeline.stop();
-
-    // The next pipeline takes the encoder over, as long as its bitrate never changed.
-    assert!(engine.holds_anything());
-    let since = Instant::now();
-    let (pipeline, log) = start(&engine, spec.clone());
-    println!("the next one started within {:?}", since.elapsed());
-    assert_eq!(started(&log), [true]);
-    assert_eq!(pipeline.stats().restarts, 0);
-
-    let before = frames(&log).len();
-    for kbps in [3000, 5000, 7000, 4000, 8000] {
-        spec.video.bitrate_kbps = kbps;
-        pipeline.configure(spec.video);
-        pause(200);
-    }
-    let keys = frames(&log)[before..].iter().filter(|f| f.key).count();
-    assert_eq!(keys, 0, "key frames for small changes");
-    // Far up and down again, as after a network problem. That needs a new encoder.
-    let before = frames(&log).len();
-    for kbps in [900, 20_000, 1000, 4000] {
-        spec.video.bitrate_kbps = kbps;
-        pipeline.configure(spec.video);
-        pause(400);
-    }
-    let after = frames(&log).split_off(before);
-    assert!(after.len() > 40, "{}", after.len());
-    assert_eq!(after.iter().filter(|unit| unit.key).count(), 1);
-    assert_eq!(started(&log), [true, true]);
-    assert_eq!(pipeline.stats().restarts, 0);
-    pipeline.stop();
-    // Its bitrate changed, so it is of no use to the next one.
-    assert!(!engine.holds_anything());
 }
 
 /// Intel's encoder accepts a new format after its bitrate was changed, and then fails at the first
@@ -722,79 +577,6 @@ fn ramp(width: u32, height: u32, pad: u32, shift: u8) -> Nv12 {
         width,
         height,
         colors: Colors::default(),
-    }
-}
-
-/// Upload and conversion on the graphics card leave the numbers of an NV12 picture as they are,
-/// whether it comes from memory, from another device or from the device of the pipeline.
-#[test]
-#[ignore = "needs a graphics card"]
-fn fed_pictures_reach_the_encoder_unchanged() {
-    crate::mf::start_com().unwrap();
-    let _runtime = crate::mf::Runtime::enter().unwrap();
-    let engine = VideoEngine::new();
-    let ours = engine.graphics_device().unwrap().0;
-    let other = Arc::new(crate::d3d::Device::open(&adapters().unwrap()[0]).unwrap());
-    let manager = crate::mf::device_manager(&ours).unwrap();
-    let size = crate::geometry::Size::new(640, 360);
-    let fps = 30;
-    let mut converter =
-        Converter::new(Arc::clone(&ours), &manager, size, fps, Memory::Cpu).unwrap();
-    let mut uploader = Uploader::default();
-    let source = ramp(640, 360, 64, 0);
-    let expected = |row: usize, x: usize| source.data[row * source.stride as usize + x];
-
-    let on_card = |device: &Arc<crate::d3d::Device>| {
-        let planes = crate::d3d::Planes {
-            data: source.data.clone(),
-            stride: source.stride as usize,
-            size: crate::geometry::Size::new(640, source.rows),
-            nv12: true,
-        };
-        let mut texture = crate::d3d::PlaneTexture::new(device, &planes.desc()).unwrap();
-        texture.write(device, &planes).unwrap();
-        let picture = CardPicture {
-            texture: texture.texture.clone(),
-            slice: 0,
-            width: 640,
-            height: 360,
-            colors: Colors::default(),
-            keep: None,
-        };
-        FeedPicture::on_card(Timestamp(7), picture).unwrap()
-    };
-    let memory = FeedPicture::nv12(Timestamp(7), ramp(640, 360, 64, 0)).unwrap();
-    for (what, picture) in [
-        ("memory", memory),
-        ("another device", on_card(&other)),
-        ("our device", on_card(&ours)),
-    ] {
-        let feed = FrameFeed::new();
-        feed.push(picture);
-        let fed = feed.latest().unwrap();
-        let shown = uploader.show(&ours, &fed).unwrap();
-        assert_eq!((shown.size, shown.time), (size, Timestamp(7)));
-        let still = converter.convert(&shown, 0.0).unwrap().unwrap();
-        let sample = still.stamp(0, Duration::from_millis(33)).unwrap();
-        let data = unsafe {
-            let buffer = sample.ConvertToContiguousBuffer().unwrap();
-            let (mut start, mut length) = (std::ptr::null_mut(), 0);
-            buffer.Lock(&mut start, None, Some(&mut length)).unwrap();
-            let data = std::slice::from_raw_parts(start, length as usize).to_vec();
-            buffer.Unlock().unwrap();
-            data
-        };
-        let mut worst = 0;
-        for row in 0..540 {
-            // Chroma rows of the source begin after its two extra rows of brightness.
-            let from = if row < 360 { row } else { row + 2 };
-            for x in 0..640 {
-                let off = data[row * 640 + x].abs_diff(expected(from, x));
-                worst = worst.max(off);
-            }
-        }
-        println!("{what}: largest difference {worst}");
-        assert!(worst <= 2, "{what}: {worst}");
     }
 }
 

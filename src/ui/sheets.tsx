@@ -1,7 +1,7 @@
 /** Pages that slide over the panel: choosing a source, adding devices, pairing, and the code prompt. */
 import type { JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
-import { sameSource } from '../shared/model.ts'
+import { portalSource, sameSource } from '../shared/model.ts'
 import type { AuthPrompt, CaptureSource, SourceSpec } from '../shared/model.ts'
 import { effectiveSource, extendedDisplayNote, extendedDisplayWarning, specOf } from './logic.ts'
 import { CopyText, FirewallWarning, Icon, IconButton, Qr, Sheet, Switch, Thumb, useApp } from './parts.tsx'
@@ -13,6 +13,8 @@ export function SourceSheet({ onClose }: { onClose(): void }): JSX.Element {
   const chosen = effectiveSource(state)
   const displays = state.sources.filter(s => s.kind === 'display')
   const windows = state.sources.filter(s => s.kind === 'window')
+  // On Wayland the desktop's own dialog picks: there is no list to show.
+  const asks = displays.some(s => portalSource(s))
 
   const choose = async (source: SourceSpec): Promise<void> => {
     if ((await run({ type: 'source.select', source })).ok) onClose()
@@ -23,7 +25,7 @@ export function SourceSheet({ onClose }: { onClose(): void }): JSX.Element {
       <li key={s.sourceId}>
         <button type="button" class="tile" aria-pressed={selected} data-autofocus={selected || undefined} title={s.name} onClick={() => void choose(specOf(s))}>
           <Thumb source={s} />
-          <span class="tile-name">{s.name}</span>
+          <span class={portalSource(s) ? 'tile-name whole' : 'tile-name'}>{s.name}</span>
         </button>
       </li>
     )
@@ -55,14 +57,15 @@ export function SourceSheet({ onClose }: { onClose(): void }): JSX.Element {
         </li>
       </ul>
 
-      <h3>Screens</h3>
+      <h3>{asks ? 'Screens and windows' : 'Screens'}</h3>
+      {asks && <p class="muted">Your desktop asks which screen or window to share when sending starts.</p>}
       {displays.length > 0 ? <ul class="tiles">{displays.map(tile)}</ul> : <p class="muted">No screens were found.</p>}
-      <ExtendedDisplay />
+      {!displays.some(s => portalSource(s) === 'virtual') && <ExtendedDisplay />}
 
-      <h3>Windows</h3>
+      {!asks && <h3>Windows</h3>}
       {windows.length > 0
         ? <ul class="tiles">{windows.map(tile)}</ul>
-        : <p class="muted">No open windows. Minimised windows are not listed; restore the one you want, then update the list.</p>}
+        : !asks && <p class="muted">No open windows. Minimised windows are not listed; restore the one you want, then update the list.</p>}
     </Sheet>
   )
 }
@@ -82,7 +85,7 @@ export function ExtendedDisplay({ full }: { full?: boolean }): JSX.Element {
     setBusy(false)
   }
   const toggle = (on: boolean): void => {
-    const question = extendedDisplayWarning(state, on)
+    const question = extendedDisplayWarning(state, on, state.platform)
     if (question) setAsking({ on, question })
     else void act(on ? 'virtualDisplay.enable' : 'virtualDisplay.disable')
   }
@@ -103,7 +106,7 @@ export function ExtendedDisplay({ full }: { full?: boolean }): JSX.Element {
         </div>
       ) : v.controllable ? (
         <Switch checked={v.active} disabled={busy} label="Extra screen" onChange={toggle} />
-      ) : full || v.driverInstalled ? (
+      ) : state.platform === 'linux' && !full ? null : full || v.driverInstalled ? (
         <button type="button" class="button quiet" disabled={busy} onClick={() => void act('virtualDisplay.refresh')}>Check again</button>
       ) : (
         <button type="button" class="button quiet" onClick={() => void run({ type: 'app.openSettings', section: 'display' })}>Set up</button>
@@ -139,7 +142,7 @@ export function BrowserCard(): JSX.Element {
 }
 
 export function AddDeviceSheet({ onClose }: { onClose(): void }): JSX.Element {
-  const { run } = useApp()
+  const { state, run } = useApp()
   return (
     <Sheet title="Add a device" onClose={onClose}>
       <FirewallWarning />
@@ -147,13 +150,17 @@ export function AddDeviceSheet({ onClose }: { onClose(): void }): JSX.Element {
       <BrowserCard />
       <h3>By its address</h3>
       <AddByAddress onAdded={onClose} />
-      <h3>Wireless display (Miracast)</h3>
-      <div class="card">
-        <p>Windows connects to these screens by itself. Farscreen can open the Windows list for you.</p>
-        <button type="button" class="button" onClick={() => void run({ type: 'app.openSystemCast' })}>
-          <Icon name="wireless" size={18} /> Open the Windows list
-        </button>
-      </div>
+      {state.platform !== 'linux' && (
+        <>
+          <h3>Wireless display (Miracast)</h3>
+          <div class="card">
+            <p>Windows connects to these screens by itself. Farscreen can open the Windows list for you.</p>
+            <button type="button" class="button" onClick={() => void run({ type: 'app.openSystemCast' })}>
+              <Icon name="wireless" size={18} /> Open the Windows list
+            </button>
+          </div>
+        </>
+      )}
     </Sheet>
   )
 }

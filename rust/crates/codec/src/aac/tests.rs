@@ -1,10 +1,10 @@
 use super::*;
 use std::sync::Arc;
 
-const START: MediaTime = MediaTime(5_000_000_000);
+pub(super) const START: MediaTime = MediaTime(5_000_000_000);
 
 /// A short burst of noise at `at`, silence before and after.
-fn click(at: usize, pairs: usize) -> Vec<i16> {
+pub(super) fn click(at: usize, pairs: usize) -> Vec<i16> {
     let mut seed = 1u32;
     (0..pairs * 2)
         .map(|n| {
@@ -15,7 +15,7 @@ fn click(at: usize, pairs: usize) -> Vec<i16> {
         .collect()
 }
 
-fn blocks(sound: &[i16], pairs: usize, rate: u32) -> Vec<PcmBlock> {
+pub(super) fn blocks(sound: &[i16], pairs: usize, rate: u32) -> Vec<PcmBlock> {
     sound
         .chunks(pairs * 2)
         .enumerate()
@@ -28,7 +28,7 @@ fn blocks(sound: &[i16], pairs: usize, rate: u32) -> Vec<PcmBlock> {
         .collect()
 }
 
-fn encode(encoder: &mut AacEncoder, blocks: &[PcmBlock]) -> Vec<AacFrame> {
+pub(super) fn encode(encoder: &mut AacEncoder, blocks: &[PcmBlock]) -> Vec<AacFrame> {
     let mut frames: Vec<_> = (blocks.iter())
         .flat_map(|block| encoder.encode(block).unwrap())
         .collect();
@@ -62,21 +62,6 @@ fn makes_frames_at_every_rate() {
         }
     }
     assert!(AacEncoder::new(32_000, 128).is_err());
-}
-
-#[test]
-fn says_its_configuration_like_windows() {
-    use windows::Win32::Media::MediaFoundation::MF_MT_USER_DATA;
-    for (rate, wanted) in [(44_100, [0x12, 0x10]), (48_000, [0x11, 0x90])] {
-        let encoder = AacEncoder::new(rate, 128).unwrap();
-        assert_eq!(encoder.config(), wanted);
-        // After the 12 bytes of HEAACWAVEINFO.
-        let output = unsafe { encoder.transform.GetOutputCurrentType(0) }.unwrap();
-        let mut data = [0; 64];
-        let mut length = 0;
-        unsafe { output.GetBlob(&MF_MT_USER_DATA, &mut data, Some(&mut length)) }.unwrap();
-        assert_eq!(data[12..length as usize], wanted);
-    }
 }
 
 #[test]
@@ -199,22 +184,29 @@ fn sound_keeps_its_time() {
         let decoded: Vec<f32> = (run("ffmpeg", &raw).as_chunks::<4>().0.iter())
             .map(|b| f32::from_le_bytes(*b))
             .collect();
-        let reader = crate::FileReader::open(&path, crate::Wanted::ALL).unwrap();
-        let mut by_windows = Vec::new();
-        while let crate::Next::Ready(sound) = reader.sound(Duration::from_secs(5)).unwrap() {
-            by_windows.extend(sound.samples.chunks(2).map(|pair| pair[0]));
-        }
+        #[cfg(windows)]
+        let by_system = {
+            let reader = crate::FileReader::open(&path, crate::Wanted::ALL).unwrap();
+            let mut by_system = Vec::new();
+            while let crate::Next::Ready(sound) = reader.sound(Duration::from_secs(5)).unwrap() {
+                by_system.extend(sound.samples.chunks(2).map(|pair| pair[0]));
+            }
+            by_system
+        };
+        // Only ffmpeg reads files here.
+        #[cfg(target_os = "linux")]
+        let by_system: Vec<f32> = Vec::new();
         let onset = |sound: &[f32]| {
             let loudest = sound.iter().fold(0f32, |a, b| a.max(b.abs()));
             sound.iter().position(|s| s.abs() > loudest / 4.0)
         };
         println!(
-            "{rate} Hz: {} frames, click at {at}, ffmpeg hears it at {:?} of {}, Windows at {:?} of {}",
+            "{rate} Hz: {} frames, click at {at}, ffmpeg hears it at {:?} of {}, the system at {:?} of {}",
             frames.len(),
             onset(&decoded),
             decoded.len(),
-            onset(&by_windows),
-            by_windows.len()
+            onset(&by_system),
+            by_system.len()
         );
         let loudest = decoded.iter().fold(0f32, |a, b| a.max(b.abs()));
         let found = decoded
@@ -232,4 +224,30 @@ fn sound_keeps_its_time() {
         let more = decoded.len() as i64 - i64::from(rate) * 2;
         assert!((0..1024).contains(&more), "{more} samples more");
     }
+}
+
+/// Where a decoder hears a click, compared to where it was: the best match over all shifts.
+#[cfg(target_os = "linux")]
+pub(super) fn onset_error(encoder: &mut AacEncoder, rate: u32) -> i64 {
+    let folder = farscreen_core::testing::TempFolder::new();
+    let sound = click(24_000, 48_000);
+    let frames = encode(encoder, &blocks(&sound, 441, rate));
+    assert_eq!(frames[0].captured, START);
+    let path = folder.path().join("click.aac");
+    std::fs::write(&path, adts(&frames, rate)).unwrap();
+    let text = path.to_string_lossy();
+    let raw = ["-v", "error", "-i", &text, "-f", "f32le", "-"];
+    let decoded: Vec<f32> = (run("ffmpeg", &raw).as_chunks::<4>().0.iter())
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let match_at = |shift: i64| -> f32 {
+        let pairs = (24_000..24_400i64).map(|n| {
+            let heard = decoded[(n + shift) as usize * 2];
+            heard * f32::from(sound[n as usize * 2])
+        });
+        pairs.sum()
+    };
+    (-3000..3000)
+        .max_by(|a, b| match_at(*a).total_cmp(&match_at(*b)))
+        .unwrap()
 }

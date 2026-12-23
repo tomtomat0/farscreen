@@ -2,6 +2,8 @@
 //! to the installer. No installer is ever started: launchers here record, or run a copy of this
 //! test program with `--list`.
 
+#![cfg(windows)]
+
 mod support;
 
 use aws_lc_rs::digest::{SHA512, digest};

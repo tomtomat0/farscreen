@@ -7,7 +7,8 @@
 //! itself only opens for the Windows account that made it, hence the ignored test.
 //!
 //! The tests that start Electron are ignored without it: run them with
-//! `cargo test -p farscreen-store -- --ignored` after `npm install`.
+//! `cargo test -p farscreen-store -- --ignored` after `npm install`. They are for Windows: on
+//! Linux Electron keeps its key in the desktop's keyring, and no Electron version was released.
 
 mod common;
 
@@ -15,13 +16,19 @@ use common::{open_with, read_json};
 use farscreen_core::testing::TempFolder;
 use farscreen_core::{PinnedReceiver, Store, StoredCredential};
 use farscreen_model::{QualityPreset, ReceiverFamily, Theme};
-use farscreen_store::{JsonStore, LockFile, OsCrypt};
-use serde_json::{Value, json};
+use farscreen_store::OsCrypt;
+#[cfg(windows)]
+use farscreen_store::{JsonStore, LockFile};
+#[cfg(windows)]
+use serde_json::Value;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+#[cfg(windows)]
 use std::time::Duration;
 
 fn fixture(name: &str) -> PathBuf {
@@ -152,6 +159,7 @@ async fn secrets_sealed_here_open_with_the_key_of_electron() {
     );
 }
 
+#[cfg(windows)]
 #[tokio::test(flavor = "local")]
 #[ignore = "needs the Windows account that made the fixture"]
 async fn the_local_state_of_electron_45_gives_its_key() {
@@ -162,11 +170,13 @@ async fn the_local_state_of_electron_45_gives_its_key() {
 
 // ---- with Electron itself ------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
 /// Runs the helper script in Electron with its own data folder and returns its one JSON line.
+#[cfg(windows)]
 fn electron(data_dir: &Path, args: &[&str]) -> Value {
     let exe = repo().join("node_modules/electron/dist/electron.exe");
     assert!(exe.exists(), "run npm install first: {}", exe.display());
@@ -189,6 +199,7 @@ fn electron(data_dir: &Path, args: &[&str]) -> Value {
     answer
 }
 
+#[cfg(windows)]
 async fn write_for_electron(data_dir: &Path) {
     let store = JsonStore::open(data_dir, "Desk");
     store.set_credential("rust:1", Some(password("sealed by rust")));
@@ -196,6 +207,7 @@ async fn write_for_electron(data_dir: &Path) {
     store.flush().await.unwrap();
 }
 
+#[cfg(windows)]
 #[tokio::test(flavor = "local")]
 #[ignore = "needs Electron 45 from node_modules"]
 async fn electron_45_reads_what_was_written_here_with_its_own_local_state() {
@@ -217,6 +229,7 @@ async fn electron_45_reads_what_was_written_here_with_its_own_local_state() {
     assert_eq!(read["pinned"][0]["receivers"][0]["id"], "dlna:uuid-1");
 }
 
+#[cfg(windows)]
 #[tokio::test(flavor = "local")]
 #[ignore = "needs Electron 45 from node_modules"]
 async fn electron_45_reads_what_was_written_here_with_a_local_state_made_here() {
@@ -234,6 +247,7 @@ async fn electron_45_reads_what_was_written_here_with_a_local_state_made_here() 
     );
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "needs Electron 45 from node_modules"]
 fn electron_45_does_not_start_while_the_lock_file_is_held() {
@@ -245,6 +259,7 @@ fn electron_45_does_not_start_while_the_lock_file_is_held() {
     assert_eq!(electron(temp.path(), &["--mode=lock"])["lock"], true);
 }
 
+#[cfg(windows)]
 #[test]
 #[ignore = "needs Electron 45 from node_modules"]
 fn the_lock_file_is_refused_while_electron_45_runs() {

@@ -5,11 +5,12 @@ import { join } from 'node:path'
 import { emptyAppState } from '../../src/main/core/state-hub.ts'
 import { capabilities } from '../../src/main/core/types.ts'
 import { isValidShortcut } from '../../src/main/shell/settings.ts'
-import { DEFAULT_SETTINGS } from '../../src/shared/model.ts'
-import type { AppState, MediaItem, PlaybackStatus, Receiver, Session } from '../../src/shared/model.ts'
+import { DEFAULT_SETTINGS, portalSource } from '../../src/shared/model.ts'
+import type { AppState, CaptureSource, MediaItem, PlaybackStatus, Receiver, Session } from '../../src/shared/model.ts'
 import {
-  acceleratorFrom, addressParts, bluetoothNote, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, fitFor, formatSize,
-  formatTime, groupReceivers, playOnDrop, positionAt, shortcutLabel, showReachable, sourcePhrase, specOf, targetPhrase,
+  acceleratorFrom, addressParts, bluetoothNote, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, firewallCommands,
+  fitFor, formatSize, formatTime, groupReceivers, linuxUpdateHelp, playOnDrop, portalNote, positionAt, releasePage, shortcutLabel, showReachable, sourcePhrase, specOf,
+  targetPhrase,
 } from '../../src/ui/logic.ts'
 import { specOf as remoteSpecOf } from '../../src/web/remote/logic.ts'
 
@@ -191,4 +192,73 @@ test('reachability is not claimed while the server is not running', () => {
   assert.equal(showReachable({ port: 0, firewallBlocked: false }), false)
   assert.equal(showReachable({ port: 4747, firewallBlocked: true }), false)
   assert.equal(showReachable({ port: 4747, firewallBlocked: false }), true)
+})
+
+test('Linux: what the pages say about the system is true there, and Windows keeps its own words', () => {
+  assert.equal(shortcutLabel('Super+Alt+K'), 'Windows + Alt + K')
+  assert.equal(shortcutLabel('Super+Alt+K', 'win32'), 'Windows + Alt + K')
+  assert.equal(shortcutLabel('Super+Alt+K', 'linux'), 'Super + Alt + K')
+  const tv = receiver('tv', { name: 'Living room' })
+  const screen = { receivers: [tv], sessions: [session('tv', { source: { kind: 'display', sourceId: 'screen:1:0' } })] }
+  assert.match(extendedDisplayWarning(screen, true)!, /^Windows adds a screen/)
+  for (const on of [true, false]) assert.doesNotMatch(extendedDisplayWarning(screen, on, 'linux')!, /Windows/)
+  const none = { driverInstalled: false, controllable: false, active: false }
+  for (const full of [true, false]) {
+    for (const v of [none, { ...none, active: true }]) assert.doesNotMatch(extendedDisplayNote(v, 'linux', full), /Windows|driver/)
+    assert.equal(extendedDisplayNote({ ...none, hint: 'An extra screen needs Wayland.' }, 'linux', full), 'An extra screen needs Wayland.')
+  }
+})
+
+test('texts that name Windows are only shown where the platform was asked first', () => {
+  const lines = ['parts.tsx', 'settings.tsx', 'sheets.tsx', 'panel.tsx', 'media.tsx'].flatMap(f => {
+    const text = readFileSync(join(root, 'src/ui', f), 'utf8')
+    return [...text.matchAll(/^.*Windows.*$/gm)].map(m => ({ f, line: m[0].trim(), before: text.slice(0, m.index) }))
+  })
+  // "Windows" as a heading means windows; every other place is behind a question about the platform.
+  const named = lines.filter(l => !l.line.includes('<h3>Windows</h3>'))
+  assert.ok(named.length >= 4)
+  for (const { f, line, before } of named) {
+    const block = before.slice(before.lastIndexOf('\nexport function ')) + line
+    assert.match(block, /linux/, `${f}: ${line}`)
+  }
+})
+
+test('Linux: the firewall commands open the port in use, and only a real port', () => {
+  assert.deepEqual(firewallCommands(4751).map(c => c.command), [
+    'sudo ufw allow 4751/tcp', 'sudo firewall-cmd --permanent --add-port=4751/tcp && sudo firewall-cmd --reload',
+  ])
+  for (const port of [0, -1, 65536, 4747.5, NaN]) assert.deepEqual(firewallCommands(port), [])
+})
+
+test('Linux: an update is announced, never said to install itself', () => {
+  for (const status of ['unavailable', 'idle', 'checking', 'downloading', 'ready', 'error'] as const) {
+    assert.doesNotMatch(linuxUpdateHelp({ status, version: '0.3.0' }, true), /[Dd]ownloading|when you quit|Restart|installer/)
+  }
+  assert.match(linuxUpdateHelp({ status: 'ready', version: '0.3.0' }, false), /^Farscreen 0\.3\.0 is available/)
+  assert.match(linuxUpdateHelp({ status: 'idle', checkedAt: 1e12 }, false), /up to date/)
+  assert.equal(linuxUpdateHelp({ status: 'error', error: 'No connection.' }, false), 'No connection.')
+  assert.equal(releasePage('0.3.0-alpha.1'), 'https://github.com/tomtomat0/farscreen/releases/tag/v0.3.0-alpha.1')
+  for (const odd of [undefined, '', '../../evil', '1.2.3/../x', '1.2.3?x']) assert.equal(releasePage(odd), 'https://github.com/tomtomat0/farscreen/releases')
+})
+
+test('Wayland: sources that the desktop picks are described by what will happen', () => {
+  const portal = (id: string, extra: Partial<CaptureSource> = {}): CaptureSource => ({ kind: 'display', sourceId: `screen:${id}`, name: id, thumbVersion: 0, ...extra })
+  const state = { ...emptyAppState(), sources: [portal('portal')] }
+  const chosen = effectiveSource(state)
+  assert.deepEqual(chosen, { kind: 'display', sourceId: 'screen:portal' })
+  assert.equal(portalSource(chosen), 'chosen')
+  assert.equal(portalSource({ kind: 'display', sourceId: 'screen:0:0' }), null)
+  assert.equal(portalSource({ kind: 'window', sourceId: 'screen:portal' }), null)
+  assert.equal(sourcePhrase(chosen, state), 'a screen or window')
+  assert.match(portalNote(chosen, state)!, /asks which one when sending starts/)
+  // Something was chosen before: that is when the second entry appears.
+  state.sources = [portal('portal'), portal('portal-new'), portal('portal-virtual', { virtual: true })]
+  assert.equal(portalNote(chosen, state), 'The one you chose last time')
+  assert.match(portalNote({ kind: 'display', sourceId: 'screen:portal-new' }, state)!, /asks which one/)
+  assert.match(portalNote({ kind: 'display', sourceId: 'screen:portal-virtual' }, state)!, /exists only on the device/)
+  assert.equal(portalNote({ kind: 'display', sourceId: 'screen:0:0' }, state), null)
+  const connecting = session('tv', { state: 'connecting', source: chosen! })
+  assert.match(describeSession(connecting), /desktop may ask/)
+  assert.equal(describeSession(session('tv', { state: 'connecting' })), 'Connecting…')
+  assert.match(portalNote(chosen, { ...state, sessions: [{ ...connecting, state: 'active' }] })!, /What you chose/)
 })

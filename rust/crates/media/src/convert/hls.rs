@@ -34,8 +34,39 @@ const POLL: Duration = Duration::from_millis(200);
 const PLAYLIST: &str = "index.m3u8";
 
 /// Parent of every conversion folder; each running Farscreen owns `<pid>-<random>` folders.
+#[cfg(windows)]
 pub(crate) fn convert_root() -> PathBuf {
     std::env::temp_dir().join("farscreen-convert")
+}
+
+/// Parent of every conversion folder; each running Farscreen owns `<pid>-<random>` folders. In
+/// the user's cache: `/tmp` belongs to all users and is often in memory, too small for a film.
+#[cfg(target_os = "linux")]
+pub(crate) fn convert_root() -> PathBuf {
+    root_in(&|key| std::env::var_os(key))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn root_in(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    let cache = env("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| Some(PathBuf::from(env("HOME")?).join(".cache")));
+    // ffmpeg takes text, and reads a % in the names of segments as a place for their number.
+    let usable = |p: &PathBuf| p.is_absolute() && p.to_str().is_some_and(|t| !t.contains('%'));
+    cache.filter(usable).map_or_else(
+        || std::env::temp_dir().join("farscreen-convert"),
+        |cache| cache.join("farscreen").join("convert"),
+    )
+}
+
+/// Makes a conversion folder, on Linux one that only its owner can look into.
+fn make_folder(dir: &Path) -> io::Result<()> {
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.create(dir)
 }
 
 /// The process id of a folder this code made, `<pid>-<random>`.
@@ -74,17 +105,7 @@ pub(crate) fn clean_stale_conversions(root: &Path, alive: &dyn Fn(u32) -> bool) 
 }
 
 /// Whether a process runs, for [`clean_stale_conversions`].
-pub(crate) fn process_alive(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        crate::tools::job::process_alive(pid)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        true
-    }
-}
+pub(crate) use crate::tools::job::process_alive;
 
 /// The kind of segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +122,13 @@ pub(crate) fn hls_output_args(folder: &Path, segments: Segments) -> Vec<String> 
     };
     // Forward slashes: the hls muxer finds the folder of the playlist (for init.mp4) only by '/'.
     // With backslashes it wrote init.mp4 into the working directory (ffmpeg 9.1).
-    let dir = folder.to_string_lossy().replace('\\', "/");
+    // On Linux a backslash is a part of a name.
+    let dir = folder.to_string_lossy();
+    let dir = if cfg!(windows) {
+        dir.replace('\\', "/")
+    } else {
+        dir.into_owned()
+    };
     let dir = dir.trim_end_matches('/');
     let mut args: Vec<String> = ["-f", "hls", "-hls_time"].map(str::to_owned).into();
     args.push(SEGMENT_SEC.to_string());
@@ -178,7 +205,7 @@ impl HlsConversion {
     pub(crate) fn new(prefix: &str, options: HlsOptions) -> io::Result<Self> {
         let name = format!("{}-{}", std::process::id(), ids::random_id(9));
         let dir = options.root.join(name);
-        std::fs::create_dir_all(&dir)?;
+        make_folder(&dir)?;
         let http = options.http.clone();
         let inner = Rc::new(HlsInner {
             options,

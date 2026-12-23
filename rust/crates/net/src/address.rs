@@ -5,10 +5,24 @@ use farscreen_core::LanAddress;
 use std::cmp::Reverse;
 use std::net::{IpAddr, Ipv4Addr};
 
+/// What an adapter is, where the system says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Kind {
+    /// Not known, always so on Windows: the name and the hardware address decide.
+    #[default]
+    Unknown,
+    /// Ethernet, or a bridge or VLAN on top of it.
+    Wired,
+    /// Wi-Fi.
+    Wireless,
+    /// Made by software: containers, virtual machines, VPNs and tunnels.
+    Virtual,
+}
+
 /// One IPv4 address of one adapter, as the system reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Interface {
-    /// Name of the adapter as Windows shows it, for example `Wi-Fi`.
+    /// Name of the adapter as the system shows it, for example `Wi-Fi` or `wlp2s0`.
     pub name: String,
     /// The IPv4 address.
     pub address: Ipv4Addr,
@@ -18,6 +32,8 @@ pub struct Interface {
     pub mac: Vec<u8>,
     /// The loopback adapter.
     pub internal: bool,
+    /// What the adapter is.
+    pub kind: Kind,
 }
 
 /// Hardware prefixes of VMware, VirtualBox, Hyper-V, Docker and Parallels.
@@ -128,6 +144,43 @@ fn virtual_name(name: &str) -> bool {
         || starts_a_word(&name, "tun")
 }
 
+/// Names that Linux and its programs give to virtual adapters, besides those above. Only asked on
+/// Linux and only where sysfs did not tell the kind, so nothing changes on Windows.
+fn linux_virtual_name(name: &str) -> bool {
+    const PREFIXES: [&str; 19] = [
+        "wg", "tun", "tap", "ppp", "ipsec", "cscotun", "nordtun", "vnet", "vboxnet", "lxcbr",
+        "lxdbr", "incusbr", "waydroid", "podman", "cni", "cali", "flannel", "dummy", "ifb",
+    ];
+    // ZeroTier: `zt` and eight characters of base32, or a number.
+    let zerotier = name.strip_prefix("zt").is_some_and(|rest| {
+        let base32 = |c: u8| matches!(c, b'a'..=b'z' | b'2'..=b'7');
+        (rest.len() == 8 && rest.bytes().all(base32))
+            || (!rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()))
+    });
+    zerotier || PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Names of Wi-Fi adapters on Linux, for example `wlp2s0` and `wlx00c0ca123456`; Ethernet ones
+/// (`eno1`, `enp3s0`) are in [`physical_name`]. Asked like [`linux_virtual_name`].
+fn linux_physical_name(name: &str) -> bool {
+    name.starts_with("wl")
+}
+
+/// Whether the adapter is virtual and whether it is known to be real.
+fn classify(e: &Interface) -> (bool, bool) {
+    const LINUX: bool = cfg!(target_os = "linux");
+    match e.kind {
+        Kind::Wired | Kind::Wireless => (false, true),
+        Kind::Virtual => (true, false),
+        Kind::Unknown => (
+            virtual_name(&e.name)
+                || (LINUX && linux_virtual_name(&e.name))
+                || VIRTUAL_OUI.iter().any(|p| e.mac.starts_with(p)),
+            physical_name(&e.name) || (LINUX && linux_physical_name(&e.name)),
+        ),
+    }
+}
+
 /// Names of real Wi-Fi and Ethernet adapters (`^(wi-?fi|wlan|ethernet|en\w*\d|eth\d)`).
 fn physical_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -160,8 +213,8 @@ pub fn rank(interfaces: &[Interface], default_route: Option<Ipv4Addr>) -> Vec<La
             continue; // self-assigned: no DHCP on that link
         }
         let overlay = in_net(e.address, [100, 64, 0, 0], 10) || e.prefix >= 32;
-        let is_virtual =
-            overlay || virtual_name(&e.name) || VIRTUAL_OUI.iter().any(|p| e.mac.starts_with(p));
+        let (software, physical) = classify(e);
+        let is_virtual = overlay || software;
         let mut score = if is_virtual { -100 } else { 0 };
         if in_net(e.address, [10, 0, 0, 0], 8)
             || in_net(e.address, [172, 16, 0, 0], 12)
@@ -169,7 +222,7 @@ pub fn rank(interfaces: &[Interface], default_route: Option<Ipv4Addr>) -> Vec<La
         {
             score += 20;
         }
-        if physical_name(&e.name) {
+        if physical {
             score += 10;
         }
         if Some(e.address) == default_route {
@@ -258,6 +311,84 @@ mod tests {
         for name in ["Tailscale", "eth", "enx", "en-0", "LAN-Verbindung"] {
             assert!(!physical_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn linux_names() {
+        let is_virtual = |n: &str| virtual_name(n) || linux_virtual_name(n);
+        let is_physical = |n: &str| physical_name(n) || linux_physical_name(n);
+        for name in [
+            "docker0",
+            "br-0a1b2c3d4e5f",
+            "veth12ab34c",
+            "virbr0",
+            "vnet3",
+            "vmnet8",
+            "vboxnet0",
+            "tun0",
+            "tap0",
+            "wg0",
+            "wg-home",
+            "tailscale0",
+            "ztabcdef23",
+            "zt0",
+            "podman0",
+            "lxdbr0",
+            "ppp0",
+            "proton0",
+        ] {
+            assert!(is_virtual(name) && !is_physical(name), "{name}");
+        }
+        for name in [
+            "eno1",
+            "enp3s0",
+            "ens33",
+            "enx00e04c680001",
+            "eth0",
+            "wlan0",
+            "wlp2s0",
+            "wlo1",
+            "wlx00c0ca123456",
+        ] {
+            assert!(is_physical(name) && !is_virtual(name), "{name}");
+        }
+        for name in ["br0", "bond0", "wwan0", "zte", "zt", "usb0"] {
+            assert!(!is_virtual(name) && !is_physical(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_known_kind_wins_over_the_name() {
+        let interface = |name: &str, address: &str, kind| Interface {
+            name: name.into(),
+            address: address.parse().expect("an address"),
+            prefix: 24,
+            mac: vec![0x00, 0x0c, 0x29, 1, 2, 3],
+            internal: false,
+            kind,
+        };
+        let list = rank(
+            &[
+                interface("lan-of-vms", "192.168.40.1", Kind::Virtual),
+                interface("eth0", "192.168.50.1", Kind::Unknown),
+                interface("br-lan", "192.168.1.5", Kind::Wired),
+                interface("radio", "192.168.1.6", Kind::Wireless),
+            ],
+            None,
+        );
+        let shown: Vec<_> = list
+            .iter()
+            .map(|a| (a.interface.as_str(), a.is_virtual))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("br-lan", false),
+                ("radio", false),
+                ("eth0", true), // the hardware address of a virtual machine
+                ("lan-of-vms", true),
+            ]
+        );
     }
 
     #[test]

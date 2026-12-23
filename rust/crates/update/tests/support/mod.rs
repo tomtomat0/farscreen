@@ -1,4 +1,4 @@
-//! A release server on 127.0.0.1 that plays GitHub: the feed, `latest.yml` and installers, with
+//! A release server on 127.0.0.1 that plays GitHub: the feed, the manifest and installers, with
 //! redirects like GitHub's downloads. Routes can be added after it started, because the feed
 //! must name the server's own port.
 
@@ -8,8 +8,14 @@ use aws_lc_rs::digest::{SHA512, digest};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use farscreen_net::Client;
+use farscreen_update::manifest::MANIFEST;
+use farscreen_update::{FeedOptions, GitHub, Release};
+use semver::Version;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 use std::rc::Rc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -96,13 +102,18 @@ impl Server {
         self.route(&format!("{PATH}.atom"), Route::File(body));
     }
 
-    /// `latest.yml` and the installer of `tag`, as electron-builder writes them.
+    /// The manifest and the installer of `tag`, as electron-builder writes them; on Linux the
+    /// `.deb`.
     pub fn publish(&self, tag: &str, installer: &[u8]) -> String {
         let version = tag.trim_start_matches('v');
-        let file = format!("Farscreen-Setup-{version}.exe");
+        let file = if cfg!(target_os = "linux") {
+            format!("farscreen_{version}_amd64.deb")
+        } else {
+            format!("Farscreen-Setup-{version}.exe")
+        };
         let yml = latest_yml(version, &file, installer, installer.len() as u64);
         self.route(
-            &format!("{PATH}/download/{tag}/latest.yml"),
+            &format!("{PATH}/download/{tag}/{MANIFEST}"),
             Route::File(yml.into()),
         );
         let body = Bytes::copy_from_slice(installer);
@@ -167,4 +178,66 @@ fn status_line(code: u16) -> &'static str {
         403 => "403 Forbidden",
         _ => "404 Not Found",
     }
+}
+
+/// Reads the feed at `releases` over plain http.
+#[cfg_attr(
+    target_os = "linux",
+    allow(clippy::needless_update, reason = "Windows has more fields")
+)]
+pub fn plain_http(releases: String) -> FeedOptions {
+    FeedOptions {
+        releases,
+        https_only: false,
+        ..FeedOptions::default()
+    }
+}
+
+pub fn github(server: &Server, pending: &Path) -> GitHub {
+    let options = plain_http(server.releases());
+    GitHub::new(Client::new("Farscreen-test"), options, pending.to_owned())
+}
+
+pub fn v(text: &str) -> Version {
+    Version::parse(text).expect("a version")
+}
+
+pub fn files_in(folder: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let names = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned());
+    let mut names: Vec<_> = names.collect();
+    names.sort();
+    names
+}
+
+/// A feed of the given tags on this server, newest first.
+pub fn feed_of(server: &Server, tags: &[&str]) {
+    let entries: String = tags
+        .iter()
+        .map(|tag| {
+            format!(
+                "<entry><link rel=\"alternate\" href=\"{}/tag/{tag}\"/></entry>",
+                server.releases()
+            )
+        })
+        .collect();
+    server.feed_text(&format!("<feed>{entries}</feed>"));
+}
+
+pub const INSTALLER: &[u8] = b"MZ pretend this is an NSIS installer of Farscreen";
+
+pub async fn found(server: &Server, pending: &Path, own: &str) -> Release {
+    let found = github(server, pending).find(&v(own)).await;
+    found.expect("the walk works").expect("an update")
+}
+
+/// Real time: these wait on sockets. A regression fails here instead of hanging for hours.
+pub async fn within_10s<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), work)
+        .await
+        .expect("gave up in time")
 }

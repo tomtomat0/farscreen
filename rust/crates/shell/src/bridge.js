@@ -60,7 +60,7 @@
   window.addEventListener(
     'drop',
     event => {
-      const files = [...(event.dataTransfer?.files ?? [])]
+      const files = host.droppedFiles?.(event) ?? [...(event.dataTransfer?.files ?? [])]
       if (!event.isTrusted || files.length === 0) return
       event.preventDefault()
       event.stopImmediatePropagation()

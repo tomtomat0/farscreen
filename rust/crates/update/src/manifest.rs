@@ -19,7 +19,20 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use semver::Version;
 
+/// The file of a release that names what it has for this system.
+#[cfg(windows)]
+pub const MANIFEST: &str = "latest.yml";
+/// The file of a release that names what it has for this system. `scripts/release-linux.mjs`
+/// writes it in the form of `latest.yml`, with one entry of `files` for each package.
+#[cfg(target_os = "linux")]
+pub const MANIFEST: &str = "latest-linux.yml";
+
+/// How the names of our packages end.
+#[cfg(target_os = "linux")]
+const PACKAGES: [&str; 3] = [".deb", ".rpm", ".tar.gz"];
+
 /// Largest installer we download. Today's is about 100 MB.
+#[cfg(windows)]
 pub const MAX_INSTALLER: u64 = 1024 * 1024 * 1024;
 
 /// One file of `files`.
@@ -33,7 +46,7 @@ pub struct ManifestFile {
     pub size: u64,
 }
 
-/// What `latest.yml` says.
+/// What [`MANIFEST`] says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     /// Of the release.
@@ -42,25 +55,34 @@ pub struct Manifest {
     pub files: Vec<ManifestFile>,
 }
 
-/// Why a `latest.yml` is not usable.
+/// Why a [`MANIFEST`] is not usable.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ManifestError {
     /// `version` is missing or no semver.
-    #[error("latest.yml has no usable version")]
+    #[error("{} has no usable version", MANIFEST)]
     Version,
-    /// No `.exe` in `files` with all three fields.
-    #[error("latest.yml lists no installer with a name, SHA-512 and size")]
+    /// No `.exe` in `files` with all three fields; on Linux no `.deb`, `.rpm` or `.tar.gz`.
+    #[cfg_attr(
+        windows,
+        error("{} lists no installer with a name, SHA-512 and size", MANIFEST)
+    )]
+    #[cfg_attr(
+        target_os = "linux",
+        error("{} lists no package with a name, SHA-512 and size", MANIFEST)
+    )]
     NoInstaller,
     /// A path, a URL or odd characters instead of a file name.
+    #[cfg(windows)]
     #[error("the installer name {0:?} is not a plain file name")]
     BadName(String),
     /// A size no installer of ours comes near; it would be written to disk before the hash.
+    #[cfg(windows)]
     #[error("latest.yml gives the installer {0} bytes")]
     TooLarge(u64),
 }
 
 impl Manifest {
-    /// Reads the text of a `latest.yml`. Entries of `files` without a usable hash or size are
+    /// Reads the text of a [`MANIFEST`]. Entries of `files` without a usable hash or size are
     /// left out.
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
         let mut version = None;
@@ -109,6 +131,7 @@ impl Manifest {
 
     /// The installer: the first `.exe` of `files`, with its name and size checked and spaces
     /// turned into `-` as electron-updater does for the download.
+    #[cfg(windows)]
     pub fn installer(&self) -> Result<ManifestFile, ManifestError> {
         let file = self
             .files
@@ -126,6 +149,20 @@ impl Manifest {
             url: name,
             ..file.clone()
         })
+    }
+
+    /// Whether the release has at least one package for Linux. Which one this copy came from is
+    /// not known; the release page offers them all.
+    #[cfg(target_os = "linux")]
+    pub fn check_packages(&self) -> Result<(), ManifestError> {
+        let package = |file: &ManifestFile| {
+            plain_file_name(&file.url) && PACKAGES.iter().any(|end| file.url.ends_with(end))
+        };
+        if self.files.iter().any(package) {
+            Ok(())
+        } else {
+            Err(ManifestError::NoInstaller)
+        }
     }
 }
 
@@ -205,12 +242,47 @@ mod tests {
         );
         let manifest = Manifest::parse(&text).expect("usable");
         assert_eq!(manifest.version.to_string(), "0.2.0-alpha.1");
+        #[cfg(windows)]
         let installer = manifest.installer().expect("an installer");
+        #[cfg(target_os = "linux")]
+        let installer = &manifest.files[0];
         assert_eq!(installer.url, "Farscreen-Setup-0.2.0-alpha.1.exe");
         assert_eq!(installer.sha512, vec![7; 64]);
         assert_eq!(installer.size, 104_857_600);
     }
 
+    /// As `scripts/release-linux.mjs` writes it, in one form or the other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_package_for_linux_is_enough() {
+        let text = |file: &str| {
+            let hash = hash(3);
+            format!("version: 0.2.0\nfiles:\n  - url: {file}\n    sha512: {hash}\n    size: 9\n")
+        };
+        for file in [
+            "farscreen_0.2.0_amd64.deb",
+            "farscreen-0.2.0-1.x86_64.rpm",
+            "farscreen-0.2.0-linux-x86_64.tar.gz",
+        ] {
+            let manifest = Manifest::parse(&text(file)).expect("readable");
+            assert_eq!(manifest.check_packages(), Ok(()), "{file}");
+        }
+        for file in [
+            "Farscreen-Setup-0.2.0.exe",
+            "farscreen_0.2.0_amd64.deb.asc",
+            "https://evil.example/farscreen_0.2.0_amd64.deb",
+        ] {
+            let manifest = Manifest::parse(&text(file)).expect("readable");
+            let refused = Err(ManifestError::NoInstaller);
+            assert_eq!(manifest.check_packages(), refused, "{file}");
+        }
+        assert_eq!(
+            ManifestError::NoInstaller.to_string(),
+            "latest-linux.yml lists no package with a name, SHA-512 and size"
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn the_installer_is_the_first_exe_and_spaces_become_dashes() {
         let text = format!(
@@ -237,11 +309,13 @@ mod tests {
         let old = format!("version: 1.0.0\npath: a.exe\nsha512: {}\n", hash(1));
         for text in [no_size.as_str(), short_hash, old.as_str()] {
             let manifest = Manifest::parse(text).expect("readable");
+            #[cfg(windows)]
             assert_eq!(
                 manifest.installer(),
                 Err(ManifestError::NoInstaller),
                 "{text}"
             );
+            assert!(manifest.files.is_empty(), "{text}");
         }
         assert_eq!(Manifest::parse("files:\n"), Err(ManifestError::Version));
         assert_eq!(
@@ -250,6 +324,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn an_installer_name_with_a_path_or_host_is_refused() {
         for name in [
@@ -273,6 +348,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn an_installer_above_the_ceiling_is_refused() {
         let text = |size: u64| {

@@ -1,0 +1,857 @@
+//! The talk with a portal that this file plays, on a bus of its own. No dialog is seen anywhere.
+//! What needs pictures also needs PipeWire with a session manager, and runs on request:
+//! cargo test -p farscreen-video portal -- --ignored --test-threads 1
+
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+
+use ashpd::zbus::message::Type;
+use ashpd::zbus::zvariant::{Fd, ObjectPath, OwnedValue};
+use ashpd::zbus::{Connection, Message, MessageStream, connection};
+use crossbeam_channel::{Receiver, Sender};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+use parking_lot::MutexGuard;
+
+use super::*;
+use crate::capture::{Capture, CaptureTarget};
+use crate::device::{Device, adapter_of};
+use crate::portal::{PORTAL_PATH, has_last, offer};
+use crate::{
+    EncoderChoice, Pacing, Pipeline, PipelineSpec, Profile, RateControl, VideoEngine, VideoEvent,
+    VideoParams,
+};
+
+/// There is one portal and one set of sessions in a process.
+static TURN: Mutex<()> = Mutex::new(());
+
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const SESSION: &str = "org.freedesktop.portal.Session";
+
+/// Knows no services, so that the portal of this computer is never started.
+const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>ADDRESS</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
+#[derive(Clone, Default)]
+enum Answer {
+    /// The dialog stays open.
+    #[default]
+    None,
+    /// 1 is the user's refusal, 2 is anything else.
+    No(u32),
+    /// The node, and the token for the next time.
+    Yes(u32, &'static str),
+}
+
+#[derive(Default)]
+struct Manners {
+    answer: Answer,
+    /// Before it says what it offers.
+    delay: Duration,
+    /// How often it cannot begin a session.
+    crashed: u32,
+    /// The token that it does not understand.
+    bad_token: Option<&'static str>,
+    /// Where PipeWire is, if anywhere.
+    pipewire: Option<PathBuf>,
+}
+
+struct Desktop {
+    manners: Arc<Mutex<Manners>>,
+    heard: Receiver<String>,
+    bus: Connection,
+    runtime: Option<tokio::runtime::Runtime>,
+    children: Vec<Child>,
+    folder: PathBuf,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Desktop {
+    fn new() -> Self {
+        let turn = TURN.lock();
+        let folder = std::env::temp_dir().join(format!("farscreen-desktop-{}", next_id()));
+        let folder = folder.with_extension(std::process::id().to_string());
+        std::fs::create_dir_all(&folder).unwrap();
+        let address = format!("unix:path={}/bus", folder.display());
+        let config = folder.join("bus.conf");
+        std::fs::write(&config, BUS_CONFIG.replace("ADDRESS", &address)).unwrap();
+        let mut daemon = Command::new("dbus-daemon")
+            .args([
+                "--nofork",
+                "--nosyslog",
+                "--print-address=1",
+                "--config-file",
+            ])
+            .arg(&config)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("dbus-daemon is installed (package dbus)");
+        let mut line = String::new();
+        let mut out = BufReader::new(daemon.stdout.take().unwrap());
+        out.read_line(&mut line).unwrap();
+        crate::portal::tests::begin_with(Some(address.clone()));
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let manners = Arc::new(Mutex::new(Manners::default()));
+        let (tell, heard) = crossbeam_channel::unbounded();
+        let bus = runtime.block_on(async {
+            let bus = connection::Builder::address(address.as_str()).unwrap();
+            bus.name(PORTAL).unwrap().build().await.unwrap()
+        });
+        runtime.spawn(play(bus.clone(), Arc::clone(&manners), tell));
+        Self {
+            manners,
+            heard,
+            bus,
+            runtime: Some(runtime),
+            children: vec![daemon],
+            folder,
+            _turn: turn,
+        }
+    }
+
+    fn answers(&self, answer: Answer) {
+        self.manners.lock().answer = answer;
+    }
+
+    /// Waits for what the portal is told next.
+    fn hears(&self, what: &str) {
+        let heard = self.heard.recv_timeout(Duration::from_secs(5));
+        assert_eq!(heard.as_deref(), Ok(what));
+    }
+
+    /// Waits for the end of a session that is given up somewhere between the answer and the first
+    /// picture. Until the connection to PipeWire is there, the request is closed as well.
+    fn hears_the_end(&self) {
+        let heard = self.heard.recv_timeout(Duration::from_secs(5));
+        if heard.as_deref() != Ok("request closed") {
+            assert_eq!(heard.as_deref(), Ok("session closed"));
+            return;
+        }
+        self.hears("session closed");
+    }
+
+    fn hears_nothing(&self, ms: u64) {
+        let heard = self.heard.recv_timeout(Duration::from_millis(ms));
+        assert!(heard.is_err(), "{heard:?}");
+    }
+
+    /// A program that lives as long as this desktop.
+    fn run(&mut self, program: &str) {
+        let log = std::fs::File::create(self.folder.join(format!("{program}.log"))).unwrap();
+        let child = Command::new(program)
+            .env("HOME", &self.folder)
+            .env("XDG_CONFIG_HOME", self.folder.join(".config"))
+            .env("XDG_STATE_HOME", self.folder.join(".state"))
+            .env("XDG_RUNTIME_DIR", &self.folder)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/bus", self.folder.display()),
+            )
+            .env_remove("PIPEWIRE_REMOTE")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn();
+        self.children.push(child.expect(program));
+    }
+
+    /// Starts PipeWire. Sound cards and cameras stay out of it.
+    fn with_pipewire() -> Self {
+        let mut desktop = Self::new();
+        // For WirePlumber 0.4 and for 0.5.
+        let old = desktop.folder.join(".config/wireplumber/bluetooth.lua.d");
+        std::fs::create_dir_all(&old).unwrap();
+        let off = "bluez_monitor.enabled = false\nbluez_midi_monitor.enabled = false\n";
+        let off = format!("{off}bluez_monitor.properties[\"with-logind\"] = false\n");
+        std::fs::write(old.join("80-off.lua"), off).unwrap();
+        let new = desktop
+            .folder
+            .join(".config/wireplumber/wireplumber.conf.d");
+        std::fs::create_dir_all(&new).unwrap();
+        let off = "wireplumber.profiles = { main = { hardware.bluetooth = disabled, \
+                   support.logind = disabled } }\n";
+        std::fs::write(new.join("80-off.conf"), off).unwrap();
+        desktop.run("pipewire");
+        let socket = desktop.folder.join("pipewire-0");
+        assert!(within(5000, || socket.exists()), "PipeWire does not run");
+        desktop.run("wireplumber");
+        desktop.manners.lock().pipewire = Some(socket);
+        desktop
+    }
+
+    /// The number of a node by its name.
+    fn node(&self, name: &str) -> u32 {
+        let mut found = None;
+        let there = within(10_000, || {
+            let list = Command::new("pw-cli")
+                .args(["ls", "Node"])
+                .env("XDG_RUNTIME_DIR", &self.folder)
+                .output()
+                .expect("pw-cli is installed (package pipewire-bin)");
+            let list = String::from_utf8(list.stdout).unwrap();
+            let mut id = None;
+            for line in list.lines().map(str::trim) {
+                if let Some(line) = line.strip_prefix("id ") {
+                    id = line.split(',').next().and_then(|id| id.parse().ok());
+                } else if line == format!("node.name = \"{name}\"") {
+                    found = id;
+                }
+            }
+            found.is_some()
+        });
+        assert!(there, "no node {name}");
+        found.unwrap()
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // The sessions of this test must not end up in the next one.
+        for choice in Choice::ALL {
+            let_go(choice);
+        }
+        drop(self.runtime.take());
+        for mut child in self.children.drain(..).rev() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        crate::portal::tests::begin_with(None);
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn within(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while !done() {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+type Options = HashMap<String, OwnedValue>;
+
+fn text(options: &Options, name: &str) -> String {
+    let value = options.get(name).cloned();
+    value.map_or("-".into(), |value| String::try_from(value).unwrap())
+}
+
+fn number(options: &Options, name: &str) -> u32 {
+    options.get(name).map_or(0, |v| u32::try_from(v).unwrap())
+}
+
+/// Plays the portal until the bus is gone.
+async fn play(bus: Connection, manners: Arc<Mutex<Manners>>, tell: Sender<String>) {
+    let mut messages = MessageStream::from(&bus);
+    while let Some(Ok(message)) = messages.next().await {
+        if message.message_type() == Type::MethodCall {
+            // One that takes its time does not hold up the others.
+            tokio::spawn(reply(
+                bus.clone(),
+                Arc::clone(&manners),
+                tell.clone(),
+                message,
+            ));
+        }
+    }
+}
+
+async fn reply(
+    bus: Connection,
+    manners: Arc<Mutex<Manners>>,
+    tell: Sender<String>,
+    message: Message,
+) {
+    let header = message.header();
+    let member = header.member().unwrap().as_str().to_owned();
+    let path = header.path().unwrap().to_string();
+    let sender = header.sender().unwrap().to_string();
+    let own = sender.trim_start_matches(':').replace('.', "_");
+    let body = message.body();
+    let options: Options = match member.as_str() {
+        "CreateSession" => body.deserialize().unwrap(),
+        "SelectSources" | "OpenPipeWireRemote" => {
+            let (_, options): (ObjectPath<'_>, Options) = body.deserialize().unwrap();
+            options
+        }
+        "Start" => {
+            let (_, _, options): (ObjectPath<'_>, String, Options) = body.deserialize().unwrap();
+            options
+        }
+        _ => Options::new(),
+    };
+    let request = format!(
+        "{PORTAL_PATH}/request/{own}/{}",
+        text(&options, "handle_token").replace('-', "none")
+    );
+    let request = ObjectPath::try_from(request).unwrap();
+    let mut answer = None;
+    match member.as_str() {
+        "GetAll" => {
+            let delay = manners.lock().delay;
+            tokio::time::sleep(delay).await;
+            let all = HashMap::from([
+                ("version", Value::from(5u32)),
+                ("AvailableSourceTypes", Value::from(7u32)),
+                ("AvailableCursorModes", Value::from(7u32)),
+            ]);
+            let _ = bus.reply(&header, &all).await;
+        }
+        "CreateSession" => {
+            bus.reply(&header, &request).await.unwrap();
+            let mut manners = manners.lock();
+            let session = format!(
+                "{PORTAL_PATH}/session/{own}/{}",
+                text(&options, "session_handle_token")
+            );
+            let results = HashMap::from([("session_handle", Value::from(session))]);
+            answer = Some(match manners.crashed {
+                0 => (0, results),
+                _ => (2, HashMap::new()),
+            });
+            manners.crashed = manners.crashed.saturating_sub(1);
+        }
+        "SelectSources" => {
+            let token = text(&options, "restore_token");
+            let _ = tell.send(format!(
+                "select {} token {token} persist {} cursor {}",
+                number(&options, "types"),
+                number(&options, "persist_mode"),
+                number(&options, "cursor_mode"),
+            ));
+            if manners.lock().bad_token == Some(&*token) {
+                let name = "org.freedesktop.portal.Error.InvalidArgument";
+                bus.reply_error(&header, name, &"what is that")
+                    .await
+                    .unwrap();
+                return;
+            }
+            bus.reply(&header, &request).await.unwrap();
+            answer = Some((0, HashMap::new()));
+        }
+        "Start" => {
+            let _ = tell.send("start".into());
+            bus.reply(&header, &request).await.unwrap();
+            answer = match manners.lock().answer {
+                Answer::None => None,
+                Answer::No(code) => Some((code, HashMap::new())),
+                Answer::Yes(node, token) => {
+                    let about = HashMap::from([("source_type", Value::from(1u32))]);
+                    let streams = Value::from(vec![(node, about)]);
+                    let token = Value::from(token);
+                    let results = HashMap::from([("streams", streams), ("restore_token", token)]);
+                    Some((0, results))
+                }
+            };
+        }
+        "OpenPipeWireRemote" => {
+            let socket = manners.lock().pipewire.clone();
+            let end = match socket {
+                Some(socket) => UnixStream::connect(socket).unwrap(),
+                // Nobody is at the other end.
+                None => UnixStream::pair().unwrap().0,
+            };
+            bus.reply(&header, &Fd::from(&end)).await.unwrap();
+        }
+        "Close" => {
+            let kind = match path.contains("/request/") {
+                true => "request",
+                false => "session",
+            };
+            let _ = tell.send(format!("{kind} closed"));
+            let _ = bus.reply(&header, &()).await;
+        }
+        _ => {
+            let name = "org.freedesktop.DBus.Error.UnknownMethod";
+            let _ = bus.reply_error(&header, name, &member).await;
+        }
+    }
+    if member == "Start" {
+        let session = body
+            .deserialize::<(ObjectPath<'_>, String, Options)>()
+            .unwrap()
+            .0
+            .to_string();
+        *LAST.lock() = Some((sender.clone(), session));
+    }
+    if let Some((code, results)) = answer {
+        bus.emit_signal(
+            Some(sender.as_str()),
+            &request,
+            REQUEST,
+            "Response",
+            &(code, results),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// Who started a session last, and its path.
+static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+impl Desktop {
+    /// "Stop sharing" in the desktop's panel.
+    fn end_session(&self) {
+        let (owner, session) = LAST.lock().clone().unwrap();
+        let details = (HashMap::<&str, Value<'_>>::new(),);
+        let to = Some(owner.as_str());
+        let sending = self
+            .bus
+            .emit_signal(to, session.as_str(), SESSION, "Closed", &details);
+        self.runtime.as_ref().unwrap().block_on(sending).unwrap();
+    }
+}
+
+fn open(choice: Choice) -> Arc<Capture> {
+    let device = Device::open(adapter_of(None, &[]).unwrap()).unwrap();
+    Capture::start(Arc::new(device), CaptureTarget::Portal(choice)).unwrap()
+}
+
+/// How the capture ended.
+fn end(capture: &Capture) -> Option<VideoError> {
+    assert!(within(8000, || capture.is_closed()), "it goes on");
+    assert!(!capture.is_asking());
+    capture.failure()
+}
+
+#[test]
+fn a_refusal_is_told_and_forgets_what_was_chosen() {
+    let desktop = Desktop::new();
+    keep_token(Choice::Last, Some("old"));
+    desktop.answers(Answer::No(1));
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token old persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(matches!(end(&capture), Some(VideoError::Refused)));
+    assert!(!has_last());
+    desktop.hears("session closed");
+    assert!(capture.latest().is_none());
+
+    // Who tries again is asked again.
+    drop(capture);
+    let _capture = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+}
+
+#[test]
+fn a_refusal_of_something_new_keeps_what_was_chosen_before() {
+    let desktop = Desktop::new();
+    keep_token(Choice::Last, Some("old"));
+    desktop.answers(Answer::No(1));
+    let capture = open(Choice::New);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    assert!(matches!(end(&capture), Some(VideoError::Refused)));
+    assert!(has_last());
+    desktop.answers(Answer::No(2));
+    let capture = open(Choice::Virtual);
+    assert!(matches!(end(&capture), Some(VideoError::System { .. })));
+}
+
+#[test]
+fn a_dialog_goes_away_with_the_last_who_waits_for_it() {
+    let desktop = Desktop::new();
+    let first = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    // The same question is asked once.
+    let second = open(Choice::Last);
+    desktop.hears_nothing(200);
+    drop(first);
+    desktop.hears_nothing(200);
+    assert!(second.is_asking() && !second.is_closed());
+    drop(second);
+    desktop.hears("request closed");
+    desktop.hears("session closed");
+
+    // An extra screen is another question.
+    let extra = open(Choice::Virtual);
+    desktop.hears("select 4 token - persist 2 cursor 2");
+    desktop.hears("start");
+    drop(extra);
+    desktop.hears("request closed");
+}
+
+#[test]
+fn a_capture_that_is_dropped_at_once_asks_nobody() {
+    let desktop = Desktop::new();
+    desktop.manners.lock().delay = Duration::from_millis(300);
+    drop(open(Choice::Last));
+    desktop.hears_nothing(700);
+}
+
+#[test]
+fn the_permission_is_used_once_and_replaced() {
+    let desktop = Desktop::new();
+    let file = desktop.folder.join("token");
+    crate::portal::set_token_file(&file);
+    let kept = || std::fs::read_to_string(&file).unwrap_or_default();
+    desktop.answers(Answer::Yes(1, "one"));
+    // Nobody is at the other end of the connection to PipeWire, so there are no pictures.
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    assert!(within(5000, || kept() == "screen one\n"), "{}", kept());
+    drop(capture);
+    desktop.hears("start");
+    desktop.hears_the_end();
+    desktop.answers(Answer::Yes(1, "two"));
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token one persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(within(5000, || kept() == "screen two\n"), "{}", kept());
+    drop(capture);
+    desktop.hears_the_end();
+
+    // One that the portal does not take is dropped, and the user is asked.
+    desktop.manners.lock().bad_token = Some("two");
+    desktop.answers(Answer::No(2));
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token two persist 2 cursor 2");
+    desktop.hears("session closed");
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(matches!(end(&capture), Some(VideoError::System { .. })));
+    assert_eq!(kept(), "");
+}
+
+#[test]
+fn a_portal_that_is_just_starting_gets_another_chance() {
+    let desktop = Desktop::new();
+    desktop.manners.lock().crashed = 2;
+    desktop.answers(Answer::No(1));
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    assert!(matches!(end(&capture), Some(VideoError::Refused)));
+}
+
+#[test]
+fn the_end_of_the_portal_ends_the_wait() {
+    let desktop = Desktop::new();
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    let bus = desktop.bus.clone();
+    let runtime = desktop.runtime.as_ref().unwrap();
+    runtime.block_on(bus.release_name(PORTAL)).unwrap();
+    assert!(matches!(end(&capture), Some(VideoError::System { .. })));
+
+    // Without any portal it is said what is missing.
+    let capture = open(Choice::Last);
+    let missing = end(&capture).unwrap().to_string();
+    assert!(missing.contains("xdg-desktop-portal"), "{missing}");
+}
+
+#[test]
+fn the_offer_is_known_without_a_long_wait() {
+    let desktop = Desktop::new();
+    desktop.manners.lock().delay = Duration::from_millis(900);
+    let asked = Instant::now();
+    assert!(offer().is_none());
+    let waited = asked.elapsed();
+    assert!(waited < Duration::from_millis(600), "{waited:?}");
+    // Only the first one waits.
+    let asked = Instant::now();
+    assert!(offer().is_none());
+    assert!(asked.elapsed() < Duration::from_millis(100));
+    assert!(within(3000, || offer().is_some()));
+    let offer = offer().unwrap().unwrap();
+    assert!(Choice::ALL.into_iter().all(|choice| offer.has(choice)));
+    // Asking what there is starts nothing.
+    desktop.hears_nothing(100);
+}
+
+#[test]
+fn a_desktop_without_a_portal_is_told_apart() {
+    let desktop = Desktop::new();
+    let bus = desktop.bus.clone();
+    let runtime = desktop.runtime.as_ref().unwrap();
+    runtime.block_on(bus.release_name(PORTAL)).unwrap();
+    assert!(within(3000, || offer().is_some()));
+    assert_eq!(offer(), Some(None));
+}
+
+fn spec(choice: Choice) -> PipelineSpec {
+    PipelineSpec {
+        source: Some(CaptureTarget::Portal(choice).into()),
+        video: VideoParams {
+            max_width: 640,
+            max_height: 360,
+            fps: 30,
+            bitrate_kbps: 1000,
+            underscan_percent: 0.0,
+        },
+        pacing: Pacing::Constant,
+        profile: Profile::High,
+        rate_control: RateControl::Steady,
+        key_frame_interval: None,
+        encoder: EncoderChoice::Software,
+    }
+}
+
+type Log = Arc<Mutex<Vec<VideoEvent>>>;
+
+fn begin(engine: &VideoEngine, choice: Choice) -> (Pipeline, Log) {
+    let log = Log::default();
+    let sink = Arc::clone(&log);
+    let started = engine.start(spec(choice), move |event| sink.lock().push(event));
+    (started.unwrap(), log)
+}
+
+fn closed(log: &Log) -> usize {
+    let log = log.lock();
+    let closed = log.iter().filter(|e| matches!(e, VideoEvent::SourceClosed));
+    closed.count()
+}
+
+#[test]
+fn a_pipeline_waits_for_the_answer_and_does_not_ask_twice() {
+    let desktop = Desktop::new();
+    let engine = VideoEngine::new();
+    let (pipeline, log) = begin(&engine, Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    // Longer than a source that is open may take for its first picture.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(
+        log.lock().is_empty(),
+        "nothing is sent while the user thinks"
+    );
+    pipeline.stop();
+    desktop.hears("request closed");
+    desktop.hears("session closed");
+
+    desktop.answers(Answer::No(1));
+    let (pipeline, log) = begin(&engine, Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(within(5000, || closed(&log) == 1));
+    assert!(matches!(
+        pipeline.capture_failure(),
+        Some(VideoError::Refused)
+    ));
+    desktop.hears("session closed");
+    // Neither standby nor anything else opens the dialog again,
+    assert!(pipeline.suspend(Duration::from_secs(5)));
+    pipeline.resume();
+    desktop.hears_nothing(2500);
+    assert_eq!(closed(&log), 1);
+    assert!(matches!(
+        pipeline.capture_failure(),
+        Some(VideoError::Refused)
+    ));
+    // only somebody who sets the source again.
+    pipeline.set_source(Some(CaptureTarget::Portal(Choice::New).into()));
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    pipeline.stop();
+}
+
+/// A node with pictures of one colour.
+struct Producer {
+    pipeline: gst::Pipeline,
+    source: gst_app::AppSrc,
+    next: std::cell::Cell<u64>,
+}
+
+impl Producer {
+    fn new(desktop: &Desktop, name: &str) -> Self {
+        gst::init().unwrap();
+        let socket = desktop.folder.join("pipewire-0");
+        let sink = gst::ElementFactory::make("pipewiresink")
+            .property_from_str("mode", "provide")
+            .property("client-name", name)
+            .property("sync", false)
+            .build()
+            .unwrap();
+        let remote = UnixStream::connect(socket).unwrap();
+        sink.set_property("fd", std::os::fd::IntoRawFd::into_raw_fd(remote));
+        let about = gst::Structure::builder("properties")
+            .field("node.name", name)
+            .field("media.class", "Video/Source");
+        sink.set_property("stream-properties", about.build());
+        let source = gst_app::AppSrc::builder()
+            .format(gst::Format::Time)
+            .is_live(true)
+            .build();
+        let pipeline = gst::Pipeline::new();
+        let first: &gst::Element = gst::prelude::Cast::upcast_ref(&source);
+        pipeline.add_many([first, &sink]).unwrap();
+        source.link(&sink).unwrap();
+        source.set_caps(Some(&Self::caps(64, 48)));
+        pipeline.set_state(gst::State::Playing).unwrap();
+        Self {
+            pipeline,
+            source,
+            next: Default::default(),
+        }
+    }
+
+    fn caps(width: u32, height: u32) -> gst::Caps {
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Rgbx, width, height);
+        let info = info.fps(gst::Fraction::new(30, 1)).build().unwrap();
+        info.to_caps().unwrap()
+    }
+
+    fn show(&self, width: u32, height: u32, color: [u8; 4]) {
+        let mut buffer = gst::Buffer::from_slice(color.repeat((width * height) as usize));
+        let at = self.next.replace(self.next.get() + 1);
+        let time = gst::ClockTime::from_mseconds(at * 33);
+        buffer.get_mut().unwrap().set_pts(time);
+        self.source.set_caps(Some(&Self::caps(width, height)));
+        self.source.push_buffer(buffer).unwrap();
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+/// The size and the first pixel, as blue, green and red.
+fn seen(capture: &Capture) -> Option<(Size, [u8; 3])> {
+    let picture = capture.latest()?;
+    Some((picture.size, picture.planes.data[..3].try_into().unwrap()))
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+/// Draws until `capture` shows it.
+fn is_followed(source: &Producer, capture: &Capture, size: Size, color: [u8; 4]) -> bool {
+    let wanted = Some((size, [color[2], color[1], color[0]]));
+    within(8000, || {
+        source.show(size.width, size.height, color);
+        std::thread::sleep(Duration::from_millis(20));
+        seen(capture) == wanted
+    })
+}
+
+#[test]
+#[ignore = "needs PipeWire"]
+fn the_picture_is_followed_until_the_desktop_ends_it() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let capture = open(Choice::Last);
+    assert!(is_followed(&source, &capture, Size::new(64, 48), RED));
+    assert!(!capture.is_asking());
+    let age = Timestamp::now().since(capture.latest().unwrap().time);
+    assert!(age < Duration::from_secs(1), "{age:?}");
+    // `pipewiresink` cannot change its size, so that takes a real desktop.
+    assert!(is_followed(&source, &capture, Size::new(64, 48), GREEN));
+
+    // It ends by itself only when the desktop says so.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!capture.is_closed());
+    desktop.end_session();
+    assert!(end(&capture).is_none());
+    // The last picture stays for those who still show it.
+    assert!(capture.latest().is_some());
+}
+
+#[test]
+#[ignore = "needs PipeWire"]
+fn a_source_that_goes_away_is_closed() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "window");
+    // Nothing else may be shown in its place.
+    let other = Producer::new(&desktop, "camera");
+    desktop.answers(Answer::Yes(desktop.node("window"), "one"));
+    desktop.node("camera");
+    let capture = open(Choice::Last);
+    assert!(is_followed(&source, &capture, Size::new(64, 48), RED));
+    drop(source);
+    other.show(64, 48, GREEN);
+    assert!(end(&capture).is_none());
+    assert_eq!(seen(&capture).unwrap().1, [0, 0, 255]);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    desktop.hears("session closed");
+}
+
+#[test]
+#[ignore = "needs PipeWire"]
+fn a_session_stays_for_a_moment() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let capture = open(Choice::New);
+    assert!(is_followed(&source, &capture, Size::new(64, 48), RED));
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+
+    // Who starts over sees the last picture at once, and nobody is asked.
+    drop(capture);
+    std::thread::sleep(Duration::from_millis(1500));
+    let capture = open(Choice::New);
+    assert!(capture.latest().is_some() && !capture.is_asking());
+    // While it is in use, nothing ends it.
+    crate::portal::ask_again();
+    desktop.hears_nothing(500);
+    assert!(!capture.is_closed());
+    drop(capture);
+    crate::portal::ask_again();
+    desktop.hears("session closed");
+
+    let capture = open(Choice::New);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(is_followed(&source, &capture, Size::new(64, 48), GREEN));
+    let dropped = Instant::now();
+    drop(capture);
+    let heard = desktop.heard.recv_timeout(KEEP + Duration::from_secs(3));
+    assert_eq!(heard.as_deref(), Ok("session closed"));
+    assert!(dropped.elapsed() > KEEP - Duration::from_millis(100));
+}
+
+#[test]
+#[ignore = "needs PipeWire"]
+fn a_pipeline_sends_what_is_shared_and_makes_thumbnails() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let engine = VideoEngine::new();
+    let target = CaptureTarget::Portal(Choice::Last);
+    // This opens no dialog.
+    assert!(engine.thumbnail(target).unwrap().is_none());
+    desktop.hears_nothing(200);
+
+    let (pipeline, log) = begin(&engine, Choice::Last);
+    assert!(within(8000, || {
+        source.show(64, 48, RED);
+        std::thread::sleep(Duration::from_millis(20));
+        pipeline.stats().frames > 0
+    }));
+    // No picture comes any more, and the stream goes on.
+    let sent = pipeline.stats().frames;
+    assert!(within(5000, || pipeline.stats().frames > sent + 30));
+    assert!(engine.thumbnail(target).unwrap().is_some());
+    assert_eq!(closed(&log), 0);
+    desktop.end_session();
+    assert!(within(5000, || closed(&log) == 1));
+    assert!(pipeline.capture_failure().is_none());
+    pipeline.stop();
+}

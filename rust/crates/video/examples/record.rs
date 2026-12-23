@@ -1,8 +1,10 @@
 //! Records a screen or window to a file and prints what it cost.
 //!
 //! record OUT [options]         OUT ends in .h264 (Annex B) or .flv (AVCC plus avcC record)
-//!   --window HWND              default: the main screen
-//!   --to-window HWND@S         switch to another window after S seconds
+//!   --window ID                HWND or XID; default: the main screen
+//!   --source ID                as printed by the example "sources"
+//!   --token-file PATH          Linux: keeps the permission to share the screen
+//!   --to-window ID@S           switch to another window after S seconds
 //!   --seconds N                default 10
 //!   --fps N                    default 30
 //!   --max WxH                  default 1920x1080
@@ -33,12 +35,12 @@ use farscreen_video::{
     AccessUnit, CaptureTarget, EncoderChoice, Pacing, Pipeline, PipelineSpec, Profile, RateControl,
     Timestamp, VideoEngine, VideoEvent, VideoParams,
 };
-use windows::Win32::Foundation::{FILETIME, POINT};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
-use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes,
-};
+#[cfg(target_os = "linux")]
+#[path = "system/linux.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "system/windows.rs"]
+mod system;
 
 struct Options {
     out: String,
@@ -72,21 +74,24 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let (options, spec) = parse()?;
-    println!("idle: {}", usage()?);
+    println!("idle: {}", system::usage()?);
     let engine = VideoEngine::new();
     for cycle in 1..=options.cycles {
         let summary = record(&engine, &options, &spec)?;
         // Also gives the driver a moment to let go.
         std::thread::sleep(Duration::from_secs_f64(options.gap));
         if options.cycles > 1 {
-            println!("cycle {cycle:2}: {summary}; after stop {}", usage()?);
+            println!(
+                "cycle {cycle:2}: {summary}; after stop {}",
+                system::usage()?
+            );
         } else {
-            println!("after stop: {}", usage()?);
+            println!("after stop: {}", system::usage()?);
         }
     }
     if options.settle > 0.0 {
         std::thread::sleep(Duration::from_secs_f64(options.settle));
-        println!("{} s later: {}", options.settle, usage()?);
+        println!("{} s later: {}", options.settle, system::usage()?);
     }
     Ok(())
 }
@@ -94,7 +99,7 @@ fn main() -> anyhow::Result<()> {
 fn record(engine: &VideoEngine, options: &Options, spec: &PipelineSpec) -> anyhow::Result<String> {
     let log = Arc::new(Mutex::new(Log::create(&options.out)?));
     let opened = Timestamp::now();
-    let cpu_before = cpu_time()?;
+    let cpu_before = system::cpu_time()?;
     let pipeline = {
         let log = Arc::clone(&log);
         engine.start(spec.clone(), move |event| {
@@ -116,8 +121,8 @@ fn record(engine: &VideoEngine, options: &Options, spec: &PipelineSpec) -> anyho
     }
     wait_until(start, options.seconds);
     let stats = pipeline.stats();
-    let running = usage()?;
-    let cpu = cpu_time()? - cpu_before;
+    let running = system::usage()?;
+    let cpu = system::cpu_time()? - cpu_before;
     let wall = start.elapsed().as_secs_f64();
     let stopping = Instant::now();
     pipeline.stop();
@@ -341,33 +346,6 @@ fn print_spread(what: &str, mut values: Vec<f64>) {
     );
 }
 
-fn cpu_time() -> anyhow::Result<Duration> {
-    let mut times = [FILETIME::default(); 4];
-    let [created, exited, kernel, user] = &mut times;
-    unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) }?;
-    let ticks =
-        |time: &FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
-    Ok(Duration::from_nanos(
-        (ticks(&times[2]) + ticks(&times[3])) * 100,
-    ))
-}
-
-fn usage() -> anyhow::Result<String> {
-    let mut memory = PROCESS_MEMORY_COUNTERS_EX2::default();
-    let size = size_of_val(&memory) as u32;
-    let mut handles = 0;
-    unsafe {
-        GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut memory).cast(), size)?;
-        GetProcessHandleCount(GetCurrentProcess(), &mut handles)?;
-    }
-    let mb = |bytes: usize| bytes as f64 / 1048576.0;
-    Ok(format!(
-        "private working set {:.1} MB, private bytes {:.1} MB, {handles} handles",
-        mb(memory.PrivateWorkingSetSize),
-        mb(memory.PrivateUsage)
-    ))
-}
-
 fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
     let mut args = std::env::args().skip(1);
     let mut options = Options {
@@ -379,9 +357,8 @@ fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
         settle: 0.0,
         actions: Vec::new(),
     };
-    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let mut spec = PipelineSpec {
-        source: Some(CaptureTarget::Monitor(monitor.0 as isize).into()),
+        source: None,
         video: VideoParams {
             max_width: 1920,
             max_height: 1080,
@@ -406,8 +383,14 @@ fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
         };
         match name.as_str() {
             "--window" => spec.source = Some(CaptureTarget::Window(value.trim().parse()?).into()),
+            "--source" => {
+                let target = farscreen_video::sources::resolve(&value);
+                spec.source = Some(target.context("there is no such source")?.into());
+            }
+            #[cfg(target_os = "linux")]
+            "--token-file" => farscreen_video::portal::set_token_file(value),
             "--to-window" => {
-                let (window, at) = value.split_once('@').context("looks like HWND@SECONDS")?;
+                let (window, at) = value.split_once('@').context("looks like ID@SECONDS")?;
                 options.to_window = Some((at.parse()?, window.parse()?));
             }
             "--seconds" => options.seconds = value.parse()?,
@@ -469,6 +452,9 @@ fn parse() -> anyhow::Result<(Options, PipelineSpec)> {
             "--cycles" => options.cycles = value.parse()?,
             _ => bail!("unknown option {name}"),
         }
+    }
+    if spec.source.is_none() {
+        spec.source = Some(system::main_screen()?.into());
     }
     if let Some((at, window)) = options.to_window {
         options.actions.push((at, Action::Window(window)));

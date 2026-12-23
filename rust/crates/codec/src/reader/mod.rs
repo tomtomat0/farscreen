@@ -1,10 +1,13 @@
 //! Reading media files.
 
 mod aiff;
+#[cfg(windows)]
 mod layout;
+#[cfg(any(windows, test))]
 mod mp4;
 mod shared;
 mod sound;
+#[cfg(windows)]
 mod source_reader;
 mod worker;
 
@@ -25,6 +28,9 @@ use shared::{LIMIT, Shared};
 /// sound and three pictures are waiting. Where Windows gives no answer for 5 s, the reader ends
 /// with [`CodecError::NoAnswer`](crate::CodecError::NoAnswer), so nothing here waits for longer.
 /// Dropping the reader never waits.
+///
+/// On Linux this only reads AIFF. Every other file gives
+/// [`CodecError::Unsupported`](crate::CodecError::Unsupported), because ffmpeg plays it.
 pub struct FileReader {
     info: FileInfo,
     shared: Arc<Shared>,

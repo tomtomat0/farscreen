@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Farscreen
+GenericName=Screen Mirroring
+Comment=Send your screen, sound and files to TVs, speakers and browsers
+Exec=farscreen --show-panel
+TryExec=farscreen
+Icon=app.farscreen
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=mirror;cast;screen;TV;AirPlay;Chromecast;DLNA;stream;
+StartupNotify=false
+StartupWMClass=app.farscreen
+X-GNOME-UsesNotifications=true

@@ -5,7 +5,8 @@
 //!   those names, and the merge of ffprobe's own answer.
 //! - [`subtitles`]: subtitle files next to a film, turned into WebVTT.
 //! - `convert`, `tools` and `prepare`: ffmpeg and delivery to receivers (package 15).
-//! - [`decoder_factory`]: files that Windows cannot decode, decoded by ffmpeg for the engine.
+//! - [`decoder_factory`]: files that Windows cannot decode, decoded by ffmpeg for the engine. On
+//!   Linux it decodes every file the engine plays.
 
 #![deny(unsafe_code)]
 #![deny(clippy::await_holding_refcell_ref)]

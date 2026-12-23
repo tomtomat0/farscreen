@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::Sound;
 use super::shared::Lane;
 use super::sound::{duration, pairs};
+#[cfg(windows)]
 use super::source_reader::Answered;
 use super::worker::{Answer, Source};
 use crate::error::{CodecError, Result};
@@ -175,6 +176,7 @@ impl<R: Read + Seek> Source for Aiff<R> {
         Ok(Some(self.read()?.map_or(Answer::End, Answer::Sound)))
     }
 
+    #[cfg(windows)]
     fn answer(&mut self, _message: Answered) -> Option<(Lane, Result<Answer>)> {
         None
     }

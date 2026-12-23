@@ -1,10 +1,15 @@
 //! Optional ffmpeg and ffprobe: finding them, running them with time and output limits inside a
-//! job object that ends them with us, and picking a working H.264 encoder once.
+//! job object (on Linux: a process group with a parent death signal) that ends them with us, and
+//! picking a working H.264 encoder once.
 
 pub(crate) mod decode;
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(target_os = "linux")]
+#[path = "tools/job/linux.rs"]
+pub(crate) mod job;
 #[cfg(windows)]
+#[path = "tools/job/windows.rs"]
 pub(crate) mod job;
 #[cfg(test)]
 mod tests;
@@ -120,6 +125,11 @@ impl ToolChild for SystemChild {
     }
 
     fn kill(&mut self) {
+        // There is an id until the child was waited for, so it cannot be somebody else's.
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = self.child.id() {
+            job::kill_group(pid);
+        }
         let _ = self.child.start_kill();
         #[cfg(windows)]
         if let Some(job) = &self.job {
@@ -133,7 +143,8 @@ impl ToolChild for SystemChild {
 }
 
 /// Starts an absolute program without a window and without stdin, in a job object of its own
-/// that ends it when it is dropped and when this process ends in any way.
+/// that ends it when it is dropped and when this process ends in any way. On Linux a process group
+/// and a parent death signal do that. Must be called inside the runtime.
 pub(crate) fn spawn_system(file: &Path, args: &[String]) -> io::Result<Proc> {
     if !file.is_absolute() {
         return Err(io::Error::other(
@@ -150,7 +161,18 @@ pub(crate) fn spawn_system(file: &Path, args: &[String]) -> io::Result<Proc> {
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(windows)]
     let mut child = command.spawn()?;
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        job::tie(command.as_std_mut());
+        let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+        job::on_starter(move || {
+            // The pipes and the wait for the end belong to the runtime of the caller.
+            let _entered = runtime.enter();
+            command.spawn()
+        })?
+    };
     #[cfg(windows)]
     let job = {
         let joined = job::Job::new().and_then(|job| {
@@ -380,7 +402,7 @@ fn search_directories(env: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> 
     }
     if let Some(path) = env("PATH") {
         let delimiter = if windows { ';' } else { ':' };
-        match path.to_str() {
+        match path.to_str().filter(|_| windows) {
             Some(text) => dirs.extend(
                 text.split(delimiter)
                     .map(|d| d.trim().trim_matches('"'))
@@ -411,6 +433,13 @@ fn search_directories(env: &dyn Fn(&str) -> Option<OsString>, windows: bool) -> 
         }
     } else {
         dirs.extend(["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from));
+        if let Some(home) = env("HOME") {
+            dirs.push(PathBuf::from(home).join(".local").join("bin"));
+        }
+        // An ffmpeg in a snap sees neither /tmp nor hidden folders, so it is the last choice.
+        let snaps = PathBuf::from("/snap/bin");
+        dirs.retain(|d| *d != snaps);
+        dirs.push(snaps);
     }
     let mut seen = HashSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
@@ -514,10 +543,33 @@ pub(crate) fn parse_encoders(text: &str) -> HashSet<String> {
 // ---- H.264 encoders -----------------------------------------------------------------------------
 
 /// H.264 encoders, hardware first.
+#[cfg(windows)]
 pub(crate) const ENCODER_ORDER: [&str; 5] =
     ["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf", "libx264"];
+/// H.264 encoders, hardware first. The ffmpeg that Fedora ships has no libx264, but libopenh264.
+#[cfg(target_os = "linux")]
+pub(crate) const ENCODER_ORDER: [&str; 6] = [
+    "h264_nvenc",
+    "h264_qsv",
+    VAAPI,
+    "h264_amf",
+    "libx264",
+    "libopenh264",
+];
 /// The software encoder, the last resort.
 pub(crate) const SOFTWARE: &str = "libx264";
+/// Intel and AMD on Linux. It takes pictures from the memory of the graphics card only.
+const VAAPI: &str = "h264_vaapi";
+
+/// The `-vf` option of an encode: `scale`, and what the encoder itself needs before it.
+pub(crate) fn filter_args(encoder: &str, scale: Option<String>) -> Vec<String> {
+    let upload = (encoder == VAAPI).then(|| "format=nv12,hwupload".to_owned());
+    let filters: Vec<String> = scale.into_iter().chain(upload).collect();
+    if filters.is_empty() {
+        return Vec::new();
+    }
+    vec!["-vf".into(), filters.join(",")]
+}
 
 /// Video arguments for an encoder: 8-bit 4:2:0, a key frame every two seconds. The level is left
 /// to the encoder: x264 picks the lowest that fits, where a fixed 4.1 mislabelled 1080p60.
@@ -587,6 +639,31 @@ pub(crate) fn encoder_args(encoder: &str, fps: f64) -> Vec<String> {
             "-pix_fmt",
             "nv12",
         ]),
+        // The device is the first that works; its name is left to ffmpeg.
+        VAAPI => strings([
+            "-init_hw_device",
+            "vaapi=va",
+            "-filter_hw_device",
+            "va",
+            "-c:v",
+            "h264_vaapi",
+            "-b:v",
+            "6M",
+            "-maxrate",
+            "8M",
+            "-profile:v",
+            "high",
+        ]),
+        "libopenh264" => strings([
+            "-c:v",
+            "libopenh264",
+            "-b:v",
+            "6M",
+            "-maxrate",
+            "8M",
+            "-pix_fmt",
+            "yuv420p",
+        ]),
         _ => strings([
             "-c:v",
             "libx264",
@@ -604,9 +681,10 @@ pub(crate) fn encoder_args(encoder: &str, fps: f64) -> Vec<String> {
             "high",
         ]),
     };
+    let x264 = args.get(1).is_some_and(|name| name == SOFTWARE);
     args.push("-g".into());
     args.push(gop);
-    if !ENCODER_ORDER[..4].contains(&encoder) {
+    if x264 {
         args.extend(strings(["-sc_threshold", "0"]));
     }
     args
@@ -631,6 +709,7 @@ pub(crate) async fn probe_encoders(
             "color=c=black:s=1280x720:r=30",
         ]));
         args.extend(strings(["-frames:v", "10"]));
+        args.extend(filter_args(encoder, None));
         args.extend(encoder_args(encoder, 30.0));
         args.extend(strings(["-f", "null", "-"]));
         let r = run(spawner, ffmpeg, &args, ENCODER_PROBE_LIMIT, 64 * 1024).await;

@@ -6,18 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use windows::Win32::Foundation::E_UNEXPECTED;
-use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
-use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-};
 
 use crate::capture::{CaptureTarget, Picture, Subscription};
 use crate::catalog::{self, EncoderInfo};
 use crate::clock::Timestamp;
 use crate::comeback::{Comeback, News};
 use crate::convert::{Converter, Still};
-use crate::d3d::{Device, adapter_of, adapters};
+use crate::device::{Device, adapter_of, adapter_with, adapters};
 use crate::encoder::{Encoder, EncoderSettings, OnUnit, Tag};
 use crate::error::{Context, Result, VideoError, catch};
 use crate::faults::Spot;
@@ -25,14 +20,14 @@ use crate::feed::{Fed, FeedSubscription, Uploader};
 use crate::geometry::{Size, output_size, size_drifted};
 use crate::h264::ParsedUnit;
 use crate::ladder::{Ladder, Load};
-use crate::mf::{Runtime, device_manager};
+use crate::media::{DeviceManager, Runtime, device_manager};
 use crate::pacing::{Moment, Pacer, Pacing};
 use crate::pipeline::{
     AccessUnit, Counters, EncoderChoice, PipelineSource, PipelineSpec, Sink, VideoEngine,
     VideoEvent, VideoParams,
 };
 use crate::recovery::{Plan, Recovery, Situation};
-use crate::signal::{FineTimer, PreciseTimer, Signal};
+use crate::signal::{FineTimer, PreciseTimer, Signal, raise_priority};
 use crate::warm::Kit;
 
 /// Black picture shown while there is no video source.
@@ -80,7 +75,7 @@ struct Route {
     uploader: Uploader,
     capture: Option<Subscription>,
     feed: Option<FeedSubscription>,
-    manager: IMFDXGIDeviceManager,
+    manager: DeviceManager,
     device: Arc<Device>,
     _timer: Option<FineTimer>,
 }
@@ -150,6 +145,8 @@ pub(crate) struct Worker {
     last: Option<(Timestamp, Timestamp)>,
     source_since: Timestamp,
     source_closed: bool,
+    /// The user has ended the source or did not allow it, and is not asked again.
+    dismissed: bool,
     blocked_since: Option<Timestamp>,
     starved_since: Option<Timestamp>,
     rate_checked: Timestamp,
@@ -204,6 +201,7 @@ impl Worker {
             last: None,
             source_since: now,
             source_closed: false,
+            dismissed: false,
             blocked_since: None,
             starved_since: None,
             rate_checked: now,
@@ -211,8 +209,7 @@ impl Worker {
     }
 
     pub fn run(mut self) {
-        // A late wake-up is a late picture.
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+        raise_priority();
         let result = catch("the video thread", || self.serve()).and_then(|result| result);
         if let Err(err) = result {
             tracing::error!(%err, "video pipeline ended");
@@ -288,7 +285,7 @@ impl Worker {
         });
         let found = found.cloned().ok_or_else(|| {
             let name = self.stick_to.as_deref().unwrap_or("every encoder");
-            VideoError::NoEncoder(format!("{name} is gone"))
+            catalog::gone(name)
         })?;
         self.current = Some(found.clone());
         Ok(found)
@@ -299,6 +296,7 @@ impl Worker {
             Command::Source(source) => {
                 self.spec.source = source;
                 self.drift = None;
+                self.dismissed = false;
                 if let Some(route) = route {
                     self.attach_source(route);
                 }
@@ -424,7 +422,7 @@ impl Worker {
         self.note_worked(&route);
         if let Some(frozen) = &route.frozen {
             let (size, time) = (frozen.size, frozen.time);
-            match route.device.read_bgra(&frozen.texture, size) {
+            match frozen.read(&route.device) {
                 Ok(pixels) => self.keepsake = Some(Keepsake { size, pixels, time }),
                 // The stream will show black instead.
                 Err(err) => tracing::warn!(%err, "the paused picture is lost"),
@@ -468,8 +466,12 @@ impl Worker {
         };
         let now = Timestamp::now();
         if let Some(Subscription { capture, .. }) = &route.capture {
+            if capture.is_asking() {
+                // The wait for the first picture begins with the answer.
+                self.source_since = now;
+            }
             if capture.is_closed() {
-                self.report_source_closed(None);
+                self.report_source_closed(capture.failure());
             } else if now.since(self.rate_checked) > CHECK_RATE {
                 self.rate_checked = now;
                 capture.limit_rate();
@@ -733,7 +735,7 @@ impl Worker {
         let started = Timestamp::now();
         let adapters = adapters()?;
         let adapter = match info.adapter {
-            Some(id) => adapters.iter().find(|adapter| adapter.id == id),
+            Some(id) => adapter_with(id, &adapters),
             None => adapter_of(self.target(), &adapters),
         };
         let adapter = adapter.context("find the graphics card")?;
@@ -778,7 +780,8 @@ impl Worker {
     fn attach_source(&mut self, route: &mut Route) {
         let now = Timestamp::now();
         self.source_since = now;
-        self.source_closed = false;
+        // What was dismissed has been reported.
+        self.source_closed = self.dismissed;
         self.unusable = None;
         let fed = matches!(self.spec.source, Some(PipelineSource::Frames(_)));
         self.pacer.follow_producer(fed, now);
@@ -797,6 +800,10 @@ impl Worker {
             Some(PipelineSource::Capture(target)) => *target,
         };
         route.feed = None;
+        if self.dismissed {
+            route.capture = None;
+            return;
+        }
         match self.engine.capture(&route.device, target) {
             Ok(capture) => {
                 *self.counters.capture_failure.lock() = None;
@@ -810,15 +817,20 @@ impl Worker {
             Err(err) => {
                 tracing::warn!(%err, ?target, "cannot capture the source");
                 route.capture = None;
-                // Windows names a source that is gone only by failing to open it.
+                // A source that is gone is known only by failing to open it.
                 let refused = !matches!(err, VideoError::SourceGone);
                 self.report_source_closed(refused.then_some(err));
             }
         }
     }
 
-    /// `failure` is the error of a capture that Windows refused, `None` when the source is gone.
+    /// `failure` is the error of a capture that the system refused, `None` when the source is gone.
     fn report_source_closed(&mut self, failure: Option<VideoError>) {
+        // Opening it again after a failure of the encoder could ask the user once more.
+        #[cfg(target_os = "linux")]
+        if let Some(CaptureTarget::Portal(_)) = self.target() {
+            self.dismissed = true;
+        }
         *self.counters.capture_failure.lock() = failure;
         if !std::mem::replace(&mut self.source_closed, true) {
             tracing::info!("the capture source is closed");
@@ -967,9 +979,8 @@ impl Worker {
                 self.stick_to = None;
                 let hardware = info.is_some_and(|info| info.is_hardware());
                 // One that never worked, like a card that was not awake for the first start, gets
-                // another chance too, unless it said that it never will. That is what NVIDIA's
-                // encoder answers on laptops where the card shows nothing.
-                let hopeless = err.hresult() == Some(E_UNEXPECTED);
+                // another chance too, unless it said that it never will.
+                let hopeless = err.is_hopeless();
                 // A card that worked takes the place of one that only might.
                 let chance = situation.worked || !hopeless && self.comeback.is_none();
                 if hardware && chance {

@@ -1,5 +1,5 @@
 //! A window with a known picture, for measuring capture without looking at anyone's screen. It
-//! opens behind all others, does not take the focus, and prints its HWND.
+//! opens behind all others, does not take the focus, and prints its HWND or XID.
 //!
 //! Top row: a 32-bit picture counter as black and white blocks (most significant first). Below:
 //! eight colour bars, then moving noise and text-like lines.
@@ -10,21 +10,12 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, ReleaseDC, SRCCOPY, StretchDIBits,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_BOTTOM, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_SHOWWINDOW, SetWindowPos,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_POPUP,
-};
-use windows::core::w;
+#[cfg(target_os = "linux")]
+#[path = "test_window/linux.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "test_window/windows.rs"]
+mod system;
 
 /// White, yellow, cyan, green, magenta, red, blue, grey as 0xRRGGBB.
 const BARS: [u32; 8] = [
@@ -53,33 +44,8 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let window = unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance.into(),
-            lpszClassName: w!("FarscreenTestWindow"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-        CreateWindowExW(
-            WS_EX_NOACTIVATE,
-            class.lpszClassName,
-            w!("Farscreen test window"),
-            WS_POPUP,
-            100,
-            100,
-            size.0 as i32,
-            size.1 as i32,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )?
-    };
-    place(window, size)?;
-    println!("{}", window.0 as isize);
+    let window = system::open(size)?;
+    println!("{}", system::id(&window));
 
     let start = Instant::now();
     let interval = Duration::from_secs_f64(1.0 / fps);
@@ -87,27 +53,23 @@ fn main() -> anyhow::Result<()> {
     let mut count = 0u32;
     let mut pixels = Vec::new();
     while start.elapsed().as_secs_f64() < seconds {
-        let mut message = MSG::default();
-        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
-            unsafe { DispatchMessageW(&message) };
-        }
+        system::answer(&window)?;
         let elapsed = start.elapsed().as_secs_f64();
         if elapsed >= resize_after {
             resize_after = f64::INFINITY;
             size = resize;
-            place(window, size)?;
-            paint(window, size, count, &mut pixels);
+            system::place(&window, size)?;
+            paint(&window, size, count, &mut pixels)?;
         }
         if elapsed < still_after && Instant::now() >= next {
             next += interval;
             count += 1;
-            paint(window, size, count, &mut pixels);
+            paint(&window, size, count, &mut pixels)?;
         }
-        unsafe { DwmFlush() }?;
+        system::wait_for_refresh()?;
     }
     eprintln!("painted {count} pictures");
-    unsafe { DestroyWindow(window) }?;
-    Ok(())
+    system::close(window)
 }
 
 fn parse_size(text: &str) -> anyhow::Result<(usize, usize)> {
@@ -117,32 +79,12 @@ fn parse_size(text: &str) -> anyhow::Result<(usize, usize)> {
     Ok((width.parse()?, height.parse()?))
 }
 
-fn place(window: HWND, size: (usize, usize)) -> anyhow::Result<()> {
-    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_SHOWWINDOW;
-    unsafe {
-        SetWindowPos(
-            window,
-            Some(HWND_BOTTOM),
-            0,
-            0,
-            size.0 as i32,
-            size.1 as i32,
-            flags,
-        )?;
-    }
-    Ok(())
-}
-
-extern "system" fn window_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
-}
-
-fn paint(window: HWND, (width, height): (usize, usize), count: u32, pixels: &mut Vec<u32>) {
+fn paint(
+    window: &system::Window,
+    (width, height): (usize, usize),
+    count: u32,
+    pixels: &mut Vec<u32>,
+) -> anyhow::Result<()> {
     pixels.resize(width * height, 0);
     let mut noise = count.wrapping_mul(0x9e37_79b9) | 1;
     for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
@@ -178,37 +120,5 @@ fn paint(window: HWND, (width, height): (usize, usize), count: u32, pixels: &mut
             }
         }
     }
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let (w, h) = (width as i32, height as i32);
-    unsafe {
-        let dc = GetDC(Some(window));
-        let source = Some(pixels.as_ptr().cast());
-        StretchDIBits(
-            dc,
-            0,
-            0,
-            w,
-            h,
-            0,
-            0,
-            w,
-            h,
-            source,
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-        ReleaseDC(Some(window), dc);
-    }
+    system::show(window, (width, height), pixels)
 }

@@ -378,6 +378,7 @@ async fn secrets_that_cannot_be_opened_are_kept() {
 }
 
 /// The port of "the factory works without Electron".
+#[cfg(windows)]
 #[tokio::test(flavor = "local")]
 async fn a_new_local_state_is_made_once() {
     let temp = TempFolder::new();
@@ -409,6 +410,7 @@ async fn a_new_local_state_is_made_once() {
     );
 }
 
+#[cfg(windows)]
 #[tokio::test(flavor = "local")]
 async fn an_existing_local_state_is_never_changed() {
     for content in [
@@ -431,4 +433,98 @@ async fn an_existing_local_state_is_never_changed() {
         let written = read_json(&temp.path().join("farscreen.json"));
         assert_eq!(written["credentials"], json!({}), "{content}");
     }
+}
+
+/// Mode bits of a file or folder.
+#[cfg(target_os = "linux")]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).unwrap().mode() & 0o7777
+}
+
+/// As `a_new_local_state_is_made_once`, for the key file of Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn a_new_key_file_is_made_once() {
+    let temp = TempFolder::new();
+    let data = temp.path().join("Farscreen");
+    let key_file = data.join("secret.key");
+    let store = JsonStore::open(&data, "Desk");
+    store.set_value("x", Some(json!(1)));
+    store.flush().await.unwrap();
+    assert!(!key_file.exists(), "not before the first secret");
+    store.set_credential("a", Some(password("p")));
+    assert_eq!(store.credential("a"), Some(password("p")));
+    store.flush().await.unwrap();
+
+    let made = fs::read(&key_file).unwrap();
+    assert_eq!((made.len(), mode(&key_file)), (32, 0o600));
+    assert_eq!(files_in(&data), ["farscreen.json", "secret.key"]);
+
+    let again = JsonStore::open(&data, "Desk");
+    assert_eq!(again.credential("a"), Some(password("p")));
+    again.set_credential("b", Some(password("q")));
+    again.flush().await.unwrap();
+    assert_eq!(fs::read(&key_file).unwrap(), made, "never changed");
+    let sealed = read_json(&data.join("farscreen.json"))["credentials"]["b"].clone();
+    assert!(
+        sealed.as_str().unwrap().starts_with("djEw"),
+        "base64 of v10"
+    );
+}
+
+/// As `an_existing_local_state_is_never_changed`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn an_existing_key_file_is_never_changed() {
+    for content in [
+        "",
+        "too short",
+        "a key that is longer than the 32 bytes it has",
+    ] {
+        let temp = TempFolder::new();
+        let key_file = temp.path().join("secret.key");
+        fs::write(&key_file, content).unwrap();
+        let store = JsonStore::open(temp.path(), "Desk");
+        store.set_credential("a", Some(password("in-memory-secret")));
+        assert_eq!(
+            store.credential("a"),
+            Some(password("in-memory-secret")),
+            "kept for this run"
+        );
+        store.flush().await.unwrap();
+        assert_eq!(fs::read_to_string(&key_file).unwrap(), content);
+        let written = read_json(&temp.path().join("farscreen.json"));
+        assert_eq!(written["credentials"], json!({}), "{content}");
+    }
+}
+
+/// Other users of the computer read neither the folder nor the settings, also when both, or a
+/// temporary file of a crash, were there before with other rights.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn settings_are_for_their_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempFolder::new();
+    let file = file_in(temp.path());
+    let folder = file.parent().unwrap();
+    let store = open(&file);
+    store.set_value("x", Some(json!(1)));
+    store.flush().await.unwrap();
+    assert_eq!((mode(folder), mode(&file)), (0o700, 0o600));
+
+    let left = folder.join("farscreen.json.tmp");
+    fs::write(&left, "left by a crash").unwrap();
+    for path in [&left, &file] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+    let store = open(&file);
+    assert_eq!(mode(&file), 0o600, "closed when it is read");
+    assert_eq!(store.value("x"), Some(json!(1)));
+    store.set_value("x", Some(json!(2)));
+    store.flush().await.unwrap();
+    assert_eq!((mode(folder), mode(&file)), (0o700, 0o600));
+    assert_eq!(read_json(&file)["values"]["x"], 2);
+    assert_eq!(files_in(folder), ["farscreen.json"]);
 }

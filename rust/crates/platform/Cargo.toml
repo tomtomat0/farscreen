@@ -1,6 +1,6 @@
 [package]
 name = "farscreen-platform"
-description = "Virtual display, firewall check, remote input and other Windows services"
+description = "Virtual display, firewall check, remote input and other services of the system"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -42,6 +42,6 @@ windows = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
-libc.workspace = true
-x11rb.workspace = true
+futures-util.workspace = true
+x11rb = { workspace = true, features = ["screensaver", "xkb", "xtest"] }
 zbus.workspace = true

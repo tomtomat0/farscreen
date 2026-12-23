@@ -1,14 +1,17 @@
-//! Reading media files, encoding AAC and making JPEG pictures, all with parts of Windows.
+//! Reading media files, encoding AAC and making JPEG pictures, on Windows all with parts of it.
 //!
 //! [`FileReader`] decodes sound and pictures of a file, [`AacEncoder`] encodes sound for streams,
 //! [`jpeg()`] scales and packs a picture.
 //!
-//! COM stays up until the process ends, once any of them was used.
+//! On Windows, COM stays up until the process ends, once any of them was used. On Linux, GStreamer
+//! encodes AAC, and files other than AIFF are left to ffmpeg.
 
 mod aac;
 mod error;
 mod jpeg;
+#[cfg(windows)]
 mod mf;
+#[cfg(windows)]
 mod mfapi;
 mod reader;
 

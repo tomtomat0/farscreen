@@ -1,6 +1,9 @@
 //! What other programs and Windows tell the control window, with real windows but no browser and, for
 //! lack of assets, no tray icon. Messages are sent to our own windows; nothing here puts the PC to
-//! sleep or presses keys.
+//! sleep or presses keys. The same promises for Linux are in desktop.rs, x_server.rs
+//! and page.rs.
+
+#![cfg(windows)]
 
 use std::{
     ffi::c_void,

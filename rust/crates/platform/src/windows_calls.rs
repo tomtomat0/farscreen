@@ -2,12 +2,16 @@
 //! the sign-in entry and the file dialog. Tests replace each of them with a fake (see
 //! `Seams`); only `Platform::new` uses these.
 
+use crate::on_thread;
 use crate::seams::{Elevated, Elevator, Launcher, LoginStore, Picker, Power};
-use farscreen_core::Task;
+use farscreen_core::{AppInfo, Task};
 use farscreen_model::{ErrorCode, FarscreenError};
 use std::any::Any;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HANDLE, HWND, WAIT_OBJECT_0, WIN32_ERROR,
 };
@@ -36,24 +40,29 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
-/// Runs `work` on a thread of its own and waits for it without blocking the core thread. For
-/// calls that may wait on the user or hang, which the blocking pool must not hold.
-pub(crate) fn on_thread<T: Send + 'static>(
-    name: &str,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Task<io::Result<T>> {
-    let (done, result) = tokio::sync::oneshot::channel();
-    let spawned = std::thread::Builder::new()
-        .name(format!("farscreen-{name}"))
-        .spawn(move || {
-            let _ = done.send(work());
-        });
-    Box::pin(async move {
-        spawned?;
-        result
-            .await
-            .map_err(|_| io::Error::other("the helper thread broke"))
-    })
+/// The Windows folder, for programs of the system.
+pub(crate) fn system_root() -> String {
+    std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("windir"))
+        .unwrap_or_else(|_| r"C:\Windows".into())
+}
+
+pub(crate) fn real_seams(_app: &AppInfo) -> crate::seams::Seams {
+    use crate::{input, scripts, vdd};
+    crate::seams::Seams {
+        scripts: Rc::new(scripts::PowerShell::new()),
+        elevator: Rc::new(RunAs),
+        vdd: Rc::new(vdd::VddClient::new(vdd::VDD_PIPE)),
+        launcher: Rc::new(Shell),
+        power: Rc::new(PowerRequests),
+        login: Rc::new(RunKey),
+        picker: Rc::new(FileDialog),
+        sink: Arc::new(input::send::SendInputSink),
+        exe: std::env::current_exe().unwrap_or_default(),
+        input: input::InputTiming::default(),
+        switch_wait: Duration::from_secs(25),
+        switch_poll: Duration::from_millis(1500),
+    }
 }
 
 /// COM for the calling thread, single-threaded as the shell wants it.

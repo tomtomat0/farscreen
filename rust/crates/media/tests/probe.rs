@@ -8,13 +8,20 @@ use farscreen_media::source::BufferSource;
 use farscreen_model::{ErrorCode, FarscreenError, MediaKind};
 use serde_json::json;
 
+/// Where the files seem to be; the parsers only look at the name.
+const FOLDER: &str = if cfg!(windows) {
+    r"C:\media\"
+} else {
+    "/media/"
+};
+
 fn data(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
 fn probe(bytes: Vec<u8>, name: &str) -> Result<ProbeInfo, FarscreenError> {
-    probe_headers(&BufferSource::new(bytes), &format!("C:\\media\\{name}"))
+    probe_headers(&BufferSource::new(bytes), &format!("{FOLDER}{name}"))
 }
 
 fn ok(file: &str, name: &str) -> ProbeInfo {

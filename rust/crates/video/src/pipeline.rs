@@ -9,18 +9,19 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 use crate::capture::{Capture, CaptureTarget};
 use crate::catalog::{self, EncoderInfo};
 use crate::clock::Timestamp;
-use crate::d3d::{Adapter, AdapterId, Device, adapter_of, adapters};
+use crate::device::{Adapter, AdapterId, Device, adapter_of, adapters};
 use crate::encoder::{Profile, RateControl};
 use crate::error::{Result, VideoError};
 use crate::faults::{Faults, Spot};
 use crate::feed::FrameFeed;
 use crate::h264::{StreamConfig, annex_b_to_avcc};
-use crate::mf::Runtime;
+use crate::media::Runtime;
 use crate::outlet::Outlet;
 use crate::pacing::Pacing;
 use crate::signal::{PreciseTimer, Signal};
@@ -105,8 +106,9 @@ pub struct AccessUnit {
     /// fed picture keeps the time it was given, unless that is not later than the one before:
     /// then time goes on from there, at half speed until it has caught up.
     pub time: Timestamp,
-    /// When Windows drew the picture, or the time a fed picture was given. Stays the same while a
-    /// still picture is repeated.
+    /// When Windows or a Wayland desktop drew the picture, when it was read from the screen of an
+    /// X server, or the time a fed picture was given. Stays the same while a still picture is
+    /// repeated.
     pub picture_time: Timestamp,
     pub encoded: Timestamp,
     pub key: bool,
@@ -142,7 +144,9 @@ pub enum VideoEvent {
     },
     Frame(AccessUnit),
     /// The window was closed or the screen disconnected. The last picture is repeated until the
-    /// pipeline is stopped or gets another source.
+    /// pipeline is stopped or gets another source. On Linux with Wayland it also comes when the
+    /// user ends the sharing or does not allow it; that is not asked again before
+    /// [`Pipeline::set_source`].
     SourceClosed,
     /// No encoder works, or there was a panic in this crate or in the callback itself
     /// ([`VideoError::Panicked`]). The pipeline has ended.
@@ -188,6 +192,9 @@ pub(crate) type Sink = Arc<Outlet<VideoEvent>>;
 /// process keeps more: graphics drivers stay loaded, and Intel's leaks about three handles per
 /// encoder. Measured on a laptop with Intel and NVIDIA graphics: 128 MB private working set right
 /// after a stop, 47 MB after 13 s, 9.5 MB after 45 s, against 1 MB before the first pipeline.
+///
+/// On Linux this holds for encoders of a graphics card only. A software encoder opens within
+/// milliseconds and is closed at once.
 #[derive(Clone, Default)]
 pub struct VideoEngine {
     shared: Arc<Shared>,
@@ -222,8 +229,10 @@ fn cell<K: Eq + std::hash::Hash + Copy, T>(cells: &mut HashMap<K, Cell<T>>, key:
 /// The graphics device that a pipeline without a capture uses first. A producer that decodes on
 /// it saves a trip through ordinary memory for every picture, see
 /// [`CardPicture`](crate::CardPicture). It stays open while this exists, also in standby.
+#[cfg(windows)]
 pub struct GraphicsDevice(pub(crate) Arc<Device>);
 
+#[cfg(windows)]
 impl GraphicsDevice {
     pub fn d3d11(&self) -> &ID3D11Device {
         &self.0.d3d
@@ -237,8 +246,8 @@ impl VideoEngine {
 
     /// Every H.264 encoder of this computer in the order `EncoderChoice::Auto` tries them for
     /// `source`. The first call in a process can take more than a second, because Windows wakes
-    /// every graphics card for it; without it that second is part of the first start. Later calls
-    /// take a few milliseconds.
+    /// every graphics card for it, and on Linux each encoder is tried out; without it that second
+    /// is part of the first start. Later calls take a few milliseconds.
     pub fn encoders(source: Option<CaptureTarget>) -> Result<Vec<EncoderInfo>> {
         let _runtime = Runtime::enter()?;
         let adapters = adapters()?;
@@ -253,8 +262,9 @@ impl VideoEngine {
         self.shared.warm.clear(wait)
     }
 
-    /// See [`GraphicsDevice`]. Blocks while Windows opens the device, which can take half a
-    /// second when the graphics card sleeps.
+    /// See [`GraphicsDevice`]. Not on Linux, where pictures are in ordinary memory. Blocks while
+    /// Windows opens the device, which can take half a second when the graphics card sleeps.
+    #[cfg(windows)]
     pub fn graphics_device(&self) -> Result<GraphicsDevice> {
         crate::mf::start_com()?;
         let adapters = adapters()?;
@@ -434,7 +444,7 @@ impl Pipeline {
         self.send(Command::KeyFrame);
     }
 
-    /// Why the last [`VideoEvent::SourceClosed`] came: the error when Windows refused to capture
+    /// Why the last [`VideoEvent::SourceClosed`] came: the error when the system refused to capture
     /// a screen or window that may still be there (no permission, not supported, a failed call),
     /// `None` when the source is gone. Set before the event is sent; cleared when a source opens.
     pub fn capture_failure(&self) -> Option<VideoError> {

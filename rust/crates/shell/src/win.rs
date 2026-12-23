@@ -12,13 +12,16 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            WindowsAndMessaging::{GetWindowRect, PostMessageW},
+            WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_APP},
         },
     },
     core::PCWSTR,
 };
 
 use crate::placement::{Display, Rect};
+
+/// Wakes the control window up when requests wait.
+pub const WM_WAKE: u32 = WM_APP + 1;
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(once(0)).collect()

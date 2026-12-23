@@ -391,6 +391,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, .source-card:fo
   gap: 12px;
 }
 .source-grid:empty { display: none; }
+.source-hint { margin-bottom: 12px; color: var(--muted); font-size: 14px; }
 @media (min-width: 560px) { .source-grid { grid-template-columns: 1fr 1fr 1fr; } }
 
 .source-card {
@@ -457,6 +458,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, .source-card:fo
   white-space: nowrap;
 }
 .windows .source-name { font-weight: 500; }
+.source-name.whole { white-space: normal; }
 
 .chip-row { display: flex; margin-top: 12px; }
 .source-chip {

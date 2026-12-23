@@ -10,6 +10,15 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::rc::Rc;
 use tokio::net::UdpSocket;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "linux")]
+use linux::{bind_address, bind_shared, goes_on};
+#[cfg(windows)]
+use windows::{bind_address, bind_shared, goes_on};
+
 /// Where discovery listens and sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketOptions {
@@ -17,6 +26,8 @@ pub struct SocketOptions {
     pub enabled: bool,
     /// Listen on every address, as the installed app does. Otherwise only on the addresses that
     /// `NetworkInfo` lists, so a test run with 127.0.0.1 never makes Windows ask about the firewall.
+    /// On Linux the shared ports are bound to their group either way and join it only on the
+    /// addresses that `NetworkInfo` lists.
     pub listen_any: bool,
     /// Group and port of mDNS.
     pub mdns: SocketAddrV4,
@@ -51,15 +62,14 @@ pub(crate) type Deliver = Rc<dyn Fn(Packet) -> bool>;
 const MAX_PACKET: usize = 1400;
 const MDNS_TTL: u32 = 255;
 const SSDP_TTL: u32 = 4;
-/// Windows reports a datagram larger than the buffer as an error (WSAEMSGSIZE).
-const WSAEMSGSIZE: i32 = 10040;
 
 struct MdnsLink {
     /// Shares the mDNS port: hears announcements and multicast answers. `None` when it is taken.
     shared: Option<Rc<UdpSocket>>,
-    /// Own port: answers come back by unicast. Works when the mDNS port is not available, and
-    /// also when the firewall drops inbound multicast, because replies to our own datagrams are
-    /// let in.
+    /// Own port: answers come back by unicast. Works when the mDNS port is not available, and on
+    /// Windows also when the firewall drops inbound multicast, because replies to our own
+    /// datagrams are let in. Linux does not see an answer from another address than the group as
+    /// such a reply: a firewall that drops everything unasked drops it too.
     own: Option<Rc<UdpSocket>>,
 }
 
@@ -81,10 +91,12 @@ fn udp(
     join: &[(Ipv4Addr, Ipv4Addr)],
 ) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let bind = SockAddr::from(bind);
     if shared {
-        socket.set_reuse_address(true)?;
+        bind_shared(&socket, &bind)?;
+    } else {
+        socket.bind(&bind)?;
     }
-    socket.bind(&SockAddr::from(bind))?;
     // Without its interface a multicast send would leave through the default one, to the LAN.
     socket.set_multicast_if_v4(&interface)?;
     socket.set_multicast_ttl_v4(ttl)?;
@@ -123,9 +135,7 @@ async fn read(
                     return Ok(());
                 }
             }
-            // Windows reports an ICMP "port unreachable" for an earlier send this way.
-            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
-            Err(error) if error.raw_os_error() == Some(WSAEMSGSIZE) => {}
+            Err(error) if goes_on(&error) => {}
             Err(error) => {
                 tracing::debug!("a discovery socket stopped: {error}");
                 return Ok(());
@@ -158,11 +168,7 @@ impl Sockets {
         let mut mdns = Vec::new();
         for &address in addresses {
             let shared_at = SocketAddrV4::new(
-                if options.listen_any {
-                    Ipv4Addr::UNSPECIFIED
-                } else {
-                    address
-                },
+                bind_address(mdns_group, address, options.listen_any),
                 options.mdns.port(),
             );
             let join = [(mdns_group, address)];
@@ -210,11 +216,7 @@ impl Sockets {
         };
         let mut kept = Vec::new();
         for (interface, join) in listeners {
-            let at = if options.listen_any {
-                Ipv4Addr::UNSPECIFIED
-            } else {
-                interface
-            };
+            let at = bind_address(ssdp_group, interface, options.listen_any);
             let listener = udp(
                 SocketAddrV4::new(at, port),
                 true,

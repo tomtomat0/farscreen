@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use super::source::{
-    Consumer, Consumers, POLL, PcmSink, PcmSource, PcmSpec, Subscription, prioritize,
-};
+use super::priority::prioritize;
+use super::source::{Consumer, Consumers, POLL, PcmSink, PcmSource, PcmSpec, Subscription};
 use crate::AudioError;
 use crate::wait::{Event, Timer, wait};
 

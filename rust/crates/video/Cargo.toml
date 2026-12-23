@@ -56,10 +56,11 @@ windows = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
+futures-util.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true
 gstreamer.workspace = true
 jpeg-encoder.workspace = true
 libc.workspace = true
 tokio.workspace = true
-x11rb.workspace = true
+x11rb = { workspace = true, features = ["composite", "damage", "randr", "shm", "xfixes"] }

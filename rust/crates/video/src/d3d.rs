@@ -1,6 +1,5 @@
 //! Graphics adapters and the Direct3D 11 device that capture, scaling and encoding share.
 
-use bytes::Bytes;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::{HMODULE, HWND, LUID};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -25,6 +24,7 @@ use windows::core::Interface;
 use crate::capture::CaptureTarget;
 use crate::error::{Context, Result, VideoError};
 use crate::geometry::Size;
+use crate::planes::Planes;
 
 /// Identifies a graphics adapter until the next restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,6 +103,11 @@ pub(crate) fn adapter_of(target: Option<CaptureTarget>, adapters: &[Adapter]) ->
         .find(|adapter| monitor.is_some_and(|monitor| adapter.monitors.contains(&monitor)))
         .or_else(|| adapters.iter().find(|adapter| !adapter.monitors.is_empty()))
         .or_else(|| adapters.first())
+}
+
+/// The adapter with this id.
+pub(crate) fn adapter_with(id: AdapterId, adapters: &[Adapter]) -> Option<&Adapter> {
+    adapters.iter().find(|adapter| adapter.id == id)
 }
 
 pub(crate) struct Device {
@@ -316,32 +321,7 @@ pub(crate) fn texture_size(texture: &ID3D11Texture2D) -> Size {
     Size::new(desc.Width, desc.Height)
 }
 
-/// A whole texture in ordinary memory, either NV12 or BGRA.
-#[derive(Clone)]
-pub(crate) struct Planes {
-    pub data: Bytes,
-    pub stride: usize,
-    pub size: Size,
-    pub nv12: bool,
-}
-
 impl Planes {
-    /// Bytes of a row that count, and the number of rows over all planes. NV12 has the rows of
-    /// brightness, then half as many rows of colour with the same stride.
-    fn rows(size: Size, nv12: bool) -> (usize, usize) {
-        let (width, height) = (size.width as usize, size.height as usize);
-        match nv12 {
-            true => (width, height / 2 * 3),
-            false => (width * 4, height),
-        }
-    }
-
-    /// How long `data` has to be.
-    pub fn needed(&self) -> usize {
-        let (length, rows) = Self::rows(self.size, self.nv12);
-        rows.saturating_sub(1) * self.stride + length
-    }
-
     /// Of a texture that can hold it.
     pub fn desc(&self) -> D3D11_TEXTURE2D_DESC {
         D3D11_TEXTURE2D_DESC {

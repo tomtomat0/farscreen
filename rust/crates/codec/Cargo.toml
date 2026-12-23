@@ -41,6 +41,5 @@ windows-core.workspace = true
 windows = { workspace = true, features = ["Win32_System_ProcessStatus"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gstreamer-app.workspace = true
 gstreamer.workspace = true
 jpeg-encoder.workspace = true

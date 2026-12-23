@@ -5,13 +5,14 @@
  *
  *   node test/remote/serve.ts [port]      then open http://127.0.0.1:<port>/remote#k=PAIRINGKEY_0123456789ab
  *   (or type the code 246810)
+ * FARSCREEN_FAKE=wayland gives the computer the sources that Linux lists on Wayland.
  */
 import { copyFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
-import { FakeComputer } from './fake.ts'
+import { FakeComputer, sampleState, waylandState } from './fake.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const out = join(tmpdir(), 'farscreen-remote-preview')
@@ -36,7 +37,7 @@ copyFileSync(join(root, 'src/web/remote/index.html'), join(out, 'remote.html'))
 copyFileSync(join(root, 'src/web/remote/remote.css'), join(out, 'remote.css'))
 
 const port = Number(process.argv.find(a => /^\d+$/.test(a)) ?? 4805)
-const fake = await new FakeComputer({ port, staticDir: out, log: process.argv.includes('--log') }).start()
+const fake = await new FakeComputer({ port, staticDir: out, state: process.env.FARSCREEN_FAKE === 'wayland' ? waylandState() : sampleState(), log: process.argv.includes('--log') }).start()
 fake.update(s => {
   s.notices = [{ id: 'n1', level: 'warning', text: 'Bedroom TV asks for a code. Type it on the computer.', at: Date.now() }]
 })

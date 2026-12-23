@@ -146,7 +146,7 @@ function Main(p: { state: RemoteState }): JSX.Element {
       ) : null}
       <Notices notices={state.notices} />
       <main class="content" aria-busy={offline}>
-        {shown === 'send' ? <SendView state={state} /> : shown === 'files' ? <FilesView state={state} /> : <ControlView />}
+        {shown === 'send' ? <SendView state={state} /> : shown === 'files' ? <FilesView state={state} /> : <ControlView platform={state.platform} />}
       </main>
       <nav class="tabs" aria-label="Sections">
         <TabButton tab="send" current={shown} icon="send" label="Send" onChoose={choose} dot={isSending(state)} />

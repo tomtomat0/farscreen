@@ -1,7 +1,7 @@
 /** Everything the windows work out from the app state, kept free of the DOM so it can be tested. */
-import { sameSource } from '../shared/model.ts'
+import { portalSource, sameSource } from '../shared/model.ts'
 import type {
-  AppState, CaptureSource, MediaItem, MediaQueueState, PlaybackStatus, Receiver, Session, SourceSpec, VirtualDisplayInfo,
+  AppState, CaptureSource, MediaItem, MediaQueueState, PlaybackStatus, Receiver, Session, SourceSpec, UpdateInfo, VirtualDisplayInfo,
 } from '../shared/model.ts'
 
 // ---- time and numbers -----------------------------------------------------------------------
@@ -60,13 +60,34 @@ export function sourcePhrase(source: SourceSpec | null, state: Pick<AppState, 's
     const count = state.queue.items.length
     return count === 0 ? 'files' : count === 1 ? '1 file' : `${count} files`
   }
+  const portal = portalSource(source)
+  if (portal) return portal === 'virtual' ? 'an extra screen' : portal === 'new' ? 'another screen or window' : 'a screen or window'
   return findCapture(source, state.sources)?.name ?? (source.kind === 'display' ? 'a screen' : 'a window')
+}
+
+/**
+ * What stands in place of the picture's size for a source that the desktop's own dialog picks;
+ * null for every other source. "The one you chose last time" is only said while there is one,
+ * which is when the entry for choosing another is listed.
+ */
+export function portalNote(source: SourceSpec | null, state: Pick<AppState, 'sources' | 'sessions'>): string | null {
+  const portal = portalSource(source)
+  if (!portal) return null
+  if (portal === 'virtual') return 'A screen that exists only on the device you send to'
+  const live = state.sessions.some(s => (s.state === 'active' || s.state === 'paused') && portalSource(s.source) === portal)
+  if (live) return 'What you chose in your desktop’s dialog'
+  const again = portal === 'chosen' && state.sources.some(s => portalSource(s) === 'new')
+  return again ? 'The one you chose last time' : 'Your desktop asks which one when sending starts'
 }
 
 // ---- extra screen ---------------------------------------------------------------------------
 
 /** Second line of the "Extra screen" row. The compact row has no room for driver instructions. */
 export function extendedDisplayNote(v: VirtualDisplayInfo, platform: AppState['platform'], full: boolean): string {
+  if (platform === 'linux') {
+    if (v.active) return 'Your desktop sees one more screen. Move windows onto it.'
+    return v.hint ?? 'Adds a screen that exists only on the device you send to. This needs Wayland and a desktop that offers it.'
+  }
   const own = v.active
     ? 'Windows sees one more screen. Choose it above and move windows onto it.'
     : v.driverInstalled
@@ -78,17 +99,70 @@ export function extendedDisplayNote(v: VirtualDisplayInfo, platform: AppState['p
 }
 
 /**
- * Switching the extra screen adds or removes a Windows display, which ends or restarts sending
+ * Switching the extra screen adds or removes a display of the system, which ends or restarts sending
  * a screen or a window. Returns the question to ask first, or null when nothing would be disturbed.
  */
-export function extendedDisplayWarning(state: Pick<AppState, 'sessions' | 'receivers'>, enabling: boolean): string | null {
+export function extendedDisplayWarning(
+  state: Pick<AppState, 'sessions' | 'receivers'>, enabling: boolean, platform: AppState['platform'] = 'win32',
+): string | null {
   const affected = state.sessions.filter(s => s.state !== 'error' && (s.source.kind === 'display' || s.source.kind === 'window'))
   if (affected.length === 0) return null
   const names = affected.map(s => state.receivers.find(r => r.id === s.receiverId)?.name ?? 'a device')
   const target = names.length === 1 ? names[0] : `${names.length} devices`
+  const system = platform === 'linux' ? 'Your desktop' : 'Windows'
   return enabling
-    ? `Windows adds a screen and rearranges the others, so sending to ${target} may restart. Continue?`
-    : `Windows removes a screen, so sending to ${target} may stop. Continue?`
+    ? `${system} adds a screen and rearranges the others, so sending to ${target} may restart. Continue?`
+    : `${system} removes a screen, so sending to ${target} may stop. Continue?`
+}
+
+// ---- firewall -------------------------------------------------------------------------------
+
+export interface FirewallCommand {
+  /** The firewall the command is for. */
+  tool: string
+  command: string
+}
+
+/** Commands that open the port in use, for the two firewalls Linux systems come with. Empty while the server is not running. */
+export function firewallCommands(port: number): FirewallCommand[] {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return []
+  return [
+    { tool: 'ufw (Ubuntu, Debian, Mint)', command: `sudo ufw allow ${port}/tcp` },
+    { tool: 'firewalld (Fedora, openSUSE)', command: `sudo firewall-cmd --permanent --add-port=${port}/tcp && sudo firewall-cmd --reload` },
+  ]
+}
+
+// ---- updates --------------------------------------------------------------------------------
+
+export const REPO_URL = 'https://github.com/tomtomat0/farscreen'
+
+export function lastChecked(update: UpdateInfo): string | null {
+  return update.checkedAt ? new Date(update.checkedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : null
+}
+
+/** What the settings page of the Linux version says about updates. `ready` means there: nothing is downloaded. */
+export function linuxUpdateHelp(update: UpdateInfo, automatic: boolean): string {
+  const checked = lastChecked(update)
+  switch (update.status) {
+    case 'unavailable':
+      return 'This copy does not look for new versions. You find them on GitHub.'
+    case 'checking':
+    case 'downloading':
+      return 'Looking for a new version…'
+    case 'ready':
+      return `Farscreen ${update.version} is available. Download it from the release page and install it over this version.`
+    case 'error':
+      return update.error ?? 'Farscreen could not look for a new version.'
+    default:
+      return checked ? `Farscreen is up to date. Last checked ${checked}.`
+        : automatic ? 'Farscreen looks for new versions on GitHub.'
+        : 'Farscreen does not look for new versions by itself. Use Check now.'
+  }
+}
+
+/** Release page of a version. The version comes from the network, so anything odd gets the list of releases. */
+export function releasePage(version: string | undefined): string {
+  return version && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version) ? `${REPO_URL}/releases/tag/v${version}` : `${REPO_URL}/releases`
 }
 
 // ---- addresses ------------------------------------------------------------------------------
@@ -195,7 +269,8 @@ export function isSending(sessions: Session[]): boolean {
 export function describeSession(session: Session): string {
   switch (session.state) {
     case 'connecting':
-      return 'Connecting…'
+      // The desktop's dialog is open now, or opens in a moment; it may be behind another window.
+      return portalSource(session.source) ? 'Connecting… Your desktop may ask first.' : 'Connecting…'
     case 'reconnecting':
       return session.error ? `Reconnecting. ${session.error}` : 'Connection lost, trying again…'
     case 'error':
@@ -256,6 +331,7 @@ export function acceleratorFrom(e: KeyPress): string | null {
   return parts.filter(Boolean).join('+')
 }
 
-export function shortcutLabel(accelerator: string): string {
-  return accelerator.split('+').map(p => (p === 'CommandOrControl' ? 'Ctrl' : p === 'Super' ? 'Windows' : p === 'Plus' ? '+' : p)).join(' + ')
+export function shortcutLabel(accelerator: string, platform: AppState['platform'] = 'win32'): string {
+  const superKey = platform === 'linux' ? 'Super' : 'Windows'
+  return accelerator.split('+').map(p => (p === 'CommandOrControl' ? 'Ctrl' : p === 'Super' ? superKey : p === 'Plus' ? '+' : p)).join(' + ')
 }

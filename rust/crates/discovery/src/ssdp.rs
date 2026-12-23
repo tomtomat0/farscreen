@@ -132,11 +132,17 @@ pub fn usn_device(usn: &str) -> String {
     usn.split("::").next().unwrap_or_default().to_lowercase()
 }
 
+/// The system as UPnP wants it named, with some version.
+#[cfg(windows)]
+const SYSTEM: &str = "Windows/10";
+#[cfg(target_os = "linux")]
+const SYSTEM: &str = "Linux/6";
+
 /// An M-SEARCH for one target.
 pub fn search_request(group: SocketAddrV4, target: &str) -> String {
     format!(
         "M-SEARCH * HTTP/1.1\r\nHOST: {group}\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {target}\r\n\
-         USER-AGENT: Windows/10 UPnP/1.1 Farscreen/1\r\n\r\n"
+         USER-AGENT: {SYSTEM} UPnP/1.1 Farscreen/1\r\n\r\n"
     )
 }
 

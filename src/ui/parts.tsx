@@ -5,7 +5,8 @@ import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } fro
 import type { Command, CommandResult } from '../shared/commands.ts'
 import type { AppState, CaptureSource, MediaKind, Receiver } from '../shared/model.ts'
 import { encodeQr, qrSvgPath } from '../shared/qr.ts'
-import { addressParts } from './logic.ts'
+import { portalSource } from '../shared/model.ts'
+import { addressParts, firewallCommands, releasePage } from './logic.ts'
 
 // ---- context --------------------------------------------------------------------------------
 
@@ -223,7 +224,9 @@ export function useTicker(active: boolean, ms: number): number {
 
 /** Live picture of a display or window; falls back to an icon until (or unless) one is available. */
 export function Thumb({ source, large }: { source: CaptureSource; large?: boolean }): JSX.Element {
-  const url = useApp().thumb(source)
+  const { thumb } = useApp()
+  // Asking for a picture of these would find none: the desktop's dialog decides what they show.
+  const url = portalSource(source) ? '' : thumb(source)
   const [failed, setFailed] = useState('')
   const usable = url !== '' && failed !== url
   return (
@@ -297,7 +300,23 @@ export function Qr({ text, label }: { text: string; label: string }): JSX.Elemen
   )
 }
 
-export function CopyText({ text, what }: { text: string; what: string }): JSX.Element {
+/** Copies `text`; false when the page may not. WebKitGTK offers `navigator.clipboard` to some pages only. */
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text).then(() => true, () => false)
+  const before = document.activeElement as HTMLElement | null
+  const field = document.createElement('textarea')
+  field.value = text
+  field.className = 'offscreen'
+  document.body.append(field)
+  field.select()
+  const done = document.execCommand('copy')
+  field.remove()
+  before?.focus({ preventScroll: true })
+  return done
+}
+
+/** Text with a copy button. An address may break after its slashes, a command only where it has spaces. */
+export function CopyText({ text, what, command }: { text: string; what: string; command?: boolean }): JSX.Element {
   const [copied, setCopied] = useState(false)
   useEffect(() => {
     if (!copied) return
@@ -306,10 +325,12 @@ export function CopyText({ text, what }: { text: string; what: string }): JSX.El
   }, [copied])
   return (
     <div class="copy-text">
-      <span class="address">{addressParts(text).map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>)}</span>
+      {command
+        ? <code class="address">{text}</code>
+        : <span class="address">{addressParts(text).map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>)}</span>}
       <button
         type="button" class="button quiet"
-        onClick={() => void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => undefined)}
+        onClick={() => void copyToClipboard(text).then(done => done && setCopied(true))}
         aria-label={`Copy ${what}`}
       >
         <Icon name={copied ? 'check' : 'copy'} size={16} />
@@ -331,11 +352,22 @@ export function HelpLink({ url, children }: { url: string; children: ComponentCh
 
 export const FIREWALL_HELP = 'https://support.microsoft.com/en-us/search/results?query=allow+an+app+through+windows+firewall'
 
-/** Shown once a new version has downloaded. */
+/** Shown once a new version has downloaded; on Linux, where Farscreen does not install it, once there is one. */
 export function UpdateReady(): JSX.Element | null {
   const { state, run } = useApp()
   const update = state.update
   if (update?.status !== 'ready') return null
+  if (state.platform === 'linux') {
+    return (
+      <div class="notice info" role="status">
+        <Icon name="info" />
+        <div>
+          <p><strong>Farscreen {update.version} is available.</strong> Download it from the release page and install it over this version.</p>
+          <HelpLink url={releasePage(update.version)}>Open the release page</HelpLink>
+        </div>
+      </div>
+    )
+  }
   return (
     <div class="notice info" role="status">
       <Icon name="info" />
@@ -350,9 +382,38 @@ export function UpdateReady(): JSX.Element | null {
   )
 }
 
+/** The commands that open the port in use, one per firewall. */
+export function FirewallCommands(): JSX.Element {
+  const { state } = useApp()
+  return (
+    <>
+      {firewallCommands(state.server.port).map(({ tool, command }) => (
+        <div key={tool} class="command">
+          <span class="muted">{tool}</span>
+          <CopyText text={command} what={`command for ${tool}`} command />
+        </div>
+      ))}
+    </>
+  )
+}
+
 export function FirewallWarning(): JSX.Element | null {
   const { state } = useApp()
   if (!state.server.firewallBlocked) return null
+  if (state.platform === 'linux') {
+    return (
+      <div class="notice warning" role="status">
+        <Icon name="warning" />
+        <div>
+          <p>
+            <strong>The firewall of this computer seems to block Farscreen.</strong> Other devices cannot load what you send. Allow port{' '}
+            {state.server.port} with the command for your firewall:
+          </p>
+          <FirewallCommands />
+        </div>
+      </div>
+    )
+  }
   return (
     <div class="notice warning" role="status">
       <Icon name="warning" />

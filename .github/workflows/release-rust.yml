@@ -1,6 +1,7 @@
-# Builds the Rust version and its installer (ARCHITECTURE.md section 7.3). Pushing a tag such as
-# v0.2.0-alpha.1 publishes it: a draft gets the installer, its blockmap and latest.yml, and only
-# then is published, so a release is never visible without its latest.yml.
+# Builds the Rust version with its Windows installer (ARCHITECTURE.md section 7.3) and its Linux
+# packages (rust/LINUX.md). Pushing a tag such as v0.2.0-alpha.1 publishes them once both systems
+# are done: a draft gets the installer, its blockmap and latest.yml, the .deb, the .rpm, the .tar.gz
+# and latest-linux.yml, and only then is published, so a release is never visible without its files.
 # Opt-in builds (v0.1.0-rust.N) become pre-releases that are never "Latest"; every other tag is a
 # full release shown as Latest, as release.yml did for the Electron version.
 # A push to main, or a run by hand, builds and tests the same without publishing.
@@ -13,22 +14,26 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
-  RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-gnu
   CARGO_TERM_COLOR: never
 
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      RUST_TOOLCHAIN: 1.100.1-x86_64-pc-windows-gnu
     defaults:
       run:
         shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
     steps:
       - uses: actions/checkout@v4
 
@@ -152,12 +157,168 @@ jobs:
             out/release-rust-logs/*
           if-no-files-found: warn
 
+  # Ubuntu 22.04 has the oldest glibc we support (2.35): what is built here runs on everything newer.
+  linux:
+    runs-on: ubuntu-22.04
+    env:
+      RUST_TOOLCHAIN: 1.100.1-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Build packages, and what the tests run against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libpulse-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pipewire ffmpeg \
+            xvfb xauth openbox xdotool dbus dbus-x11 python3-dbusmock pulseaudio pulseaudio-utils \
+            rpm desktop-file-utils appstream lintian shellcheck
+
+      - name: Install
+        run: npm ci
+
+      # The pages of the panel and the phone remote, which the Rust release build embeds.
+      - name: Build pages
+        run: npm run build
+
+      - name: TypeScript tests
+        run: npm test
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+          ldd --version | head -n 1
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: rust-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: rust-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: cargo fmt
+        working-directory: rust
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        working-directory: rust
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # With a display and a session bus of their own, as on a desktop with X11.
+      - name: cargo test
+        working-directory: rust
+        run: xvfb-run -a -s '-screen 0 1280x720x24' dbus-run-session -- cargo test --workspace --locked
+
+      - name: Release build
+        working-directory: rust
+        env:
+          FARSCREEN_RELEASE: '1'
+        run: cargo build --release --locked -p farscreen-app
+
+      - name: Release script tests
+        run: |
+          shellcheck install.sh rust/installer/linux/*.sh
+          node --test rust/installer/tests
+
+      - name: Third-party notices are up to date
+        run: node scripts/release-linux.mjs notices --check
+
+      # Checks the program (glibc, libraries, stripped) and opens the packages again. Runs without a
+      # tag are dry runs. What lintian says is only shown: its rules are for Debian's own packages.
+      - name: Packages
+        run: |
+          dry=""
+          [ "${GITHUB_REF_TYPE}" = "tag" ] || dry="--dry-run"
+          node scripts/release-linux.mjs build --bin rust/target/release/Farscreen --out out/release-linux $dry
+          lintian --fail-on none out/release-linux/*.deb
+
+      # On this throwaway machine: apt finds everything the package needs, the installed program
+      # starts and answers, and nothing of it is left after it was removed.
+      - name: Install, start and remove
+        timeout-minutes: 10
+        run: |
+          sudo apt-get install -y --no-install-recommends "$PWD"/out/release-linux/*.deb
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          xvfb-run -a dbus-run-session -- farscreen --hidden > "$RUNNER_TEMP/farscreen.log" 2>&1 &
+          run=$!
+          ok=""
+          for _ in $(seq 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:4747/api/info; then ok=1; break; fi
+            kill -0 "$run" 2>/dev/null || break
+            sleep 1
+          done
+          kill "$run" 2>/dev/null || true
+          if [ -z "$ok" ]; then cat "$RUNNER_TEMP/farscreen.log"; echo "Farscreen did not answer" >&2; exit 1; fi
+          sudo apt-get remove -y farscreen
+          left=$(find /usr/bin /usr/share/applications /usr/share/icons /usr/share/metainfo -name '*farscreen*')
+          if [ -n "$left" ]; then echo "left behind: $left" >&2; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: packages-linux
+          path: out/release-linux/*
+          if-no-files-found: warn
+
+  # Only this job may write to the repository. It starts when both systems have passed.
+  publish:
+    needs: [windows, linux]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-rust
+          path: out
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-linux
+          path: out/release-linux
+
+      # Before anything is created: every file is here, and the Linux ones have the hashes of their
+      # latest-linux.yml.
+      - name: Check the files
+        env:
+          VERSION: ${{ needs.windows.outputs.version }}
+        run: |
+          ls -l out/release-rust out/release-linux
+          for f in "Farscreen-Setup-$VERSION.exe" "Farscreen-Setup-$VERSION.exe.blockmap" latest.yml; do
+            test -s "out/release-rust/$f" || { echo "out/release-rust/$f is missing" >&2; exit 1; }
+          done
+          node scripts/release-linux.mjs check --dir out/release-linux
+
       - name: Publish
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-          CHANNEL: ${{ steps.version.outputs.channel }}
+          VERSION: ${{ needs.windows.outputs.version }}
+          CHANNEL: ${{ needs.windows.outputs.channel }}
         run: |
           tag="v$VERSION"
           if [ "$CHANNEL" = "rust" ]; then flags="--prerelease --latest=false"; else flags="--latest"; fi
@@ -166,16 +327,17 @@ jobs:
           gh release create "$tag" --draft --verify-tag --title "Farscreen $VERSION" "${text[@]}" $flags
           gh release upload "$tag" out/release-rust/Farscreen-Setup-$VERSION.exe \
             out/release-rust/Farscreen-Setup-$VERSION.exe.blockmap out/release-rust/latest.yml
+          mapfile -t linux < <(node scripts/release-linux.mjs files)
+          gh release upload "$tag" "${linux[@]/#/out/release-linux/}"
           gh release edit "$tag" --draft=false $flags
 
       # Ask GitHub what was published: not a draft, pre-release only for opt-in builds, "Latest"
-      # exactly when wanted, and the three files with the sizes built here.
+      # exactly when wanted, and the files of both systems, no others, with the sizes built here.
       - name: Check what was published
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-          CHANNEL: ${{ steps.version.outputs.channel }}
+          VERSION: ${{ needs.windows.outputs.version }}
+          CHANNEL: ${{ needs.windows.outputs.channel }}
         run: |
           tag="v$VERSION"
           gh release view "$tag" --json isDraft,isPrerelease,assets > release.json
@@ -190,13 +352,17 @@ jobs:
             if (r.isPrerelease !== optIn) problems.push(`pre-release is ${r.isPrerelease}`)
             if ((latest === tag) === optIn) problems.push(`Latest is ${latest}`)
             const v = tag.slice(1)
-            for (const name of [`Farscreen-Setup-${v}.exe`, `Farscreen-Setup-${v}.exe.blockmap`, "latest.yml"]) {
+            const files = [
+              ...[`Farscreen-Setup-${v}.exe`, `Farscreen-Setup-${v}.exe.blockmap`, "latest.yml"].map(n => ["out/release-rust", n]),
+              ...[`farscreen_${v}_amd64.deb`, `farscreen-${v}-1.x86_64.rpm`, `farscreen-${v}-linux-x86_64.tar.gz`, "latest-linux.yml"].map(n => ["out/release-linux", n]),
+            ]
+            for (const [dir, name] of files) {
               const asset = r.assets.find(a => a.name === name)
-              const local = fs.statSync(`out/release-rust/${name}`).size
+              const local = fs.statSync(`${dir}/${name}`).size
               if (!asset) problems.push(`${name} missing`)
               else if (asset.size !== local) problems.push(`${name} has ${asset.size} bytes, built ${local}`)
             }
-            if (r.assets.length !== 3) problems.push(`${r.assets.length} files instead of 3`)
+            if (r.assets.length !== files.length) problems.push(`${r.assets.length} files instead of ${files.length}`)
             if (problems.length) { console.error(problems.join("\n")); process.exit(1) }
             console.log(`${tag}: published, pre-release ${r.isPrerelease}, Latest ${latest}`)
           ' "$tag" "$CHANNEL" "$latest"
@@ -204,5 +370,4 @@ jobs:
       # Section 7.1: the Electron versions read only the newest entries of releases.atom; when
       # opt-in builds push the last alpha out, they report "No published versions on GitHub".
       - name: Electron versions still find a release
-        if: startsWith(github.ref, 'refs/tags/')
         run: node scripts/release-rust.mjs check-feed "https://github.com/$GITHUB_REPOSITORY/releases.atom"

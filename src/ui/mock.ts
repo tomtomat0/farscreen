@@ -2,6 +2,7 @@
  * Stand-in for the main process, so the windows can be opened in an ordinary browser:
  *   node scripts/build.mjs --dev, serve dist/ui, open index.html?window=panel&scene=sending
  * Scenes: idle, sending, media, files, empty, prompt, trouble (also: Bluetooth is off). Add theme=dark or window=settings.
+ * platform=linux shows the Linux version on X11, platform=wayland with the sources that the desktop's dialog picks.
  * Only functions are exported and nothing runs on import, so production builds drop this file.
  */
 import type { Command, CommandResult } from '../shared/commands.ts'
@@ -48,6 +49,14 @@ function sources(): CaptureSource[] {
   ]
 }
 
+function portalSources(): CaptureSource[] {
+  return [
+    { kind: 'display', sourceId: 'screen:portal', name: 'Shared screen or window', thumbVersion: 0 },
+    { kind: 'display', sourceId: 'screen:portal-new', name: 'Choose another screen or window', thumbVersion: 0 },
+    { kind: 'display', sourceId: 'screen:portal-virtual', name: 'Extra screen', virtual: true, thumbVersion: 0 },
+  ]
+}
+
 function items(): MediaItem[] {
   const item = (id: string, name: string, kind: MediaItem['kind'], extra: Partial<MediaItem>): MediaItem => ({
     id, path: `C:\\Videos\\${name}`, name, title: name.replace(/\.\w+$/, ''), kind, sizeBytes: 734_000_000, mime: 'video/mp4', subtitles: [], ...extra,
@@ -70,7 +79,7 @@ function session(receiverId: string, extra: Partial<Session> = {}): Session {
   }
 }
 
-function initialState(scene: string, theme: string | null): AppState {
+function initialState(scene: string, theme: string | null, system: string | null): AppState {
   const state: AppState = {
     appVersion: '0.1.0-alpha.2',
     platform: 'win32',
@@ -93,6 +102,13 @@ function initialState(scene: string, theme: string | null): AppState {
     bluetooth: 'on',
     panelPinned: false,
     update: { status: 'idle', checkedAt: Date.now() },
+  }
+  if (system === 'linux' || system === 'wayland') {
+    state.platform = 'linux'
+    state.tools = { ffmpegPath: '/usr/bin/ffmpeg', ffmpegVersion: '6.1.1', ffprobePath: '/usr/bin/ffprobe' }
+    state.virtualDisplay.hint = system === 'linux' ? 'An extra screen needs Wayland. This desktop runs on X11.' : undefined
+    if (system === 'wayland') state.sources = portalSources()
+    state.update = { status: 'ready', version: '0.3.0' }
   }
   const now = Date.now()
   switch (scene) {
@@ -127,11 +143,15 @@ function initialState(scene: string, theme: string | null): AppState {
       ]
       break
   }
+  if (system === 'wayland' && state.selectedSource?.kind === 'display') {
+    state.selectedSource = { kind: 'display', sourceId: 'screen:portal' }
+    state.sessions = state.sessions.map((s, i) => ({ ...s, source: { kind: 'display', sourceId: 'screen:portal' }, state: i ? 'connecting' : 'active' }))
+  }
   return state
 }
 
 export function createMockBridge(query: URLSearchParams): UiBridge {
-  let state = initialState(query.get('scene') ?? 'idle', query.get('theme'))
+  let state = initialState(query.get('scene') ?? 'idle', query.get('theme'), query.get('platform'))
   const listeners = new Set<(state: AppState) => void>()
   const signals = new Set<(signal: UiSignal) => void>()
   let counter = 100

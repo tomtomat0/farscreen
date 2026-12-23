@@ -7,7 +7,8 @@ mod tests;
 
 use crate::formats::ProbeInfo;
 use crate::tools::{
-    Pipe, Proc, QUIET, SOFTWARE, Spawner, encoder_args, input_args, last_lines, read_tail, strings,
+    Pipe, Proc, QUIET, SOFTWARE, Spawner, encoder_args, filter_args, input_args, last_lines,
+    read_tail, strings,
 };
 use bytes::Bytes;
 use farscreen_core::{
@@ -197,12 +198,12 @@ pub(crate) fn ffmpeg_args(
         args.extend(strings(["-c:v", "copy"]));
     } else {
         let height = info.video.as_ref().and_then(|v| v.height).unwrap_or(0);
-        if plan.max_height > 0 && height > plan.max_height {
-            args.push("-vf".into());
-            args.push(format!("scale=-2:'min({},ih)'", plan.max_height));
-        }
+        let scale = (plan.max_height > 0 && height > plan.max_height)
+            .then(|| format!("scale=-2:'min({},ih)'", plan.max_height));
+        let encoder = encoder.unwrap_or(SOFTWARE);
+        args.extend(filter_args(encoder, scale));
         let fps = info.video.as_ref().and_then(|v| v.fps).unwrap_or(30.0);
-        args.extend(encoder_args(encoder.unwrap_or(SOFTWARE), fps));
+        args.extend(encoder_args(encoder, fps));
     }
     args.extend(audio_args(plan));
     // Encoded (or no) video starts exactly at -ss: drop the copied sound before it.

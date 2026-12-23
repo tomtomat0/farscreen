@@ -2,10 +2,11 @@
 import type { JSX } from 'preact'
 import { useEffect } from 'preact/hooks'
 import type { Command } from '../../shared/commands.ts'
+import { portalSource } from '../../shared/model.ts'
 import type { CaptureSource, Receiver, Session, SourceSpec } from '../../shared/model.ts'
 import type { RemoteState } from '../../shared/web.ts'
 import {
-  canConnect, describeReceiver, displayLabel, effectiveSource, fitFor, isSelected, isSending, pictureUrl, plural,
+  canConnect, choosesOnComputer, describeReceiver, displayLabel, effectiveSource, fitFor, hasPicture, isSelected, isSending, pictureUrl, plural,
   previewIds, sessionFor, sortReceivers, sourcePhrase, specOf,
 } from './logic.ts'
 import { Button, Icon, IconButton, Picture, Slider, receiverIcon, useBox, useRemote } from './parts.tsx'
@@ -91,6 +92,9 @@ function Sources(p: { state: RemoteState }): JSX.Element {
           onClick={() => refresh.run({ type: 'sources.refresh' })}
         />
       </div>
+      {choosesOnComputer(state)
+        ? <p class="source-hint">The computer asks which screen or window to share when sending starts. Someone has to choose it there, not on this phone.</p>
+        : null}
       <div class="source-grid">
         {displays.map((s, i) => (
           <SourceCard key={s.sourceId} source={s} label={displayLabel(s, i, displays.length)} state={state} onSelect={select} />
@@ -134,7 +138,7 @@ function SourceCard(p: {
   const spec = specOf(source)
   const selected = isSelected(p.state, spec)
   const live = selected && isSending(p.state)
-  const thumb = pictureUrl('thumb', source.sourceId, view.key, source.thumbVersion)
+  const thumb = portalSource(source) ? '' : pictureUrl('thumb', source.sourceId, view.key, source.thumbVersion)
   const version = view.previews[source.sourceId]
   const src = version !== undefined ? pictureUrl('preview', source.sourceId, view.key, version) : thumb
   return (
@@ -143,11 +147,11 @@ function SourceCard(p: {
       onClick={() => p.onSelect(spec)}
     >
       <span class="source-picture">
-        <Picture src={src} fallback={thumb} alt="" />
+        {hasPicture(p.state, source) ? <Picture src={src} fallback={thumb} alt="" /> : <span class="picture-empty" aria-hidden="true" />}
         <span class="source-kind"><Icon name={source.kind === 'display' ? 'display' : 'window'} size={16} /></span>
         {live ? <span class="badge live">Sending</span> : selected ? <span class="badge"><Icon name="check" size={14} />Chosen</span> : null}
       </span>
-      <span class="source-name">{p.label}</span>
+      <span class={portalSource(source) ? 'source-name whole' : 'source-name'}>{p.label}</span>
     </button>
   )
 }

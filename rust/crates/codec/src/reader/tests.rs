@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
 use std::time::Instant;
 
@@ -7,6 +8,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use farscreen_core::testing::TempFolder;
 
 use super::shared::Lane;
+#[cfg(windows)]
 use super::source_reader::Answered;
 use super::worker::{Answer, OpenSource, Reading, Source, run};
 use super::*;
@@ -93,6 +95,7 @@ impl Source for Fake {
         }))
     }
 
+    #[cfg(windows)]
     fn answer(&mut self, _message: Answered) -> Option<(Lane, Result<Answer>)> {
         None
     }
@@ -219,10 +222,12 @@ fn wav(rate: u32, frames: u32) -> Vec<u8> {
     file
 }
 
+#[cfg(windows)]
 fn left(sound: &Sound, at: usize) -> u64 {
     (sound.samples[at * 2] * 32_768.0).round() as u64
 }
 
+#[cfg(windows)]
 #[test]
 fn a_wav_file_comes_back_exactly() {
     let folder = TempFolder::new();
@@ -283,12 +288,59 @@ fn bad_files_are_refused_with_a_reason() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn only_aiff_is_read_without_ffmpeg() {
+    let folder = TempFolder::new();
+    let path = folder.path().join("a.wav");
+    let wav = wav(44_100, 44_100);
+    fs::write(&path, &wav).unwrap();
+    let refused = FileReader::probe(&path);
+    assert!(
+        matches!(refused, Err(CodecError::Unsupported(_))),
+        "{refused:?}"
+    );
+
+    // The same sound, with the bytes in the order of AIFF-C "sowt".
+    let sound = &wav[44..];
+    let mut body = Vec::from(*b"AIFCCOMM\0\0\0\x18\0\x02");
+    body.extend(44_100u32.to_be_bytes());
+    body.extend(b"\0\x10\x40\x0e\xac\x44\0\0\0\0\0\0sowt\0\0SSND");
+    body.extend((sound.len() as u32 + 8).to_be_bytes());
+    body.extend([0; 8]);
+    body.extend(sound);
+    let mut file = Vec::from(*b"FORM");
+    file.extend((body.len() as u32).to_be_bytes());
+    file.extend(body);
+    let path = folder.path().join("a.bin");
+    fs::write(&path, file).unwrap();
+    let reader = FileReader::open(&path, Wanted::ALL).unwrap();
+    assert!(reader.info().is_playable());
+    assert_eq!(reader.info().duration, Some(ms(1000)));
+    let pieces = all(|| reader.sound(WAIT));
+    let samples: Vec<f32> = pieces.iter().flat_map(|p| p.samples.clone()).collect();
+    assert_eq!(samples.len(), 44_100 * 2);
+    assert_eq!(samples[2000], 1000.0 / 32_768.0);
+    reader.seek(ms(500));
+    let Next::Ready(piece) = reader.sound(WAIT).unwrap() else {
+        panic!("nothing at 500 ms");
+    };
+    // To the frame.
+    assert!(piece.time - ms(500) < Duration::from_micros(100));
+    let first = (piece.samples[0] * 32_768.0).round() as u32;
+    assert!((22_050..=22_051).contains(&first), "{first}");
+    assert_eq!(reader.picture(WAIT).unwrap(), Next::End);
+}
+
 // ---- files made by ffmpeg -----------------------------------------------------------------------
 
+#[cfg(windows)]
 const SECONDS: f64 = 6.0;
 /// Until here the picture is black and there is no sound, then it is white with a tone.
+#[cfg(windows)]
 const CHANGE: f64 = 3.0;
 
+#[cfg(windows)]
 fn ffmpeg(arguments: &[&str]) {
     let output = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -300,6 +352,7 @@ fn ffmpeg(arguments: &[&str]) {
 }
 
 /// A file of 6 s with the given arguments for the codecs.
+#[cfg(windows)]
 fn make(folder: &TempFolder, name: &str, codecs: &str, picture: bool) -> PathBuf {
     let path = folder.path().join(name);
     let sound = format!(
@@ -322,6 +375,7 @@ fn make(folder: &TempFolder, name: &str, codecs: &str, picture: bool) -> PathBuf
 }
 
 /// When the tone begins and how loud it is.
+#[cfg(windows)]
 fn onset(sound: &[Sound]) -> (f64, f32) {
     let loudest = (sound.iter().flat_map(|piece| &piece.samples)).fold(0f32, |a, b| a.max(b.abs()));
     for piece in sound {
@@ -334,6 +388,7 @@ fn onset(sound: &[Sound]) -> (f64, f32) {
     (f64::NAN, loudest)
 }
 
+#[cfg(windows)]
 fn white(picture: &Picture) -> bool {
     let format = picture.format;
     let luma = (format.width * format.height) as usize;
@@ -343,6 +398,7 @@ fn white(picture: &Picture) -> bool {
 }
 
 /// Reads sound and pictures as a player would, so that neither waits for the other.
+#[cfg(windows)]
 fn read_all(reader: &FileReader) -> (Vec<Sound>, Vec<Picture>) {
     std::thread::scope(|scope| {
         let sound = scope.spawn(|| all(|| reader.sound(WAIT)));
@@ -352,10 +408,12 @@ fn read_all(reader: &FileReader) -> (Vec<Sound>, Vec<Picture>) {
 }
 
 /// Where the tone of [`make`] begins: the filter switches in blocks of 1024 samples.
+#[cfg(windows)]
 const TONE: f64 = 3.008;
 
 /// Reads the file from the start and from 2.5 s on. Returns what is wrong. `seek_error` is how
 /// far a seek may miss its place.
+#[cfg(windows)]
 fn check(
     path: &std::path::Path,
     picture: bool,
@@ -432,6 +490,7 @@ fn check(
 }
 
 /// The files of section 5.2 in ARCHITECTURE.md.
+#[cfg(windows)]
 #[test]
 #[ignore = "needs ffmpeg and the codecs of the Microsoft Store"]
 fn the_files_people_have_decode_to_the_right_length() {
@@ -491,6 +550,7 @@ fn the_files_people_have_decode_to_the_right_length() {
 
 /// A codec without a usable decoder must not pass as playable. The answers are those of the
 /// development laptop, which has the VP9 and AV1 extensions of the Microsoft Store.
+#[cfg(windows)]
 #[test]
 #[ignore = "needs ffmpeg and the codec extensions of the Microsoft Store"]
 fn unreadable_tracks_are_named() {
@@ -526,6 +586,7 @@ fn unreadable_tracks_are_named() {
 }
 
 /// Phones store films lying on their side and say so in the file.
+#[cfg(windows)]
 #[test]
 #[ignore = "needs ffmpeg"]
 fn turned_films_come_upright() {

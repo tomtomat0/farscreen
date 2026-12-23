@@ -1,5 +1,6 @@
 //! Needs a desktop session and a graphics card, so it only runs on request:
 //! cargo test -p farscreen-video --release -- --ignored --test-threads 1
+//! On Linux without a graphics card, x264 takes its place, and Xvfb is desktop enough.
 //! Pictures of the screen are counted and dropped, never stored.
 
 use std::sync::{Arc, Mutex};
@@ -7,7 +8,7 @@ use std::time::Duration;
 
 use farscreen_video::{
     AccessUnit, CaptureTarget, EncoderChoice, Pacing, Pipeline, PipelineSpec, Profile, RateControl,
-    VideoEngine, VideoEvent, VideoParams, adapters,
+    VideoEngine, VideoEvent, VideoParams,
 };
 
 type Log = Arc<Mutex<Vec<VideoEvent>>>;
@@ -58,10 +59,18 @@ fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 
+#[cfg(windows)]
 fn main_screen() -> CaptureTarget {
-    let adapters = adapters().unwrap();
+    let adapters = farscreen_video::adapters().unwrap();
     let monitor = adapters.iter().find_map(|adapter| adapter.monitors.first());
     CaptureTarget::Monitor(*monitor.expect("a screen"))
+}
+
+#[cfg(target_os = "linux")]
+fn main_screen() -> CaptureTarget {
+    let mut all = farscreen_video::sources::sources().into_iter();
+    let screen = all.find(|source| source.display.is_some());
+    screen.expect("a screen").target
 }
 
 #[test]

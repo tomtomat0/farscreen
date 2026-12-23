@@ -2,7 +2,7 @@
 
 use farscreen_core::{LanAddress, NetworkInfo};
 use farscreen_net::address::{parse_address, rank, same_subnet};
-use farscreen_net::{Interface, LanNetwork, Probes};
+use farscreen_net::{Interface, Kind, LanNetwork, Probes};
 use std::cell::RefCell;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -21,6 +21,7 @@ fn v4(name: &str, address: &str, prefix: u8) -> Interface {
         prefix,
         mac: MAC.to_vec(),
         internal: false,
+        kind: Kind::Unknown,
     }
 }
 

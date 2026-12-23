@@ -1,0 +1,6 @@
+//! Remote input on Linux: XTEST on X11, the RemoteDesktop portal on Wayland.
+
+pub(crate) mod chars;
+pub(crate) mod events;
+pub(crate) mod portal;
+pub(crate) mod x11;

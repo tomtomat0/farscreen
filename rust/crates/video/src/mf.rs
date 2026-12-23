@@ -64,8 +64,11 @@ pub(crate) fn create_attributes() -> windows::core::Result<IMFAttributes> {
     attributes.ok_or_else(|| windows::Win32::Foundation::E_POINTER.into())
 }
 
+/// Media Foundation's handle to our graphics device.
+pub(crate) type DeviceManager = IMFDXGIDeviceManager;
+
 /// Lets Media Foundation objects use our graphics device.
-pub(crate) fn device_manager(device: &Device) -> Result<IMFDXGIDeviceManager> {
+pub(crate) fn device_manager(device: &Device) -> Result<DeviceManager> {
     let (mut token, mut manager) = (0, None);
     unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager) }
         .context("share the graphics device with the encoder")?;

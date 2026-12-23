@@ -1,7 +1,4 @@
-//! Plays a barely audible tone on the default device, to test the loopback.
-//! `tone [hz] [seconds] [left|right|both] [amplitude, at most 0.001] [raw]`
-//!
-//! `raw` skips the effects of the sound driver for this tone, which may amplify quiet sounds.
+//! Through WASAPI.
 
 use std::time::{Duration, Instant};
 
@@ -17,20 +14,23 @@ use windows::Win32::System::Com::{
 };
 use windows::core::Interface;
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let number = |i: usize, default: f64| args.get(i).map_or(Ok(default), |a| a.parse());
-    let (hz, seconds) = (number(0, 1000.0)?, number(1, 5.0)?);
-    let side = args.get(2).map_or("both", String::as_str);
-    // Never louder: this may run while somebody is wearing headphones.
-    let amplitude = number(3, 0.001)?.clamp(0.0, 0.001) as f32;
+use crate::Tone;
+
+pub fn play(tone: &Tone) -> Result<()> {
+    let Tone {
+        hz,
+        seconds,
+        ref side,
+        amplitude,
+        raw,
+    } = *tone;
     // SAFETY: plain COM calls; the render buffer is used only between GetBuffer and ReleaseBuffer.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).context("activate")?;
-        if args.get(4).is_some_and(|a| a == "raw") {
+        if raw {
             client
                 .cast::<IAudioClient2>()?
                 .SetClientProperties(&AudioClientProperties {

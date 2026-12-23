@@ -41,7 +41,11 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Offered with every reason that ffmpeg would fix.
+#[cfg(windows)]
 pub(crate) const FFMPEG_HINT: &str = "Install ffmpeg (for example with \"winget install --id Gyan.FFmpeg -e\") so Farscreen can convert it while it plays.";
+/// Offered with every reason that ffmpeg would fix.
+#[cfg(target_os = "linux")]
+pub(crate) const FFMPEG_HINT: &str = "Install ffmpeg with the package manager of this computer so Farscreen can convert it while it plays.";
 const SETTING_HINT: &str = "Turn on \"Convert files a device cannot play\" in Settings so Farscreen can convert it with ffmpeg.";
 const NO_ENCODER: &str = "The ffmpeg on this computer cannot encode H.264 video.";
 /// Longest a delivery waits for the one-time encoder probe.
@@ -806,7 +810,8 @@ fn set_any(headers: &mut HeaderMap, name: &'static str, value: &str) {
     }
 }
 
-/// Whether Windows decodes every track that matters. Media Foundation does not list tracks it
+/// Whether Windows decodes every track that matters. On Linux codec decodes no files, so the answer
+/// is always no and ffmpeg does it. Media Foundation does not list tracks it
 /// does not know (FFV1 in MKV), so our own parse says which tracks there are (section 5.3).
 pub(crate) fn windows_can_play(decoded: Option<Decoded>, info: &ProbeInfo) -> bool {
     let Some(decoded) = decoded else {

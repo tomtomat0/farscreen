@@ -1,16 +1,15 @@
-//! Listens over Bluetooth LE with the real Windows source and prints the AirPlay targets heard.
+//! Listens over Bluetooth LE with the source of this system and prints the AirPlay targets heard.
 //! Passive: it sends nothing over the air and probes no address.
 //!
 //!     cargo run -p farscreen-discovery --example ble_targets -- 20
 
-#[cfg(windows)]
-fn main() {
-    use farscreen_discovery::bluetooth::WindowsBluetooth;
-    use farscreen_discovery::{BleEvent, BleSink, BluetoothSource, RadioSink};
-    use std::collections::BTreeMap;
-    use std::time::Duration;
-    use tokio::time::{Instant, timeout_at};
+use farscreen_discovery::bluetooth::default_source;
+use farscreen_discovery::{BleEvent, BleSink, RadioSink};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
+fn main() {
     let seconds: u64 = (std::env::args().nth(1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
@@ -21,8 +20,11 @@ fn main() {
         eprintln!("no runtime");
         return;
     };
+    let Some(source) = default_source() else {
+        eprintln!("no Bluetooth source for this system");
+        return;
+    };
     runtime.block_on(async move {
-        let source = WindowsBluetooth;
         let (radio_sink, mut radio) = RadioSink::channel();
         let _radio = source.watch_radio(radio_sink);
         let read = tokio::time::timeout(Duration::from_secs(5), radio.changed()).await;
@@ -65,9 +67,4 @@ fn main() {
             println!("  {address:<16} strongest {rssi} dBm, heard {times}x");
         }
     });
-}
-
-#[cfg(not(windows))]
-fn main() {
-    println!("Bluetooth discovery is implemented for Windows only.");
 }

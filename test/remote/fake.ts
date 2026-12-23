@@ -89,6 +89,22 @@ export function sampleState(): RemoteState {
   }
 }
 
+/** The same computer on Linux with Wayland, where the desktop's own dialog picks what is shared. */
+export function waylandState(): RemoteState {
+  const portal = (sourceId: string, name: string, extra: Partial<CaptureSource> = {}): CaptureSource => ({ kind: 'display', sourceId, name, thumbVersion: 0, ...extra })
+  return {
+    ...sampleState(),
+    platform: 'linux',
+    selectedSource: null,
+    sources: [
+      portal('screen:portal', 'Shared screen or window'),
+      portal('screen:portal-new', 'Choose another screen or window'),
+      portal('screen:portal-virtual', 'Extra screen', { virtual: true }),
+    ],
+    sessions: [],
+  }
+}
+
 export class FakeComputer {
   readonly peers: Peer[] = []
   readonly commands: Command[] = []

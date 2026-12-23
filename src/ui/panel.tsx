@@ -6,8 +6,8 @@ import type { JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import type { Receiver, Session } from '../shared/model.ts'
 import {
-  bluetoothNote, describeReceiver, describeSession, effectiveSource, findCapture, fitFor, groupReceivers, isSending, playOnDrop, sourcePhrase,
-  targetPhrase,
+  bluetoothNote, describeReceiver, describeSession, effectiveSource, findCapture, fitFor, groupReceivers, isSending, playOnDrop, portalNote,
+  sourcePhrase, targetPhrase,
 } from './logic.ts'
 import { Player, QueueSheet } from './media.tsx'
 import { FirewallWarning, UpdateReady, Icon, IconButton, Mark, receiverIcon, Slider, Thumb, useApp } from './parts.tsx'
@@ -138,7 +138,9 @@ function What({ onChoose, onOpenQueue }: { onChoose(): void; onOpenQueue(): void
     detail = state.settings.muteLocalAudio ? 'Speakers here are silent while sending' : 'Everything this computer plays'
   } else if (capture) {
     picture = <Thumb source={capture} large />
-    detail = capture.width && capture.height ? `${capture.width} × ${capture.height}` : capture.kind === 'display' ? 'Whole screen' : 'One window'
+    detail =
+      portalNote(source, state)
+      ?? (capture.width && capture.height ? `${capture.width} × ${capture.height}` : capture.kind === 'display' ? 'Whole screen' : 'One window')
   } else {
     picture = <span class="thumb large"><span class="thumb-text">{source ? 'This window or screen is gone. Choose something else.' : 'Choose a screen, a window, sound or files.'}</span></span>
     detail = ''

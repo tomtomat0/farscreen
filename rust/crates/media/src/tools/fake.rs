@@ -17,8 +17,14 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::{mpsc, watch};
 
 /// Where the fake tools are.
+#[cfg(windows)]
 pub(crate) const FFMPEG: &str = r"C:\tools\ffmpeg.exe";
+#[cfg(windows)]
 pub(crate) const FFPROBE: &str = r"C:\tools\ffprobe.exe";
+#[cfg(target_os = "linux")]
+pub(crate) const FFMPEG: &str = "/opt/tools/ffmpeg";
+#[cfg(target_os = "linux")]
+pub(crate) const FFPROBE: &str = "/opt/tools/ffprobe";
 
 const ENCODERS: &str = " Encoders:
  V..... = Video
@@ -250,7 +256,7 @@ impl FakeFfmpeg {
             return first(c);
         }
         if c.has("-version") {
-            let name = if c.file.ends_with("ffprobe.exe") {
+            let name = if c.file == Path::new(FFPROBE) {
                 "ffprobe"
             } else {
                 "ffmpeg"

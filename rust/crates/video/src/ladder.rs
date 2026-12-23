@@ -209,7 +209,7 @@ mod tests {
         let mut test = Test::new(false);
         test.run(60, 4000, 3000.0);
         test.run(60, 3000, 3000.0);
-        assert_eq!(test.heights(), []);
+        assert_eq!(test.heights(), [0u32; 0]);
     }
 
     #[test]
@@ -226,7 +226,7 @@ mod tests {
     fn a_still_desktop_stays_sharp() {
         let mut test = Test::new(false);
         test.run(60, 1000, 100.0);
-        assert_eq!(test.heights(), []);
+        assert_eq!(test.heights(), [0u32; 0]);
     }
 
     #[test]

@@ -295,6 +295,7 @@ pub(crate) struct ParsedUnit {
 
 impl StreamParser {
     /// Parameter sets that the encoder announced outside the stream.
+    #[cfg(windows)]
     pub fn prime(&mut self, header: &[u8]) {
         let data = Bytes::copy_from_slice(header);
         self.take_parameter_sets(&data);

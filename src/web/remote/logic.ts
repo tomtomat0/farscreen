@@ -1,5 +1,6 @@
 /** What the remote page works out from the state it receives. Pure and DOM-free so it can be tested. */
 import type { Command, RemoteKey } from '../../shared/commands.ts'
+import { portalSource } from '../../shared/model.ts'
 import type {
   CaptureSource, MediaItem, MediaKind, MediaQueueState, PlaybackStatus, Receiver, RepeatMode, Session, SourceSpec,
 } from '../../shared/model.ts'
@@ -106,23 +107,40 @@ export function sourcePhrase(source: SourceSpec | null, state: RemoteState): str
     const item = currentItem(state.queue)
     return item ? item.title || item.name : 'files'
   }
+  const portal = portalSource(source)
+  if (portal) return portal === 'virtual' ? 'an extra screen' : 'a screen or window'
   return findCapture(source, state.sources)?.name ?? (source.kind === 'display' ? 'a screen' : 'a window')
 }
 
 /** Short label of a display, e.g. "Screen 1" or "Main screen". */
 export function displayLabel(source: CaptureSource, index: number, total: number): string {
   if (source.virtual) return 'Extra screen'
+  if (portalSource(source)) return source.name
   if (total === 1) return 'Whole screen'
   return source.primary ? `Main screen` : `Screen ${index + 1}`
+}
+
+/** The computer's own dialog picks the screen or window, which nobody can answer from a phone. */
+export function choosesOnComputer(state: RemoteState): boolean {
+  return state.sources.some(s => portalSource(s))
+}
+
+/**
+ * Whether a live picture of `source` may be asked for. Of what the computer's dialog picks there
+ * is one only while it is being sent.
+ */
+export function hasPicture(state: RemoteState, source: CaptureSource): boolean {
+  const portal = portalSource(source)
+  return !portal || state.sessions.some(s => (s.state === 'active' || s.state === 'paused') && portalSource(s.source) === portal)
 }
 
 /** Sources whose live pictures are worth asking for: displays first, then the chosen window. */
 export function previewIds(state: RemoteState): string[] {
   const ids: string[] = []
   const chosen = findCapture(effectiveSource(state), state.sources)
-  if (chosen) ids.push(chosen.sourceId)
+  if (chosen && hasPicture(state, chosen)) ids.push(chosen.sourceId)
   for (const s of state.sources) {
-    if (s.kind === 'display' && ids.indexOf(s.sourceId) < 0) ids.push(s.sourceId)
+    if (s.kind === 'display' && hasPicture(state, s) && ids.indexOf(s.sourceId) < 0) ids.push(s.sourceId)
   }
   return ids.slice(0, MAX_PREVIEWS)
 }
@@ -190,7 +208,7 @@ export function describeReceiver(receiver: Receiver, session: Session | undefine
   if (session) {
     switch (session.state) {
       case 'connecting':
-        return { text: 'Connecting', tone: 'normal' }
+        return { text: portalSource(session.source) ? 'Connecting. If the computer asks what to share, choose it there.' : 'Connecting', tone: 'normal' }
       case 'active':
         return { text: session.latency === 'seconds' ? 'Sending, a few seconds behind' : 'Sending now', tone: 'sending' }
       case 'paused':
@@ -282,4 +300,9 @@ export const KEY_LABEL: Record<RemoteKey, string> = {
 }
 
 export type Modifier = 'ctrl' | 'alt' | 'shift' | 'meta'
-export const MODIFIER_LABEL: Record<Modifier, string> = { ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', meta: 'Win' }
+const MODIFIER_LABEL: Record<Modifier, string> = { ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', meta: 'Win' }
+
+/** What stands on the key of the computer's keyboard. */
+export function modifierLabel(modifier: Modifier, platform: RemoteState['platform']): string {
+  return modifier === 'meta' && platform === 'linux' ? 'Super' : MODIFIER_LABEL[modifier]
+}

@@ -1,4 +1,4 @@
-//! Shows what Windows can decode of the given files and reads them to the end:
+//! Shows what can be decoded here of the given files and reads them to the end:
 //! `cargo run -p farscreen-codec --example probe -- film.mkv`.
 //!
 //! `--seek 12.5` begins there, `--save` writes the first picture as a grey JPEG beside the file,
@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use farscreen_codec::{CodecError, FileReader, Next, Picture, Pixels, Wanted, jpeg};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-use windows::Win32::System::Threading::GetCurrentProcess;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -133,7 +131,21 @@ fn grey(picture: &Picture) -> Result<bytes::Bytes, CodecError> {
     jpeg(pixels, (1280, 1280), 0.8)
 }
 
+#[cfg(target_os = "linux")]
 fn private_mb() -> f64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"));
+    let kilobytes = line.and_then(|line| line.split_whitespace().next()?.parse::<f64>().ok());
+    kilobytes.unwrap_or(f64::NAN) / 1024.0
+}
+
+#[cfg(windows)]
+fn private_mb() -> f64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = size_of_val(&counters) as u32;
     let pointer = (&raw mut counters).cast();

@@ -6,7 +6,7 @@
 //! - [`tls`]: the one crypto provider, verified and self-signed client settings.
 //! - [`timer::PreciseTimer`]: sleeps to the moment, for pacing threads.
 
-// Only the adapter list and the waitable timer need `unsafe`.
+// Only the adapter list and the precise timer need `unsafe`.
 #![deny(unsafe_code)]
 #![deny(clippy::await_holding_refcell_ref)]
 
@@ -19,7 +19,7 @@ pub mod network;
 pub mod timer;
 pub mod tls;
 
-pub use address::Interface;
+pub use address::{Interface, Kind};
 pub use http::{Client, HttpError, Request, Response, Streaming};
 pub use network::{LanNetwork, Probes, SystemProbes};
 pub use timer::PreciseTimer;

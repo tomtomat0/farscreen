@@ -7,21 +7,16 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use parking_lot::{Condvar, Mutex};
-use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::Media::Audio::{
-    DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, eConsole, eRender,
-};
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows::core::{PCWSTR, Result as WinResult, implement};
 
+#[cfg(windows)]
 use super::apartment::Apartment;
-use super::endpoint::{Endpoint, MixFormat, PROGRAMS_RATE, SoundSource, default_device};
+use super::endpoint::{Devices, Endpoint, PROGRAMS_RATE, SoundSource};
+use super::format::MixFormat;
 use super::mute::LocalMute;
-use super::source::{
-    Consumer, Consumers, POLL, PcmSink, PcmSource, PcmSpec, Subscription, prioritize,
-};
+use super::priority::prioritize;
+use super::source::{Consumer, Consumers, POLL, PcmSink, PcmSource, PcmSpec, Subscription};
 use crate::AudioError;
+use crate::error::SystemResult;
 use crate::wait::{Event, Timer, wait};
 
 /// A change of the default device comes as several notifications in a row.
@@ -138,39 +133,6 @@ impl PcmSource for SystemAudio {
     }
 }
 
-/// Windows calls this from its own threads when a device comes, goes or becomes the default.
-#[implement(IMMNotificationClient)]
-struct DeviceWatcher(Arc<Shared>);
-
-impl IMMNotificationClient_Impl for DeviceWatcher_Impl {
-    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> WinResult<()> {
-        if flow == eRender && role == eConsole {
-            self.0.device_changed.store(true, Ordering::Release);
-            self.0.wake.set();
-        }
-        Ok(())
-    }
-
-    // A device that disappears also fails the next read. One that returns may still be muted.
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> WinResult<()> {
-        self.0.device_changed.store(true, Ordering::Release);
-        self.0.wake.set();
-        Ok(())
-    }
-
-    fn OnDeviceAdded(&self, _: &PCWSTR) -> WinResult<()> {
-        Ok(())
-    }
-
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> WinResult<()> {
-        Ok(())
-    }
-
-    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> WinResult<()> {
-        Ok(())
-    }
-}
-
 type Opened = Result<Endpoint, AudioError>;
 
 struct Worker {
@@ -219,6 +181,7 @@ impl Worker {
     }
 
     fn run(mut self) {
+        #[cfg(windows)]
         let _apartment = Apartment::enter();
         let _priority = prioritize();
         if let Err(err) = self.serve() {
@@ -233,14 +196,14 @@ impl Worker {
         self.mute = None; // which unmutes
     }
 
-    fn serve(&mut self) -> WinResult<()> {
-        // SAFETY: plain COM calls. The watcher is unregistered before the enumerator is released.
-        let devices: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-        let watcher: IMMNotificationClient = DeviceWatcher(self.shared.clone()).into();
-        unsafe { devices.RegisterEndpointNotificationCallback(&watcher)? };
+    fn serve(&mut self) -> SystemResult<()> {
+        let shared = self.shared.clone();
+        let devices = Devices::watch(move || {
+            shared.device_changed.store(true, Ordering::Release);
+            shared.wake.set();
+        })?;
         let mut samples = Vec::new();
-        self.update_mute(); // a crash may have left something muted
+        self.update_mute(&devices); // a crash may have left something muted
         while self.wait_and_obey() {
             let now = Instant::now();
             if self.shared.device_changed.swap(false, Ordering::AcqRel) {
@@ -259,7 +222,7 @@ impl Worker {
                     self.close();
                     self.shared.set_status(Status::Idle);
                 }
-                self.update_mute();
+                self.update_mute(&devices);
                 continue;
             }
             self.finish_opening();
@@ -273,19 +236,20 @@ impl Worker {
             }
             samples.clear();
             let mut rate = 0;
-            if let Some(endpoint) = &self.endpoint {
+            if let Some(endpoint) = &mut self.endpoint {
                 rate = endpoint.format.sample_rate;
-                if let Err(err) = endpoint.read(&mut samples) {
-                    tracing::info!(%err, "the sound device went away");
-                    self.close();
-                    self.open_at = now + SETTLE;
+                match endpoint.read(&mut samples) {
+                    Ok(()) => self.consumers.set_age(endpoint.age()),
+                    Err(err) => {
+                        tracing::info!(%err, "the sound device went away");
+                        self.close();
+                        self.open_at = now + SETTLE;
+                    }
                 }
             }
             self.consumers.deliver(&samples, rate, now);
-            self.update_mute();
+            self.update_mute(&devices);
         }
-        // SAFETY: see above.
-        let _ = unsafe { devices.UnregisterEndpointNotificationCallback(&watcher) };
         Ok(())
     }
 
@@ -327,15 +291,10 @@ impl Worker {
         let spawned = thread::Builder::new()
             .name("farscreen-sound-open".into())
             .spawn(move || {
+                #[cfg(windows)]
                 let _apartment = Apartment::enter();
-                // SAFETY: plain COM call.
-                let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) };
                 // Nobody waits for it any more when this fails, and the device is closed again.
-                let _ = done.send(
-                    devices
-                        .map_err(AudioError::from)
-                        .and_then(|d| Endpoint::open(&d, source)),
-                );
+                let _ = done.send(Endpoint::open(source));
                 shared.wake.set();
             });
         match spawned {
@@ -383,8 +342,8 @@ impl Worker {
     }
 
     /// A loopback stays on the device it was opened on, so it has to move with the default.
-    fn follow_default(&mut self, devices: &IMMDeviceEnumerator) {
-        let current = default_device(devices).map(|(_, id)| id).ok();
+    fn follow_default(&mut self, devices: &Devices) {
+        let current = devices.default_id();
         if self.endpoint.as_ref().map(|e| &e.id) != current.as_ref() || current.is_none() {
             tracing::info!("following the default sound device");
             self.close();
@@ -392,10 +351,16 @@ impl Worker {
         }
     }
 
-    fn update_mute(&mut self) {
+    fn update_mute(&mut self, devices: &Devices) {
         let Some(mute) = &mut self.mute else { return };
-        let captured = self.endpoint.as_ref();
-        let captured = captured.map(|e| (e.id.as_str(), e.before_mute));
+        let captured = match &self.endpoint {
+            None => None,
+            Some(endpoint) => match devices.mute_switch(endpoint) {
+                None => return,
+                switch => switch,
+            },
+        };
+        let captured = captured.as_ref().map(|(id, before)| (id.as_str(), *before));
         if let Some(device) = to_silence(self.consumers.want_mute(), captured, self.failed) {
             mute.silence(device);
         }

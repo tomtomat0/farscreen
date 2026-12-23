@@ -1,21 +1,12 @@
-//! JPEG pictures, scaled and encoded by the Windows Imaging Component.
+//! JPEG pictures, scaled and encoded.
+
+#[cfg_attr(windows, path = "jpeg/windows.rs")]
+#[cfg_attr(target_os = "linux", path = "jpeg/linux.rs")]
+mod system;
 
 use bytes::Bytes;
-use windows::Win32::Foundation::{E_POINTER, HGLOBAL};
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
-    GUID_WICPixelFormat32bppBGR, IWICImagingFactory, WICBitmapEncoderNoCache,
-    WICBitmapInterpolationModeFant,
-};
-use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, STREAM_SEEK_END, STREAM_SEEK_SET,
-};
-use windows::Win32::System::Variant::VARIANT;
-use windows::core::{PWSTR, w};
 
-use crate::error::{CodecError, Context, Result};
-use crate::mf::start_com;
+use crate::error::{CodecError, Result};
 
 /// A picture as rows of BGRA, from the top. Alpha is ignored.
 #[derive(Debug, Clone, Copy)]
@@ -47,9 +38,8 @@ pub fn jpeg(pixels: Pixels<'_>, max: (u32, u32), quality: f32) -> Result<Bytes> 
     if !pixels.is_complete() {
         return Err(CodecError::Parameters("the picture is incomplete"));
     }
-    start_com()?;
     let size = fit((pixels.width, pixels.height), max);
-    encode(pixels, size, quality.clamp(0.0, 1.0)).context("make a JPEG picture")
+    system::encode(pixels, size, quality.clamp(0.0, 1.0))
 }
 
 fn fit(from: (u32, u32), max: (u32, u32)) -> (u32, u32) {
@@ -57,55 +47,6 @@ fn fit(from: (u32, u32), max: (u32, u32)) -> (u32, u32) {
     let scale = ratio(max.0, from.0).min(ratio(max.1, from.1)).min(1.0);
     let side = |from: u32| ((f64::from(from) * scale).round() as u32).max(1);
     (side(from.0), side(from.1))
-}
-
-fn encode(pixels: Pixels<'_>, to: (u32, u32), quality: f32) -> windows::core::Result<Bytes> {
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let bitmap = factory.CreateBitmapFromMemory(
-            pixels.width,
-            pixels.height,
-            &GUID_WICPixelFormat32bppBGR,
-            pixels.stride,
-            pixels.data,
-        )?;
-        let scaler = factory.CreateBitmapScaler()?;
-        scaler.Initialize(&bitmap, to.0, to.1, WICBitmapInterpolationModeFant)?;
-
-        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
-        let encoder = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let (mut frame, mut options) = (None, None);
-        encoder.CreateNewFrame(&mut frame, &mut options)?;
-        let frame = frame.ok_or(E_POINTER)?;
-        let options = options.ok_or(E_POINTER)?;
-        let option = PROPBAG2 {
-            // Only read, whatever the type says.
-            pstrName: PWSTR(w!("ImageQuality").0.cast_mut()),
-            ..Default::default()
-        };
-        options.Write(1, &option, &VARIANT::from(quality))?;
-        frame.Initialize(&options)?;
-        frame.SetSize(to.0, to.1)?;
-        let mut format = GUID_WICPixelFormat24bppBGR;
-        frame.SetPixelFormat(&mut format)?;
-        // Converts the format as well.
-        frame.WriteSource(&scaler, std::ptr::null())?;
-        frame.Commit()?;
-        encoder.Commit()?;
-
-        let mut length = 0;
-        stream.Seek(0, STREAM_SEEK_END, Some(&mut length))?;
-        stream.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut out = vec![0; length as usize];
-        let mut read = 0;
-        stream
-            .Read(out.as_mut_ptr().cast(), out.len() as u32, Some(&mut read))
-            .ok()?;
-        out.truncate(read as usize);
-        Ok(out.into())
-    }
 }
 
 #[cfg(test)]

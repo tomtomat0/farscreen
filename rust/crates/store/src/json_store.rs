@@ -1,6 +1,8 @@
 //! The real [`Store`]: one JSON file, written atomically a little after each change.
 
 use crate::file::{self, Contents};
+#[cfg(target_os = "linux")]
+use crate::private::{create_file, make_folder};
 use crate::seal::{OsCrypt, Sealer};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -85,7 +87,8 @@ struct Writer {
 }
 
 impl JsonStore {
-    /// `<data>\farscreen.json` with secrets sealed like Electron's, key in `<data>\Local State`.
+    /// `<data>\farscreen.json` with secrets sealed like Electron's, key in `<data>\Local State`,
+    /// on Linux in `<data>/secret.key`.
     pub fn open(data_dir: &Path, computer_name: &str) -> Rc<Self> {
         Self::with_options(StoreOptions {
             file: data_dir.join(crate::FILE_NAME),
@@ -136,6 +139,8 @@ impl JsonStore {
 }
 
 fn load(path: &Path) -> Contents {
+    #[cfg(target_os = "linux")]
+    crate::private::close_to_others(path);
     let text = match fs::read(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Contents::default(),
@@ -338,16 +343,27 @@ async fn run_writer(
     }
 }
 
-/// Writes a temporary file beside the real one and renames it over it.
+#[cfg(windows)]
+fn make_folder(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(windows)]
+fn create_file(path: &Path) -> io::Result<fs::File> {
+    fs::File::create(path)
+}
+
+/// Writes a temporary file beside the real one and renames it over it. On Linux both are for the
+/// owner only from the first byte.
 fn write_file(path: &Path, text: &[u8]) -> Result<()> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
     let temp = PathBuf::from(temp);
     let written = (|| {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            make_folder(parent)?;
         }
-        let mut file = fs::File::create(&temp)?;
+        let mut file = create_file(&temp)?;
         file.write_all(text)?;
         file.sync_all()?;
         drop(file);
@@ -366,7 +382,9 @@ fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
             Ok(()) => return Ok(()),
             // Access denied, sharing violation, lock violation.
             Err(error)
-                if attempt < RENAME_TRIES && matches!(error.raw_os_error(), Some(5 | 32 | 33)) =>
+                if cfg!(windows)
+                    && attempt < RENAME_TRIES
+                    && matches!(error.raw_os_error(), Some(5 | 32 | 33)) =>
             {
                 std::thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
                 attempt += 1;

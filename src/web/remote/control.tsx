@@ -3,7 +3,8 @@ import type { JSX } from 'preact'
 import { useEffect, useMemo, useRef } from 'preact/hooks'
 import type { RemoteKey } from '../../shared/commands.ts'
 import { InputBatcher, TrackpadGestures } from './gestures.ts'
-import { KEY_LABEL, MODIFIER_LABEL, splitText } from './logic.ts'
+import type { RemoteState } from '../../shared/web.ts'
+import { KEY_LABEL, modifierLabel, splitText } from './logic.ts'
 import type { Modifier } from './logic.ts'
 import { Button, Icon, IconButton, useBox, useRemote } from './parts.tsx'
 import type { IconName } from './parts.tsx'
@@ -17,7 +18,7 @@ const MEDIA_KEYS: Array<{ key: RemoteKey; icon: IconName }> = [
 const VOLUME_KEYS: RemoteKey[] = ['VolumeDown', 'VolumeMute', 'VolumeUp']
 const FUNCTION_KEYS: RemoteKey[] = ['F5', 'F11']
 
-export function ControlView(): JSX.Element {
+export function ControlView(p: { platform: RemoteState['platform'] }): JSX.Element {
   const ctl = useRemote().ctl
   const batcher = useMemo(
     () => new InputBatcher(c => ctl.input(c), fn => {
@@ -30,7 +31,7 @@ export function ControlView(): JSX.Element {
   return (
     <div class="view-body control">
       <Trackpad batcher={batcher} />
-      <Keyboard batcher={batcher} />
+      <Keyboard batcher={batcher} platform={p.platform} />
     </div>
   )
 }
@@ -130,7 +131,7 @@ function Trackpad(p: { batcher: InputBatcher }): JSX.Element {
   )
 }
 
-function Keyboard(p: { batcher: InputBatcher }): JSX.Element {
+function Keyboard(p: { batcher: InputBatcher; platform: RemoteState['platform'] }): JSX.Element {
   const batcher = p.batcher
   const text = useBox('')
   const mods = useBox<Modifier[]>([])
@@ -176,7 +177,7 @@ function Keyboard(p: { batcher: InputBatcher }): JSX.Element {
             key={m} type="button" class={`key mod ${mods.v.indexOf(m) >= 0 ? 'toggle-on' : ''}`} aria-pressed={mods.v.indexOf(m) >= 0}
             onClick={() => toggle(m)}
           >
-            {MODIFIER_LABEL[m]}
+            {modifierLabel(m, p.platform)}
           </button>
         ))}
       </div>

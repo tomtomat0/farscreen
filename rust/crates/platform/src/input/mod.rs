@@ -1,7 +1,10 @@
 //! Pointer and keyboard input for the phone remote. The core thread turns commands into actions,
 //! limits their rate and keeps the input thread alive while it is used; the thread sends them.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 pub(crate) mod map;
+#[cfg(windows)]
 pub(crate) mod send;
 pub(crate) mod worker;
 
@@ -11,6 +14,7 @@ use map::{Action, PointerAccel, WheelAccumulator, discrete_action};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -18,9 +22,17 @@ use worker::{Msg, Sink, ThreadTiming};
 
 /// Actions waiting for the thread. Motion beyond that is dropped: the thread is behind.
 const QUEUE: usize = 256;
-/// The "Windows ignored input" notice comes at most this often.
+/// The notice about ignored input comes at most this often.
 const BLOCKED_EVERY: Duration = Duration::from_secs(300);
-const BLOCKED: &str = "Windows ignored input from the remote for the window in front. Programs running as administrator do not accept remote input.";
+#[cfg(windows)]
+pub(crate) const BLOCKED: &str = "Windows ignored input from the remote for the window in front. Programs running as administrator do not accept remote input.";
+#[cfg(target_os = "linux")]
+pub(crate) const BLOCKED: &str = "This computer did not take input from the remote.";
+/// Who delivers the steps, for the log.
+#[cfg(windows)]
+const SENDER: &str = "SendInput";
+#[cfg(target_os = "linux")]
+const SENDER: &str = "the desktop";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InputTiming {
@@ -46,6 +58,8 @@ impl Default for InputTiming {
 
 struct Running {
     mailbox: SyncSender<Msg>,
+    /// Set when the sink is to be closed with the thread.
+    off: Arc<AtomicBool>,
     _idle: Lease,
 }
 
@@ -59,20 +73,20 @@ pub(crate) struct Input {
     /// Tokens of the rate limit and when they were counted.
     tokens: Cell<(f64, Instant)>,
     last: Cell<Instant>,
-    blocked: tokio::sync::mpsc::Sender<()>,
+    blocked: tokio::sync::mpsc::Sender<&'static str>,
     _reports: Lease,
     closed: Cell<bool>,
 }
 
 impl Input {
     pub fn new(sink: Arc<dyn Sink>, timing: InputTiming, notices: Rc<Notices>) -> Rc<Self> {
-        let (blocked, mut reports) = tokio::sync::mpsc::channel::<()>(1);
+        let (blocked, mut reports) = tokio::sync::mpsc::channel::<&'static str>(1);
         let reports = spawn_scoped("input reports", async move {
             let mut shown: Option<Instant> = None;
-            while reports.recv().await.is_some() {
+            while let Some(text) = reports.recv().await {
                 if shown.is_none_or(|at| at.elapsed() >= BLOCKED_EVERY) {
                     shown = Some(Instant::now());
-                    notices.add(NoticeLevel::Info, BLOCKED, None);
+                    notices.add(NoticeLevel::Info, text, None);
                 }
             }
             Ok(())
@@ -121,12 +135,20 @@ impl Input {
         }
     }
 
-    /// Ends the thread after letting go of held buttons. The next input starts it again.
+    /// Ends the thread after letting go of held buttons, and closes the sink. The next input
+    /// starts both again.
     pub fn stop(&self) {
+        self.end(true);
+    }
+
+    fn end(&self, off: bool) {
         let running = self.running.borrow_mut().take();
         if let Some(running) = running {
+            running.off.store(off, Ordering::Release);
             // When the queue is full, dropping the sender ends the thread after it.
             let _ = running.mailbox.try_send(Msg::Stop);
+        } else if off {
+            self.sink.close();
         }
         *self.accel.borrow_mut() = PointerAccel::default();
         *self.wheel.borrow_mut() = WheelAccumulator::default();
@@ -179,9 +201,13 @@ impl Input {
     fn start(&self) -> Option<SyncSender<Msg>> {
         let (mailbox, inbox) = sync_channel(QUEUE);
         let (sink, timing, blocked) = (self.sink.clone(), self.timing.thread, self.blocked.clone());
+        let off = Arc::new(AtomicBool::new(false));
         let spawned = std::thread::Builder::new()
             .name("farscreen-input".into())
-            .spawn(move || worker::run(inbox, sink, timing, blocked));
+            .spawn({
+                let off = off.clone();
+                move || worker::run(inbox, sink, timing, blocked, &off)
+            });
         if let Err(e) = spawned {
             tracing::warn!("could not start the input thread: {e}");
             return None;
@@ -199,7 +225,7 @@ impl Input {
                     };
                     if me.last.get() + idle <= Instant::now() {
                         tracing::debug!("input thread idle; ending it");
-                        me.stop();
+                        me.end(false);
                         return Ok(());
                     }
                 }
@@ -207,6 +233,7 @@ impl Input {
         });
         *self.running.borrow_mut() = Some(Running {
             mailbox: mailbox.clone(),
+            off,
             _idle: idle,
         });
         Some(mailbox)

@@ -30,9 +30,11 @@ pub enum Action {
 
 const MAX_RECEIVERS: usize = 12;
 
-/// Windows treats '&' in menu labels as an accelerator marker.
+/// Windows treats '&' in menu labels as an accelerator marker, Linux '_'.
+const MARKER: &str = if cfg!(windows) { "&" } else { "_" };
+
 fn label(text: &str) -> String {
-    text.replace('&', "&&")
+    text.replace(MARKER, &MARKER.repeat(2))
 }
 
 fn can_receive(r: &TrayReceiver) -> bool {
@@ -98,11 +100,7 @@ pub fn tray_menu(state: &TrayState) -> Vec<MenuItem> {
     ));
     items.push(MenuItem::Separator);
     if let Some(update) = state.update.as_ref().filter(|u| u.status == "ready") {
-        let version = update.version.as_deref().unwrap_or("the new version");
-        items.push(command(
-            label(&format!("Restart to update to {version}")),
-            json!({ "type": "app.installUpdate" }),
-        ));
+        items.push(update_item(update.version.as_deref()));
     }
     items.push(command(
         "Settings".into(),
@@ -113,6 +111,34 @@ pub fn tray_menu(state: &TrayState) -> Vec<MenuItem> {
         json!({ "type": "app.quit" }),
     ));
     items
+}
+
+#[cfg(windows)]
+fn update_item(version: Option<&str>) -> MenuItem {
+    let version = version.unwrap_or("the new version");
+    MenuItem::Action {
+        label: label(&format!("Restart to update to {version}")),
+        action: Action::Command(json!({ "type": "app.installUpdate" })),
+    }
+}
+
+/// The package manager installs it, so this opens the page of the release, as the pages do.
+#[cfg(target_os = "linux")]
+fn update_item(version: Option<&str>) -> MenuItem {
+    const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
+    // It comes from the network and becomes part of an address.
+    let plain = |v: &&str| {
+        v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+    };
+    let (text, url) = match version.filter(plain) {
+        Some(v) => (format!("Get Farscreen {v}"), format!("{RELEASES}/tag/v{v}")),
+        None => ("Get the new version".into(), RELEASES.into()),
+    };
+    MenuItem::Action {
+        label: label(&text),
+        action: Action::Command(json!({ "type": "app.openExternal", "url": url })),
+    }
 }
 
 #[cfg(test)]
@@ -152,7 +178,12 @@ mod tests {
                 _ => "",
             })
             .collect();
-        assert_eq!(labels, ["Living room", "R&&B speaker"]);
+        let speaker = if cfg!(windows) {
+            "R&&B speaker"
+        } else {
+            "R&B speaker"
+        };
+        assert_eq!(labels, ["Living room", speaker]);
 
         assert_eq!(
             commands(&tray_menu(&sample(&["a", "b"]))),
@@ -177,10 +208,34 @@ mod tests {
                 "receiver.disconnect",
                 "sessions.stopAll",
                 "media.browse",
-                "app.installUpdate",
+                if cfg!(windows) {
+                    "app.installUpdate"
+                } else {
+                    "app.openExternal"
+                },
                 "app.openSettings",
                 "app.quit"
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_update_opens_the_page_of_its_release() {
+        let url = |version| match update_item(version) {
+            MenuItem::Action {
+                action: Action::Command(c),
+                ..
+            } => c["url"].as_str().unwrap_or_default().to_owned(),
+            _ => String::new(),
+        };
+        let releases = "https://github.com/tomtomat0/farscreen/releases";
+        assert_eq!(
+            url(Some("1.2.3-beta.1")),
+            format!("{releases}/tag/v1.2.3-beta.1")
+        );
+        assert_eq!(url(Some("1/../../evil")), releases);
+        assert_eq!(url(None), releases);
+        assert_eq!(label("my_tv & more"), "my__tv & more");
     }
 }

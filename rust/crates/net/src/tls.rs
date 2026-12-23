@@ -15,8 +15,9 @@ pub fn provider() -> Arc<CryptoProvider> {
         .clone()
 }
 
-/// Client settings that check certificates against the Windows certificate store. For GitHub
-/// and anything else on the internet.
+/// Client settings that check certificates against those the system trusts: the certificate store
+/// on Windows, the files under `/etc/ssl` or `/etc/pki` on Linux. For GitHub and anything else on
+/// the internet.
 pub fn verified_config() -> Result<Arc<ClientConfig>, Error> {
     let provider = provider();
     let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;

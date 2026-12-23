@@ -11,13 +11,10 @@ use std::{
 
 use serde::Serialize;
 use serde_json::Value;
-use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 #[cfg(doc)]
 use crate::shell::ShellEvent;
 use crate::{error::ShellError, hotkey::Hotkey, shell::WindowKind};
-
-pub(crate) const WM_WAKE: u32 = WM_APP + 1;
 
 /// `CommandResult` of src/shared/commands.ts.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -55,7 +52,10 @@ pub(crate) enum Request {
     StateChanged,
     ShowPanel,
     TogglePanel,
-    HidePanel,
+    HidePanel {
+        /// The user closed it, and did not just use another window or end the program.
+        by_user: bool,
+    },
     OpenSettings(Option<String>),
     SetPinned {
         pinned: bool,
@@ -75,6 +75,7 @@ pub(crate) enum Request {
         /// Number of the browser that ended as a whole.
         browser_gone: Option<u64>,
     },
+    #[cfg(windows)]
     BrowserGone {
         run: u64,
     },
@@ -84,6 +85,8 @@ pub(crate) enum Request {
         text: String,
     },
     Quit,
+    #[cfg(target_os = "linux")]
+    Desktop(crate::desktop::Event),
     #[cfg(feature = "testing")]
     DevTools {
         window: WindowKind,
@@ -93,7 +96,7 @@ pub(crate) enum Request {
     },
 }
 
-/// Posts WM_WAKE to the control window; false when Windows refused.
+/// Wakes the shell thread up; false when the system refused.
 type Wake = Box<dyn Fn() -> bool + Send>;
 
 /// Everything about the queue is behind one lock, so these always hold:
@@ -113,7 +116,7 @@ impl Queue {
     fn add(&mut self, request: Request) {
         self.requests.push_back(request);
         if !self.woken {
-            // PostMessage only appends to a list, so it is fine under the lock.
+            // It only appends to a list of the system, so it is fine under the lock.
             self.woken = self.wake.as_ref().is_some_and(|wake| wake());
         }
     }
@@ -156,8 +159,9 @@ impl Shared {
         queue.requests.len()
     }
 
-    /// Requests wait but no wake-up is on its way, because Windows refused it. That happens when the
+    /// Requests wait but no wake-up is on its way, because the system refused it. That happens when the
     /// message queue is full, so the message loop has messages to handle and looks here after each.
+    #[cfg(any(windows, test))]
     pub fn missed(&self) -> bool {
         let queue = self.lock();
         !queue.woken && !queue.requests.is_empty()
@@ -219,7 +223,7 @@ impl ShellHandle {
     }
 
     pub fn hide_panel(&self) {
-        self.0.push(Request::HidePanel);
+        self.0.push(Request::HidePanel { by_user: false });
     }
 
     pub fn open_settings(&self, section: Option<String>) {
@@ -248,12 +252,18 @@ impl ShellHandle {
     /// Replaces all global hotkeys, so two of them can also swap their keys. The ids are the app's
     /// own and come back in [`ShellEvent::Hotkey`] when one is pressed, and in
     /// [`ShellEvent::HotkeyRefused`] when another program already uses the keys.
+    ///
+    /// On Wayland the desktop decides, and may ask the user. So that no program start brings up a
+    /// dialog, the first hotkeys of a run are only asked for when the desktop has taken the same ones
+    /// before. Otherwise they are refused, once and not at every start. Later calls ask, so make them
+    /// only after the user has changed a shortcut.
     pub fn set_hotkeys(&self, hotkeys: Vec<(u16, Hotkey)>) {
         self.0.push(Request::SetHotkeys(hotkeys));
     }
 
     /// Shows a notification without a sound. A click on it opens the panel. Whether the user wants
-    /// notifications is for the app to check. Nothing is shown while there is no tray icon.
+    /// notifications is for the app to check. On Windows nothing is shown while there is no tray
+    /// icon.
     pub fn notify(&self, title: impl Into<String>, text: impl Into<String>) {
         self.0.push(Request::Notify {
             title: title.into(),
@@ -283,7 +293,7 @@ impl ShellHandle {
     /// Runs the commands that only concern windows; `None` for any other command.
     pub fn run_window_command(&self, command: &Value) -> Option<CommandResult> {
         match command["type"].as_str()? {
-            "app.hidePanel" => self.hide_panel(),
+            "app.hidePanel" => self.0.push(Request::HidePanel { by_user: true }),
             "app.setPanelPinned" => self.set_pinned(command["pinned"] == true, true),
             "app.openSettings" => {
                 self.open_settings(command["section"].as_str().map(str::to_owned))
@@ -293,7 +303,8 @@ impl ShellHandle {
         Some(CommandResult::ok())
     }
 
-    /// Raw HWND of an open window.
+    /// Raw HWND of an open window; on Linux its XID, and nothing on Wayland, where a window has no
+    /// such number.
     pub fn window(&self, window: WindowKind) -> Option<isize> {
         Some(self.0.windows[window as usize].load(SeqCst)).filter(|h| *h != 0)
     }
@@ -326,7 +337,7 @@ impl DialogGuard {
         Self { handle, parent }
     }
 
-    /// Raw HWND to use as the owner of the dialog.
+    /// Raw HWND, or XID on X11, to use as the owner of the dialog.
     pub fn parent(&self) -> Option<isize> {
         self.parent.and_then(|w| self.handle.window(w))
     }

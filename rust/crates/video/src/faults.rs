@@ -44,8 +44,6 @@ mod injected {
     use std::time::Duration;
 
     use parking_lot::{Condvar, Mutex};
-    use windows::Win32::Foundation::E_ACCESSDENIED;
-    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 
     use super::{Result, Spot};
     use crate::error::VideoError;
@@ -60,10 +58,42 @@ mod injected {
         pub panic: AtomicBool,
         /// Encoding does not return until this is false again, like a stuck driver.
         pub stuck: Mutex<bool>,
-        /// Windows refuses every new capture with "access denied", as in a session that may not
+        /// The system refuses every new capture with "access denied", as in a session that may not
         /// capture.
         pub capture_denied: AtomicBool,
         pub unstuck: Condvar,
+    }
+
+    #[cfg(windows)]
+    fn access_denied() -> VideoError {
+        VideoError::Windows {
+            what: "injected failure",
+            source: windows::Win32::Foundation::E_ACCESSDENIED.into(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn card_removed() -> VideoError {
+        VideoError::Windows {
+            what: "injected failure",
+            source: windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn access_denied() -> VideoError {
+        VideoError::System {
+            what: "injected failure",
+            detail: "access denied".into(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn card_removed() -> VideoError {
+        VideoError::System {
+            what: "injected failure",
+            detail: "the graphics card is gone".into(),
+        }
     }
 
     /// For all encoders, as their threads know nothing of engines.
@@ -96,10 +126,7 @@ mod injected {
             }
             if spot == Spot::Capture {
                 if self.capture_denied.load(SeqCst) {
-                    return Err(VideoError::Windows {
-                        what: "injected failure",
-                        source: E_ACCESSDENIED.into(),
-                    });
+                    return Err(access_denied());
                 }
                 return Ok(());
             }
@@ -107,10 +134,7 @@ mod injected {
                 return Ok(());
             };
             if hardware && self.card_gone.load(SeqCst) {
-                return Err(VideoError::Windows {
-                    what: "injected failure",
-                    source: DXGI_ERROR_DEVICE_REMOVED.into(),
-                });
+                return Err(card_removed());
             }
             Ok(())
         }

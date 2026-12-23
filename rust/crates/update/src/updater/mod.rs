@@ -5,15 +5,19 @@
 //! after the start, then every 4 hours, and 30 s after the user turns it on. "Check now" always
 //! checks and downloads. A downloaded update installs when Farscreen quits, or at once with
 //! "Restart to update"; app calls [`Updater::finish_quit`] after its orderly shutdown.
+//!
+//! Linux downloads nothing. There [`UpdateStatus::Ready`] means that `version` is available, and
+//! `app.installUpdate` opens its release page.
 
 use crate::CHECK_FAILED;
 use crate::error::UpdateError;
-use crate::github::{Downloaded, GitHub, Release};
-use crate::install::{Launcher, install};
+#[cfg(windows)]
+use crate::github::Downloaded;
+use crate::github::{GitHub, Release};
+#[cfg(windows)]
+use crate::install::Launcher;
 use farscreen_core::{BaseDeps, Lease, Result, Task, spawn_scoped};
-use farscreen_model::{
-    CommandType, ErrorCode, FarscreenError, NoticeLevel, SettingsKey, UpdateInfo, UpdateStatus,
-};
+use farscreen_model::{CommandType, NoticeLevel, SettingsKey, UpdateInfo, UpdateStatus};
 use semver::Version;
 use std::cell::{Cell, RefCell};
 use std::future::{pending, ready};
@@ -23,8 +27,20 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior};
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "linux")]
+use linux::{NEWEST_FOR, READY_IS_FINAL, take};
+#[cfg(windows)]
+use windows::{NEWEST_FOR, READY_IS_FINAL, take};
+
+/// Opens a page in the user's browser, as `Platform::open_url` does.
+#[cfg(target_os = "linux")]
+pub type OpenPage = Rc<dyn Fn(String) -> Task<Result<()>>>;
 
 /// Delay of the first automatic check, and of the check after turning automatic updates on.
 pub const FIRST_CHECK: Duration = Duration::from_secs(30);
@@ -36,13 +52,19 @@ pub struct UpdateDeps {
     /// Store, state, bus, notices and clock.
     pub base: BaseDeps,
     /// The folder of the installed copy, which app finds (7.2). `None`: this copy cannot update
-    /// itself and shows `unavailable`, as a development build should.
+    /// itself and shows `unavailable`, as a development build should. On Linux the folder of the
+    /// program in a release build; only whether there is one counts.
     pub install_dir: Option<PathBuf>,
     /// Reads the feed and downloads.
     pub github: GitHub,
     /// [`crate::SystemLauncher`] in the program, a recorder in tests.
+    #[cfg(windows)]
     pub launcher: Rc<dyn Launcher>,
+    /// Opens the release page for `app.installUpdate`.
+    #[cfg(target_os = "linux")]
+    pub open_page: OpenPage,
     /// Asks app to quit, as `app.quit` does; app then calls [`Updater::finish_quit`].
+    #[cfg(windows)]
     pub quit: Rc<dyn Fn()>,
     /// [`FIRST_CHECK`].
     pub first_check: Duration,
@@ -53,6 +75,7 @@ pub struct UpdateDeps {
 /// The part of the update work that tests replace.
 pub(crate) trait Backend {
     fn find(&self, current: Version) -> Task<Result<Option<Release>, UpdateError>>;
+    #[cfg(windows)]
     fn download(
         &self,
         release: Release,
@@ -66,6 +89,7 @@ impl Backend for GitHub {
         Box::pin(async move { me.find(&current).await })
     }
 
+    #[cfg(windows)]
     fn download(
         &self,
         release: Release,
@@ -76,7 +100,7 @@ impl Backend for GitHub {
     }
 }
 
-/// Checks, downloads and hands over to the installer. Owns `app.checkForUpdates`,
+/// Checks, and on Windows downloads and hands over to the installer. Owns `app.checkForUpdates`,
 /// `app.installUpdate` and the slice `update` of the state.
 pub struct Updater {
     me: Weak<Self>,
@@ -84,8 +108,12 @@ pub struct Updater {
     /// Both `None` when this copy cannot update itself.
     current: Option<Version>,
     backend: Option<Rc<dyn Backend>>,
+    #[cfg(windows)]
     launcher: Rc<dyn Launcher>,
+    #[cfg(windows)]
     quit: Rc<dyn Fn()>,
+    #[cfg(target_os = "linux")]
+    open_page: OpenPage,
     state: RefCell<Inner>,
     /// The running check and download; dropping the updater ends them.
     work: RefCell<Option<Lease>>,
@@ -99,8 +127,13 @@ struct Inner {
     /// A manual check is running: its outcome is told to the user.
     manual: bool,
     /// Open Farscreen again after installing.
+    #[cfg(windows)]
     relaunch: bool,
+    #[cfg(windows)]
     ready: Option<Downloaded>,
+    /// Of the version that was found.
+    #[cfg(target_os = "linux")]
+    page: Option<String>,
 }
 
 impl Updater {
@@ -131,13 +164,21 @@ impl Updater {
             base: deps.base.clone(),
             current,
             backend,
+            #[cfg(windows)]
             launcher: deps.launcher,
+            #[cfg(windows)]
             quit: deps.quit,
+            #[cfg(target_os = "linux")]
+            open_page: deps.open_page,
             state: RefCell::new(Inner {
                 info: info(status),
                 manual: false,
+                #[cfg(windows)]
                 relaunch: false,
+                #[cfg(windows)]
                 ready: None,
+                #[cfg(target_os = "linux")]
+                page: None,
             }),
             work: RefCell::default(),
             schedule: RefCell::default(),
@@ -158,7 +199,7 @@ impl Updater {
 
     /// Checks now and downloads what it finds. A manual check also tells the user "no update" and
     /// failures. Ends when the check has an answer; a download goes on alone. Does nothing while
-    /// a check or download runs or an update is ready.
+    /// a check or download runs or an update is ready to install.
     pub fn check(&self, manual: bool) -> Task<()> {
         let me = self.me.clone();
         Box::pin(async move {
@@ -167,46 +208,6 @@ impl Updater {
                 let _ = answered.await;
             }
         })
-    }
-
-    /// Installs the downloaded update when Farscreen quits, and opens Farscreen again afterwards
-    /// when `relaunch` is set. Fails when no update is ready.
-    pub fn install_on_quit(&self, relaunch: bool) -> Result<()> {
-        let mut state = self.state.borrow_mut();
-        if state.info.status != UpdateStatus::Ready {
-            let text = "No update is ready to install.";
-            return Err(FarscreenError::new(ErrorCode::Invalid, text));
-        }
-        state.relaunch = relaunch;
-        Ok(())
-    }
-
-    /// Called by app once Farscreen has shut down: checks the downloaded installer again and
-    /// starts it. Returns whether it did; the caller ends the process either way.
-    pub fn finish_quit(&self) -> bool {
-        let (update, relaunch) = {
-            let mut state = self.state.borrow_mut();
-            if state.info.status != UpdateStatus::Ready {
-                return false;
-            }
-            (state.ready.take(), state.relaunch)
-        };
-        let Some(update) = update else { return false };
-        match install(&update, &*self.launcher, relaunch) {
-            Ok(()) => {
-                let again = if relaunch {
-                    ", then opening it again"
-                } else {
-                    ""
-                };
-                tracing::info!("installing Farscreen {}{again}", update.version);
-                true
-            }
-            Err(error) => {
-                tracing::warn!("could not start the installer: {}", causes(&error));
-                false
-            }
-        }
     }
 
     /// Ends the schedule and any running check or download; later checks do nothing. Dropping
@@ -231,13 +232,10 @@ impl Updater {
         });
         let me = self.me.clone();
         bus.register(&[CommandType::AppInstallUpdate], move |_, _| {
-            // "Restart to update": without a ready update it does nothing, as before.
-            if let Some(me) = me.upgrade()
-                && me.install_on_quit(true).is_ok()
-            {
-                (me.quit)();
+            match me.upgrade() {
+                Some(me) => me.install_now(),
+                None => Box::pin(ready(Ok(()))),
             }
-            Box::pin(ready(Ok(())))
         });
         let me = self.me.clone();
         self.base.state.provide("update", move |state| {
@@ -285,12 +283,17 @@ impl Updater {
         {
             let mut state = self.state.borrow_mut();
             use UpdateStatus::{Checking, Downloading, Ready};
-            if matches!(state.info.status, Checking | Downloading | Ready) {
+            if matches!(state.info.status, Checking | Downloading)
+                || (READY_IS_FINAL && state.info.status == Ready)
+            {
                 return None;
             }
             state.manual |= manual;
-            state.info.status = Checking;
-            state.info.error = None;
+            // A version that was found stays shown while a newer one is looked for.
+            if state.info.status != Ready {
+                state.info.status = Checking;
+                state.info.error = None;
+            }
         }
         self.base.state.invalidate();
         let (answered, answer) = oneshot::channel();
@@ -323,60 +326,23 @@ impl Updater {
             };
         });
         if manual {
-            let text = format!("Farscreen {} is the newest version.", self.base.app.version);
+            let version = &self.base.app.version;
+            let text = format!("Farscreen {version} is the newest version{NEWEST_FOR}.");
             self.base.notices.add(NoticeLevel::Info, text, None);
         }
     }
 
-    fn downloading(&self, version: &Version) {
-        tracing::info!("downloading Farscreen {version}");
-        let checked_at = self.now();
-        self.set(|state| {
-            state.info = UpdateInfo {
-                version: Some(version.to_string()),
-                percent: Some(0),
-                checked_at,
-                ..info(UpdateStatus::Downloading)
-            };
-        });
-    }
-
-    fn progress(&self, received: u64, total: u64) {
-        let share = (received.min(total).saturating_mul(100)).checked_div(total);
-        let percent = share.and_then(|p| u32::try_from(p).ok()).unwrap_or(100);
-        let changed = {
-            let state = self.state.borrow();
-            state.info.status == UpdateStatus::Downloading && state.info.percent != Some(percent)
-        };
-        if changed {
-            self.set(|state| state.info.percent = Some(percent));
-        }
-    }
-
-    fn downloaded(&self, update: Downloaded) {
-        tracing::info!("Farscreen {} is ready to install", update.version);
-        let checked_at = self.now();
-        self.set(|state| {
-            state.manual = false;
-            state.info = UpdateInfo {
-                version: Some(update.version.to_string()),
-                checked_at,
-                ..info(UpdateStatus::Ready)
-            };
-            state.ready = Some(update);
-        });
-    }
-
     fn failed(&self, error: &UpdateError) {
         tracing::warn!("update: {}", causes(error));
-        // An update that is already downloaded stays installable.
-        if self.state.borrow().info.status == UpdateStatus::Ready {
-            return;
-        }
         let checked_at = self.now();
         let mut manual = false;
         self.set(|state| {
             manual = std::mem::take(&mut state.manual);
+            // An update that is already downloaded stays installable, and a version that was
+            // found stays shown.
+            if state.info.status == UpdateStatus::Ready {
+                return;
+            }
             state.info = UpdateInfo {
                 error: Some(CHECK_FAILED.to_owned()),
                 checked_at,
@@ -397,7 +363,7 @@ impl Drop for Updater {
     }
 }
 
-/// The check and, when it finds something, the download. Holds the updater only between steps.
+/// The check, and what follows when it finds something.
 async fn run(
     me: Weak<Updater>,
     backend: Rc<dyn Backend>,
@@ -406,26 +372,9 @@ async fn run(
 ) {
     let found = backend.find(current).await;
     let Some(updater) = me.upgrade() else { return };
-    let release = match found {
-        Ok(Some(release)) => release,
-        Ok(None) => return updater.up_to_date(),
-        Err(error) => return updater.failed(&error),
-    };
-    updater.downloading(&release.version);
-    drop(updater);
-    let _ = answered.send(());
-    let progress: Rc<dyn Fn(u64, u64)> = {
-        let me = me.clone();
-        Rc::new(move |received, total| {
-            if let Some(updater) = me.upgrade() {
-                updater.progress(received, total);
-            }
-        })
-    };
-    let result = backend.download(release, progress).await;
-    let Some(updater) = me.upgrade() else { return };
-    match result {
-        Ok(update) => updater.downloaded(update),
+    match found {
+        Ok(Some(release)) => take(updater, backend, release, answered).await,
+        Ok(None) => updater.up_to_date(),
         Err(error) => updater.failed(&error),
     }
 }

@@ -41,6 +41,9 @@ features = [
 [dev-dependencies]
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { workspace = true, features = ["xtest"] }
+
 [[example]]
 name = "tray"
 required-features = ["testing"]
@@ -48,11 +51,14 @@ required-features = ["testing"]
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39.1"
 
+# WebKitGTK is not here: it is loaded when the first window opens, see src/webview/linux.rs.
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
+cairo-rs.workspace = true
+futures-util.workspace = true
 gtk.workspace = true
 ksni.workspace = true
 libc.workspace = true
-webkit2gtk.workspace = true
+tokio.workspace = true
 x11rb.workspace = true
 zbus.workspace = true

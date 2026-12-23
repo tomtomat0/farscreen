@@ -245,9 +245,11 @@ pub fn is_heic_extension(ext: &str) -> bool {
     ext == "heic" || ext == "heif"
 }
 
-/// The file name of a path, after the last slash or backslash.
+/// The file name of a path, after the last slash or backslash. On Linux a backslash is a part of
+/// the name.
 pub fn file_name(path: &str) -> &str {
-    path.rsplit(['\\', '/']).next().unwrap_or(path)
+    let between = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    path.rsplit(between).next().unwrap_or(path)
 }
 
 /// The extension of a path in lower case without the dot; empty for none and for dot files.

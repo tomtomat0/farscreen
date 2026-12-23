@@ -344,3 +344,24 @@ async fn ffprobe_rescues_damaged_headers_and_its_details_win() {
     );
     assert_eq!(added[1].audio_codec.as_deref(), Some("mp3")); // ffprobe had no answer
 }
+
+/// Commands, the saved queue and ffmpeg's arguments are text, so such a name is refused with a
+/// reason, and nothing half read reaches the queue. Files next to a film may have such names.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn a_name_that_is_not_utf8_is_refused_with_a_reason() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let rig = Rig::new();
+    let film = rig.file("caf\u{e9}.mkv", data("mkv-plain.mkv"));
+    let latin1 = rig.dir.path().join(OsStr::from_bytes(b"caf\xe9.mkv"));
+    std::fs::write(&latin1, data("mkv-plain.mkv")).unwrap();
+    let items = rig.library.add(vec![latin1, film.into()]).await.unwrap();
+    let error = items[0].error.as_deref().unwrap();
+    assert!(error.contains("not UTF-8"), "{error}");
+    assert_eq!(items[0].name, "caf\u{fffd}.mkv");
+    assert_eq!(items[1].error, None);
+    let queue = rig.library.items();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].name, "caf\u{e9}.mkv");
+}

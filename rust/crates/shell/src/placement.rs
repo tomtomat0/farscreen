@@ -1,5 +1,6 @@
 //! Where the panel goes: next to the tray icon, whichever screen edge the taskbar is on.
 //! Every value is in physical pixels, so displays with different scale factors need no conversion.
+//! On Linux they are the pixels of GTK, which are the same for all displays of an X server.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rect {

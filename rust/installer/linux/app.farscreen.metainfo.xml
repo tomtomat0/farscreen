@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- scripts/release-linux.mjs puts the release in place of @RELEASE@. -->
+<component type="desktop-application">
+  <id>app.farscreen.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Farscreen</name>
+  <summary>Send your screen, sound and files to devices in your network</summary>
+  <description>
+    <p>
+      Farscreen shows a screen or a window on the TVs and browsers in your network, plays the
+      computer's sound on speakers, and sends video, music and pictures to them.
+    </p>
+    <ul>
+      <li>AirPlay, Google Cast and DLNA devices, and anything with a web browser</li>
+      <li>Several devices at once, with sound</li>
+      <li>A play queue with subtitles for media files</li>
+      <li>A phone remote with a QR code to pair it</li>
+    </ul>
+    <p>Everything goes straight to the devices in your network.</p>
+  </description>
+  <launchable type="desktop-id">app.farscreen.desktop</launchable>
+  <url type="homepage">https://github.com/tomtomat0/farscreen</url>
+  <url type="bugtracker">https://github.com/tomtomat0/farscreen/issues</url>
+  <!-- The older form of <developer>, for the AppStream of Ubuntu 22.04. -->
+  <developer_name>Farscreen contributors</developer_name>
+  <provides>
+    <binary>farscreen</binary>
+  </provides>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Sending a screen with sound to a TV and a tablet</caption>
+      <image>https://raw.githubusercontent.com/tomtomat0/farscreen/main/docs/images/panel-sending-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>TVs, browsers and speakers in the network</caption>
+      <image>https://raw.githubusercontent.com/tomtomat0/farscreen/main/docs/images/panel-devices.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    @RELEASE@
+  </releases>
+</component>

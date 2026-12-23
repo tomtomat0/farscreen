@@ -22,7 +22,7 @@ use farscreen_model::{
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::ready;
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -618,7 +618,13 @@ fn loopback_peer(group: SocketAddrV4) -> tokio::net::UdpSocket {
     use socket2::{Domain, Protocol, SockAddr, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
     socket.set_reuse_address(true).unwrap();
-    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, group.port());
+    // Linux gives multicast only to sockets bound to the group or to every address.
+    let ip = if cfg!(target_os = "linux") {
+        *group.ip()
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let at = SocketAddrV4::new(ip, group.port());
     socket.bind(&SockAddr::from(at)).unwrap();
     socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).unwrap();
     socket
@@ -764,7 +770,8 @@ async fn finds_receivers_with_mdns_and_ssdp_on_loopback_sockets_only() {
     for id in wanted {
         assert_eq!(online(&t.registry, id), Some(true), "{id}");
     }
-    // Every socket of discovery is bound to loopback and sends multicast there only.
+    // Every socket of discovery is bound to loopback and sends multicast there only. On Linux the
+    // shared ones are bound to their group, which they join on loopback only.
     let (reply, opened) = tokio::sync::oneshot::channel();
     t.discovery.inject(Msg::Sockets(reply));
     let opened = opened.await.unwrap();
@@ -774,7 +781,11 @@ async fn finds_receivers_with_mdns_and_ssdp_on_loopback_sockets_only() {
         "shared and own mDNS port, SSDP search and announcements: {opened:?}"
     );
     for (bound, interface) in opened {
-        assert_eq!(bound.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
+        let group = [mdns_group, ssdp_group]
+            .map(SocketAddr::V4)
+            .contains(&bound);
+        let loopback = bound.ip() == IpAddr::from(Ipv4Addr::LOCALHOST);
+        assert!(loopback || (cfg!(target_os = "linux") && group), "{bound}");
         assert_eq!(interface, Ipv4Addr::LOCALHOST);
     }
     assert_eq!(t.registry.get("cast:loop").unwrap().host, "127.0.0.1");

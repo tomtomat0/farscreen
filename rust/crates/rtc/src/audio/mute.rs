@@ -1,52 +1,21 @@
 //! Silences the loudspeakers while their sound is being sent, and never leaves them silent.
 
+#[cfg_attr(windows, path = "mute/windows.rs")]
+#[cfg_attr(target_os = "linux", path = "mute/linux.rs")]
+mod system;
+
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows::core::{HSTRING, Result as WinResult};
-
-use super::apartment::Apartment;
+use crate::error::SystemResult;
 
 /// The mute switches of the sound devices, by the id of the device. Tests use a fake: the real
 /// ones belong to whoever sits at the computer.
 trait Switches: Send {
     /// An error means that the device is not there now.
-    fn is_muted(&self, device: &str) -> WinResult<bool>;
-    fn set_muted(&self, device: &str, muted: bool) -> WinResult<()>;
-}
-
-struct WindowsSwitches;
-
-impl WindowsSwitches {
-    /// The caller must be in an apartment for as long as it keeps the result.
-    fn volume(device: &str) -> WinResult<IAudioEndpointVolume> {
-        // SAFETY: plain COM calls.
-        unsafe {
-            let devices: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            devices
-                .GetDevice(&HSTRING::from(device))?
-                .Activate(CLSCTX_ALL, None)
-        }
-    }
-}
-
-impl Switches for WindowsSwitches {
-    fn is_muted(&self, device: &str) -> WinResult<bool> {
-        let _apartment = Apartment::enter();
-        // SAFETY: plain COM call.
-        Ok(unsafe { Self::volume(device)?.GetMute()? }.as_bool())
-    }
-
-    fn set_muted(&self, device: &str, muted: bool) -> WinResult<()> {
-        let _apartment = Apartment::enter();
-        // SAFETY: plain COM call without an event context.
-        unsafe { Self::volume(device)?.SetMute(muted, std::ptr::null()) }
-    }
+    fn is_muted(&self, device: &str) -> SystemResult<bool>;
+    fn set_muted(&self, device: &str, muted: bool) -> SystemResult<()>;
 }
 
 /// Mutes the device whose sound is being sent, and undoes exactly that.
@@ -57,8 +26,11 @@ impl Switches for WindowsSwitches {
 /// muted is never touched, and neither is what they unmuted meanwhile. Only one thing cannot be
 /// told apart: a device that they unmuted and muted again during the sending is unmuted at the end.
 ///
-/// Only [`SoundSource::Programs`](super::SoundSource::Programs) still hears a muted computer, so
-/// nothing is muted with another source.
+/// On Linux, a muted device can be silent for the capture as well. Where it is, "muting" means that
+/// everything plays into an output that nobody hears, instead of the device.
+///
+/// On Windows, only [`SoundSource::Programs`](super::SoundSource::Programs) still hears a muted
+/// computer, so nothing is muted with another source.
 pub struct LocalMute {
     switches: Box<dyn Switches>,
     marker: PathBuf,
@@ -73,7 +45,7 @@ pub struct LocalMute {
 impl LocalMute {
     /// `marker` is a file of its own in the data folder of the program. The folder must exist.
     pub fn new(marker: impl Into<PathBuf>) -> Self {
-        Self::with(Box::new(WindowsSwitches), marker.into())
+        Self::with(Box::new(system::SystemSwitches), marker.into())
     }
 
     fn with(switches: Box<dyn Switches>, marker: PathBuf) -> Self {
@@ -209,7 +181,6 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use windows::Win32::Foundation::E_FAIL;
 
     #[derive(Default)]
     struct Devices {
@@ -218,18 +189,28 @@ mod tests {
         calls: Vec<(String, bool)>,
     }
 
+    #[cfg(windows)]
+    fn gone() -> crate::error::SystemError {
+        windows::Win32::Foundation::E_FAIL.into()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gone() -> crate::error::SystemError {
+        crate::error::SystemError::new("find a mute switch", "the device is not there")
+    }
+
     struct Fake {
         devices: Arc<Mutex<Devices>>,
         marker: PathBuf,
     }
 
     impl Switches for Fake {
-        fn is_muted(&self, device: &str) -> WinResult<bool> {
+        fn is_muted(&self, device: &str) -> SystemResult<bool> {
             let devices = self.devices.lock();
-            Ok((devices.muted.get(device).copied().flatten()).ok_or(E_FAIL)?)
+            (devices.muted.get(device).copied().flatten()).ok_or_else(gone)
         }
 
-        fn set_muted(&self, device: &str, muted: bool) -> WinResult<()> {
+        fn set_muted(&self, device: &str, muted: bool) -> SystemResult<()> {
             self.is_muted(device)?;
             let marker = fs::read_to_string(&self.marker).unwrap_or_default();
             assert!(
@@ -416,18 +397,5 @@ mod tests {
         pc.set("a", Some(true));
         pc.start().restore();
         assert_eq!((pc.muted("a"), pc.marker.exists()), (Some(false), false));
-    }
-
-    /// Only reads the switch of the default device.
-    #[test]
-    #[ignore = "needs a sound device"]
-    fn reads_the_real_switch() {
-        use super::super::endpoint::default_device;
-        let _apartment = Apartment::enter();
-        // SAFETY: plain COM call.
-        let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.unwrap();
-        let (_, id) = default_device(&devices).unwrap();
-        println!("{id} muted: {}", WindowsSwitches.is_muted(&id).unwrap());
-        assert!(WindowsSwitches.is_muted("no such device").is_err());
     }
 }

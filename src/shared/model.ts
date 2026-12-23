@@ -117,6 +117,29 @@ export interface CaptureSource {
   thumbVersion: number
 }
 
+/**
+ * What Linux lists on Wayland instead of screens and windows: the desktop's own dialog picks, so
+ * these have no picture, no size and no name of what they show.
+ *  - screen:portal:         what was chosen in the dialog last time, else the dialog
+ *  - screen:portal-new:     always the dialog; listed once something was chosen before
+ *  - screen:portal-virtual: a screen that exists only on the receiver
+ */
+export type PortalSource = 'chosen' | 'new' | 'virtual'
+
+export function portalSource(source: SourceSpec | CaptureSource | null | undefined): PortalSource | null {
+  if (!source || source.kind !== 'display') return null
+  switch (source.sourceId) {
+    case 'screen:portal':
+      return 'chosen'
+    case 'screen:portal-new':
+      return 'new'
+    case 'screen:portal-virtual':
+      return 'virtual'
+    default:
+      return null
+  }
+}
+
 export function sameSource(a: SourceSpec | null | undefined, b: SourceSpec | null | undefined): boolean {
   if (!a || !b) return a === b
   if (a.kind !== b.kind) return false
