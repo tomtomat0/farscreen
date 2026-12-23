@@ -74,8 +74,16 @@ pub fn sources() -> Vec<SourceInfo> {
 }
 
 /// Finds what a [`SourceInfo::id`] stands for now; None if the screen is gone or the window
-/// closed.
+/// closed. On Linux, an X server that is busy with something else is not waited for: after a third of a
+/// second this answers what the id stood for last, and a capture of it tells the rest.
 pub fn resolve(id: &str) -> Option<CaptureTarget> {
+    #[cfg(target_os = "linux")]
+    return system::resolve(id);
+    #[cfg(windows)]
+    find(id)
+}
+
+fn find(id: &str) -> Option<CaptureTarget> {
     if let Some(handle) = id.strip_prefix("window:") {
         let handle: isize = handle.parse().ok()?;
         return system::is_open(handle).then_some(CaptureTarget::Window(handle));

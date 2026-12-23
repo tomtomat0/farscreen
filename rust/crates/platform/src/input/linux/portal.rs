@@ -9,6 +9,7 @@ use super::events::{Event, events};
 use crate::input::map::Step;
 use crate::input::worker::Sink;
 use crate::linux::bus::{Bus, PORTAL, portal_version, watch_owner};
+use crate::linux::lock::{LOCKED, is_locked};
 use ashpd::PortalError;
 use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::{PersistMode, ResponseError, Session};
@@ -24,7 +25,6 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
-use zbus::Proxy;
 
 const REFUSED: &str =
     "Remote control of this computer was not allowed. Farscreen asks again after it is restarted.";
@@ -32,8 +32,6 @@ const ENDED: &str =
     "The desktop ended remote control of this computer. Restart Farscreen to use it again.";
 const MISSING: &str = "This desktop does not let Farscreen control the pointer and the keyboard. It \
                        needs xdg-desktop-portal with a part for remote control.";
-
-const LOCKED: &str = "The screen of this computer is locked. Unlock it to control it from here.";
 
 const VERSION_WITH_TOKENS: u32 = 2;
 /// Batches of events that wait for the desktop.
@@ -330,7 +328,7 @@ async fn serve(
     }
     // Desktops end remote control when the screen is locked, too. That is no refusal, and with a
     // token nobody is asked again.
-    if link.restorable && is_locked(settings, settings.timing.lock).await {
+    if link.restorable && is_locked(&settings.system, settings.timing.lock).await {
         tracing::info!("remote input ended because the screen was locked");
         return State::Closed;
     }
@@ -366,7 +364,7 @@ impl Link {
         let early = |e: &dyn std::fmt::Display| Failure::Early(e.to_string());
         let late = |e: &dyn std::fmt::Display| Failure::Late(e.to_string());
         // Desktops refuse remote control then, which must not count as a refusal by the user.
-        if is_locked(settings, Duration::ZERO).await {
+        if is_locked(&settings.system, Duration::ZERO).await {
             return Err(Failure::Locked);
         }
         let prepared = tokio::time::timeout(timing.prepare, async {
@@ -585,31 +583,4 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
         let _ = std::fs::remove_file(&temporary);
     }
     written
-}
-
-/// Whether logind says that the screen of our session is locked, now or within `wait`.
-async fn is_locked(settings: &Settings, wait: Duration) -> bool {
-    let look = async {
-        let deadline = Instant::now() + wait;
-        let bus = settings.system.connect().await?;
-        let session = Proxy::new(
-            &bus,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.DBus.Properties",
-        )
-        .await?;
-        loop {
-            let property = ("org.freedesktop.login1.Session", "LockedHint");
-            let value: zbus::zvariant::OwnedValue = session.call("Get", &property).await?;
-            let locked = bool::try_from(value)?;
-            if locked || Instant::now() >= deadline {
-                return zbus::Result::Ok(locked);
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
-    look.await
-        .inspect_err(|e| tracing::debug!("logind does not say whether the screen is locked: {e}"))
-        .unwrap_or(false)
 }

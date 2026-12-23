@@ -65,6 +65,9 @@ struct Inner {
     saved: Cell<u64>,
     writer: RefCell<Option<Writer>>,
     events: Events<SettingsChanged>,
+    /// The settings file that could not be used, under its new name.
+    #[cfg(target_os = "linux")]
+    set_aside: Option<PathBuf>,
 }
 
 struct Data {
@@ -99,13 +102,17 @@ impl JsonStore {
     }
 
     /// Reads the file now. A missing file gives defaults; a damaged one is renamed to
-    /// `farscreen.json.bad` and defaults are used.
+    /// `farscreen.json.bad` and defaults are used. On Linux the same is done with one that cannot be
+    /// read.
     pub fn with_options(options: StoreOptions) -> Rc<Self> {
         let computer_name = match options.computer_name.trim() {
             "" => "Computer".to_owned(),
             name => name.to_owned(),
         };
+        #[cfg(windows)]
         let contents = load(&options.file);
+        #[cfg(target_os = "linux")]
+        let (contents, set_aside) = load(&options.file);
         let settings = with_name(Settings::normalise(&contents.settings), &computer_name);
         let data = Data {
             settings: Rc::new(settings),
@@ -128,8 +135,16 @@ impl JsonStore {
                 saved: Cell::new(0),
                 writer: RefCell::new(None),
                 events: Events::new(),
+                #[cfg(target_os = "linux")]
+                set_aside,
             }),
         })
+    }
+
+    /// Where the settings file is now when it could not be used at the start.
+    #[cfg(target_os = "linux")]
+    pub fn set_aside(&self) -> Option<&Path> {
+        self.inner.set_aside.as_deref()
     }
 
     /// The settings file.
@@ -138,9 +153,31 @@ impl JsonStore {
     }
 }
 
-fn load(path: &Path) -> Contents {
-    #[cfg(target_os = "linux")]
+/// The contents, and where the file is now if it could not be used. One that cannot be read, such as
+/// one that a start as root has written, must not make way for the defaults without a copy: the
+/// folder is ours, so the next save would replace it.
+#[cfg(target_os = "linux")]
+fn load(path: &Path) -> (Contents, Option<PathBuf>) {
     crate::private::close_to_others(path);
+    let why = match fs::read(path) {
+        Ok(text) => match file::parse(&text) {
+            Some(contents) => return (contents, None),
+            None => "it is damaged".to_owned(),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Default::default(),
+        Err(error) => error.to_string(),
+    };
+    tracing::error!("could not use the settings file; a copy is kept and defaults are used: {why}");
+    let mut bad = path.as_os_str().to_owned();
+    bad.push(".bad");
+    let kept = fs::rename(path, &bad)
+        .inspect_err(|error| tracing::warn!("could not keep a copy: {error}"))
+        .is_ok();
+    (Contents::default(), kept.then(|| bad.into()))
+}
+
+#[cfg(windows)]
+fn load(path: &Path) -> Contents {
     let text = match fs::read(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Contents::default(),

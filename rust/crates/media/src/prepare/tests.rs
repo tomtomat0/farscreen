@@ -632,13 +632,40 @@ async fn a_live_only_receiver_and_a_file_windows_cannot_decode_is_decoded_by_ffm
     assert_eq!(input.ffmpeg.as_deref(), Some(Path::new(FFMPEG)));
     // In Rust the engine decodes with ffmpeg itself: nothing is converted on loopback.
     assert!(rig.ff.conversions().is_empty());
-    // With conversion turned off the reason says how to fix it.
     rig.store.change(|s| s.convert_unsupported_media = false);
     let off = rig.prepare(&old, &speaker, &sink, 0.0).await;
+    // With conversion turned off the reason says how to fix it.
+    #[cfg(windows)]
     assert!(
         reason_of(&off).starts_with("Live only. Turn on \"Convert files"),
         "{off:?}"
     );
+    // The setting is about converting for devices, and here nothing else decodes.
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(input_of(&off).ffmpeg.as_deref(), Some(Path::new(FFMPEG)));
+        assert!(rig.ff.conversions().is_empty());
+    }
+}
+
+/// Without ffmpeg the setting is not the reason.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn only_ffmpeg_is_missing_when_farscreen_cannot_play_a_file_itself() {
+    let rig = Rig::new(false, false);
+    rig.library.refresh_tools().await;
+    rig.store.change(|s| s.convert_unsupported_media = false);
+    let old = rig
+        .add(&[&rig.file("Old.avi", data("avi-2.avi"))])
+        .await
+        .remove(0);
+    let support = MediaSupport::Live {
+        reason: "Live only.".into(),
+    };
+    let speaker = receiver("airplay:speaker", ReceiverFamily::Airplay);
+    let sink = driver(ReceiverFamily::Airplay, support, true);
+    let no = rig.prepare(&old, &speaker, &sink, 0.0).await;
+    assert_eq!(reason_of(&no), format!("Live only. {}", super::FFMPEG_HINT));
 }
 
 // ---- case 9 ----------------------------------------------------------------------------------------
@@ -713,7 +740,9 @@ async fn conversion_switched_off_in_settings_names_the_setting() {
         .add(&[&rig.file("Old.avi", data("avi-2.avi"))])
         .await
         .remove(0);
-    let tv_driver = driver(ReceiverFamily::Dlna, convert("No AVI.", MP4_TARGET), true);
+    // Linux sends it live to a TV that takes that.
+    let live = cfg!(windows);
+    let tv_driver = driver(ReceiverFamily::Dlna, convert("No AVI.", MP4_TARGET), live);
     let no = rig.prepare(&old, &tv(), &tv_driver, 0.0).await;
     assert!(reason_of(&no).contains("Turn on \"Convert files a device cannot play\""));
     assert!(rig.ff.conversions().is_empty());

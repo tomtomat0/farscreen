@@ -54,6 +54,11 @@ const STAYING: (&str, &str) = (
     "This desktop shows no icon for it. Start Farscreen again to open its window.",
 );
 
+/// The one library that is loaded only when a window opens, so that a missing one is noticed here.
+const WEBKIT_PACKAGES: &str = "Install WebKitGTK 4.1, then open Farscreen again. The package is \
+                               called libwebkit2gtk-4.1-0 on Debian and Ubuntu, webkit2gtk4.1 on \
+                               Fedora, and webkit2gtk-4.1 on Arch.";
+
 pub(crate) struct System {
     /// Sources go before what they watch.
     sources: RefCell<Vec<Source>>,
@@ -74,6 +79,8 @@ pub(crate) struct System {
     show_later: Cell<bool>,
     /// The user was told in this run that Farscreen goes on without a window.
     told_staying: Cell<bool>,
+    /// The message that no window can be opened is on the screen.
+    explaining: Cell<bool>,
     /// The next window that opens may use it to get the focus.
     token: RefCell<Option<String>>,
     /// What the desktop prefers, or what GTK's theme looks like.
@@ -106,6 +113,7 @@ impl System {
             show_without_tray: options.show_without_tray,
             show_later: Cell::new(false),
             told_staying: Cell::new(false),
+            explaining: Cell::new(false),
             token: RefCell::default(),
             dark: Cell::new(None),
             gtk_dark: Cell::new(false),
@@ -132,6 +140,10 @@ impl System {
 
     pub fn theme(&self, choice: ThemeChoice) -> Theme {
         Theme::new(choice, self.dark.get().unwrap_or(self.gtk_dark.get()))
+    }
+
+    pub fn listening(&self) -> Option<Arc<Listening>> {
+        self.listening.clone()
     }
 
     pub fn main_loop(&self) -> glib::MainLoop {
@@ -180,6 +192,7 @@ impl Inner {
 
     pub fn shut_down(self: &Rc<Self>) {
         self.quitting.set(true);
+        self.handle.leave();
         self.handle.0.detach();
         self.system.sources.take();
         // First what the user sees and other programs wait for.
@@ -516,6 +529,36 @@ impl Inner {
         dialog.show_all();
     }
 
+    /// A window was asked for and cannot be shown. The log alone would leave the user with a program
+    /// that seems not to start.
+    pub fn explain_no_window(&self, error: &ShellError) {
+        if self.system.explaining.replace(true) {
+            return;
+        }
+        let dialog = gtk::MessageDialog::new(
+            None::<&gtk::Window>,
+            gtk::DialogFlags::empty(),
+            gtk::MessageType::Error,
+            gtk::ButtonsType::None,
+            "Farscreen cannot open its window",
+        );
+        dialog.set_title("Farscreen");
+        dialog.set_secondary_text(Some(&format!("{error}.\n\n{WEBKIT_PACKAGES}")));
+        dialog.add_button("Quit Farscreen", gtk::ResponseType::Close);
+        dialog.add_button("OK", gtk::ResponseType::Ok);
+        dialog.set_default_response(gtk::ResponseType::Ok);
+        dialog.connect_response(|dialog, response| {
+            dialog.close();
+            with_shell(|s| {
+                s.system.explaining.set(false);
+                if response == gtk::ResponseType::Close {
+                    s.desktop_event(Event::NoteQuit);
+                }
+            });
+        });
+        dialog.show_all();
+    }
+
     /// As an ordinary window it can be open behind others, and a click on the tray icon then brings
     /// it to the front. That click itself takes the focus from the window.
     pub(super) fn is_behind(&self, page: &Page) -> bool {
@@ -539,14 +582,24 @@ impl Inner {
 
     pub(super) fn move_to(&self, page: &Page, (x, y): (i32, i32)) {
         page.window.dress(self.system.pops_up());
+        self.tell_title(page);
         let target = self.panel_target();
         page.window.set_size(target.width, target.height);
         page.window.gtk().move_(x, y);
     }
 
+    /// Whether the panel has a title bar. Then its page needs no close button of its own, and no pin,
+    /// as such a window stays open anyway.
+    pub fn tell_title(&self, page: &Page) {
+        if page.kind == WindowKind::Panel {
+            page.send(&json!({ "t": "titled", "v": !self.system.pops_up() }).to_string());
+        }
+    }
+
     pub(super) fn place_panel(&self, page: &Page) {
         self.system.dragged.set(false);
         page.window.dress(self.system.pops_up());
+        self.tell_title(page);
         let target = self.panel_target();
         page.window.set_size(target.width, target.height);
         if self.system.pops_up() {
@@ -572,6 +625,9 @@ impl Inner {
 
     pub(super) fn focus(&self, page: &Page) {
         let token = self.system.token.take();
+        if let Some(token) = &token {
+            display::end_start(token);
+        }
         if self.take_focus {
             display::raise(page.window.gtk(), token);
         }

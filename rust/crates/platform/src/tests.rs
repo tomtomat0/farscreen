@@ -138,7 +138,7 @@ async fn keep_awake_holds_a_power_request_per_lease_and_close_ends_them_all() {
     drop(screen);
     assert_eq!(*e.power.0.borrow(), [(true, false), (false, true)]);
     let _late = e.platform.keep_awake(true);
-    e.platform.close();
+    drop(e.platform.close());
     assert!(e.power.0.borrow().iter().all(|(_, held)| !held));
     drop(computer);
     let _after = e.platform.keep_awake(true);
@@ -410,7 +410,7 @@ async fn the_input_thread_starts_with_the_first_input_and_ends_when_idle_releasi
     input.handle(&key(RemoteKey::Enter));
     assert!(input.is_running());
     until("the key", || sink.steps().len() == 4).await;
-    input.close();
+    drop(input.close());
     input.handle(&key(RemoteKey::Enter));
     assert!(!input.is_running());
 }
@@ -453,7 +453,7 @@ async fn motion_is_coalesced_into_one_move_per_flush_and_flushed_before_a_click(
         panic!()
     };
     assert_eq!(data, -240);
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -471,7 +471,7 @@ async fn discrete_events_are_rate_limited() {
     until("five more", || sink.steps().len() == 20).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sink.steps().len(), 20);
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -480,7 +480,7 @@ async fn a_button_left_pressed_by_a_vanished_remote_is_released() {
     input.handle(&button(PointerAction::Down));
     until("the release", || sink.steps().len() == 2).await;
     assert!(input.is_running(), "the thread itself goes on");
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -505,7 +505,7 @@ async fn a_button_held_when_the_input_thread_panics_is_released() {
         input.handle(&key(RemoteKey::Enter));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -519,5 +519,5 @@ async fn switching_remote_input_off_stops_the_input_thread_on_again_restarts_it(
     e.store.change(|s| s.remote_input_enabled = true);
     e.platform.input(&key(RemoteKey::Enter));
     until("the key", || e.sink.steps().len() == 4).await;
-    e.platform.close();
+    drop(e.platform.close());
 }

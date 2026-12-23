@@ -77,7 +77,7 @@ tar -xzf farscreen-<version>-linux-x86_64.tar.gz && sh farscreen-<version>-linux
 
 The `.deb` and the `.rpm` bring the GStreamer plugins with them. With the `.tar.gz` you install those yourself; its `install.sh` names what is missing. On Fedora, ffmpeg and the x264 encoder are partly in [RPM Fusion](https://rpmfusion.org); without it Farscreen encodes with OpenH264.
 
-Farscreen does not install updates on Linux by itself. It tells you when a new version is out, and you install that the same way.
+Farscreen does not install updates on Linux by itself. It tells you when a new version is out, and you install that the same way. If Farscreen is running then, its panel offers to restart into the new version.
 
 What works depends on the kind of session:
 

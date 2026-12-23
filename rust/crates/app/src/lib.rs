@@ -42,6 +42,8 @@ use farscreen_core::{
 use farscreen_dlna::DlnaDriver;
 use farscreen_engine::{Engine, EngineOptions, Sources};
 use farscreen_media::{Decodable, DecodeProbe, Decoded};
+#[cfg(target_os = "linux")]
+use farscreen_model::NoticeLevel;
 use farscreen_platform::{Platform, PlatformDeps};
 use farscreen_raop::Raop;
 use farscreen_rtc::audio::LocalMute;
@@ -81,6 +83,22 @@ pub fn run() -> i32 {
     linux::set_up_memory();
     let args = Args::parse(std::env::args().skip(1));
     let profile = Profile::new(&args);
+    #[cfg(target_os = "linux")]
+    {
+        let home = farscreen_platform::config_home();
+        if let Some(text) =
+            linux::no_place(profile.release, args.data_dir.as_deref(), home.as_deref())
+        {
+            linux::show_error("Farscreen", text);
+            return 1;
+        }
+        // SAFETY: always succeeds.
+        let user = unsafe { libc::geteuid() };
+        if linux::is_foreign(&profile.data_dir, user) {
+            linux::show_error("Farscreen", linux::FOREIGN);
+            return 1;
+        }
+    }
     // Before anything else, so that a start that breaks below is counted (7.2).
     let (starts, failed_before) = Starts::begin(&profile.starts_file());
     system::set_app_id();
@@ -92,6 +110,12 @@ pub fn run() -> i32 {
     } else {
         match acquire_instance(&profile.instance) {
             Ok(Instance::First(guard)) => Some(guard),
+            #[cfg(target_os = "linux")]
+            Ok(Instance::Second { asked: false }) => {
+                starts.not_counted();
+                linux::show_error("Farscreen", linux::NO_ANSWER);
+                return 1;
+            }
             Ok(Instance::Second { .. }) => {
                 // The running copy shows its panel.
                 starts.not_counted();
@@ -205,6 +229,8 @@ fn run_threads(profile: Profile, lock: LockFile, starts: Starts) -> i32 {
             to_core: to_core.clone(),
             published: ready.published,
             shell: shell_cell.clone(),
+            #[cfg(target_os = "linux")]
+            asleep: std::cell::Cell::new(false),
         };
         match Shell::new(options, desktop) {
             Ok(shell) => {
@@ -323,7 +349,11 @@ fn core_thread(
         let base = base_deps(&profile);
         // After a crash while this computer was silenced for a receiver (3.2, rule 10). Touches
         // no sound device without a marker file.
+        #[cfg(windows)]
         LocalMute::new(profile.mute_marker()).restore();
+        // A sound server that does not answer must not hold up the start.
+        #[cfg(target_os = "linux")]
+        LocalMute::new(profile.mute_marker()).restore_in_background();
         let pinned = base.store.value(PINNED_KEY) == Some(Value::Bool(true));
         let app = App::compose(real_parts(profile, base.clone(), lock, to_core));
         let unhandled = app.unhandled();
@@ -347,6 +377,10 @@ fn core_thread(
             }
         });
         run_loop(&app, &mut inbox, &starts).await;
+        #[cfg(target_os = "linux")]
+        if let Some(shell) = app.shell_handle() {
+            shell.leave();
+        }
         watchdog.arm(WATCHDOG, expired);
         app.shutdown().await;
         drop(lasted);
@@ -355,7 +389,12 @@ fn core_thread(
             watchdog.replace(INSTALLER_WATCHDOG, expired);
         }
         if app.finish_quit() {
-            tracing::info!("the installer takes over");
+            let who = if cfg!(windows) {
+                "the installer"
+            } else {
+                "the new version"
+            };
+            tracing::info!("{who} takes over");
         }
         if let Some(shell) = app.shell_handle() {
             shell.quit();
@@ -406,14 +445,22 @@ async fn run_loop(app: &Rc<App>, inbox: &mut mpsc::Receiver<ToCore>, starts: &St
 /// Store, state, bus and notices. Must run inside the core runtime.
 fn base_deps(profile: &Profile) -> BaseDeps {
     let computer_name = system::computer_name().unwrap_or_else(|| "Computer".into());
-    let store: Rc<dyn Store> = JsonStore::open(&profile.data_dir, &computer_name);
+    let store = JsonStore::open(&profile.data_dir, &computer_name);
+    #[cfg(target_os = "linux")]
+    let set_aside = store.set_aside().map(linux::set_aside);
+    let store: Rc<dyn Store> = store;
     let info = AppInfo {
         version: VERSION.into(),
         data_dir: profile.data_dir.clone(),
         dev: !profile.release,
         computer_name,
     };
-    BaseDeps::new(info, store, Rc::new(SystemClock))
+    let base = BaseDeps::new(info, store, Rc::new(SystemClock));
+    #[cfg(target_os = "linux")]
+    if let Some(text) = set_aside {
+        base.notices.add(NoticeLevel::Warning, text, None);
+    }
+    base
 }
 
 /// The real services of this computer.

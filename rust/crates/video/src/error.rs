@@ -35,6 +35,11 @@ pub enum VideoError {
     #[cfg(target_os = "linux")]
     #[error("sharing the screen again needs the desktop's dialog")]
     NeedsDialog,
+    /// The connection to the desktop's pictures broke, as when PipeWire is started again. The user
+    /// has not stopped anything, so what was shared can be taken up again.
+    #[cfg(target_os = "linux")]
+    #[error("the connection to the pictures of the desktop broke: {0}")]
+    Interrupted(String),
     #[error("the screen or window is gone")]
     SourceGone,
     #[error("the encoder {0} accepted no frames or returned none for too long")]

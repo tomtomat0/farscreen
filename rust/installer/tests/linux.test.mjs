@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -289,6 +289,27 @@ test('install.sh of the .tar.gz installs into the home folder, uninstall.sh leav
   writeFileSync(start, `Exec=${program} --hidden\n`)
   asUser(t, join(home, '.local/share/farscreen/uninstall.sh'), home)
   assert.deepEqual(listFiles(home), ['.config/Farscreen/settings.json'])
+})
+
+test('install.sh of the .tar.gz names a missing WebKitGTK, and plugins that it cannot check', { skip: !linux && 'needs Linux' }, t => {
+  const bin = temp(t)
+  // No gst-inspect-1.0 here, as on Ubuntu without gstreamer1.0-tools.
+  for (const tool of ['sh', 'dirname', 'uname', 'mkdir', 'cp', 'chmod', 'mv', 'find', 'sed', 'sort', 'grep']) {
+    symlinkSync(execFileSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim(), join(bin, tool))
+  }
+  const fake = (name, body) => writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+  fake('id', 'echo 1000')
+  fake('ldd', 'exit 0')
+  // Its own PATH ends with the system's folders, so these two come first.
+  const run = library => {
+    fake('ldconfig', `echo '1 libs found'; echo '\tlibgtk-3.so.0 (libc6,x86-64) => /x'; echo '\t${library} (libc6,x86-64) => /x'`)
+    return spawnSync('sh', [join(unpacked(t), 'install.sh')], { encoding: 'utf8', env: { PATH: bin, HOME: temp(t) } })
+  }
+  const without = run('libwebkit2gtk-4.0.so.37')
+  assert.equal(without.status, 0, without.stderr)
+  assert.match(without.stdout, /WebKitGTK 4\.1 .* is missing/)
+  assert.match(without.stdout, /could not be checked[^]*sudo apt install/)
+  assert.doesNotMatch(run('libwebkit2gtk-4.1.so.0').stdout, /WebKitGTK/)
 })
 
 test('install.sh of the .tar.gz does nothing as root', { skip: !linux && 'needs Linux' }, t => {

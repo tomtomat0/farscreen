@@ -498,7 +498,8 @@ fn conversions_are_written_to_the_users_cache() {
     assert_eq!(cache, Path::new("/var/me/farscreen/convert"));
     // Relative values are to be ignored, says the XDG specification.
     assert_eq!(root(&[home, ("XDG_CACHE_HOME", "cache")]), in_home);
-    let elsewhere = std::env::temp_dir().join("farscreen-convert");
+    let user = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+    let elsewhere = std::env::temp_dir().join(format!("farscreen-convert-{user}"));
     assert_eq!(root(&[]), elsewhere);
     assert_eq!(root(&[("HOME", "/home/100%d")]), elsewhere);
 }
@@ -514,6 +515,49 @@ async fn a_conversion_folder_is_for_its_owner_only() {
     for dir in [root.as_path(), hls.dir()] {
         assert_eq!(std::fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
     }
+}
+
+/// Without a cache the films go to `/tmp`, where another user may have been first.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn a_shared_folder_that_others_can_use_is_not_written_to() {
+    use super::hls::{is_private, root_in};
+    use std::os::unix::fs::{PermissionsExt, chown, symlink};
+    let temp = TempFolder::new();
+    let folder = temp.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let close = |mode| {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        is_private(&folder).unwrap()
+    };
+    assert!(close(0o700));
+    assert!(!close(0o777) && !close(0o750));
+    assert!(close(0o700));
+    let link = temp.path().join("link");
+    symlink(&folder, &link).unwrap();
+    assert!(!is_private(&link).unwrap());
+    assert!(is_private(&temp.path().join("missing")).is_err());
+    // Only root can give a folder away.
+    if chown(&folder, Some(65534), None).is_ok() {
+        assert!(!is_private(&folder).unwrap());
+    }
+
+    // The real place, which is only touched where it does not exist.
+    let root = root_in(&|_| None);
+    if std::fs::create_dir(&root).is_err() {
+        return;
+    }
+    let left = root.join("12-left");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let refused = try_idle_hls(&root).err().map(|err| err.kind());
+    let cleaned = clean_stale_conversions(&root, &|_| false);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let accepted = try_idle_hls(&root).is_ok();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(refused, Some(std::io::ErrorKind::PermissionDenied));
+    assert_eq!(cleaned, 0);
+    assert!(accepted);
 }
 
 #[cfg(target_os = "linux")]
@@ -1072,6 +1116,10 @@ async fn flash_and_beep(spawner: &Spawner, ffmpeg: &Path, film: &Path) -> (f64, 
 
 /// A conversion whose ffmpeg runs and writes nothing.
 fn idle_hls(root: &Path) -> HlsConversion {
+    try_idle_hls(root).unwrap()
+}
+
+fn try_idle_hls(root: &Path) -> std::io::Result<HlsConversion> {
     let fake = crate::tools::fake::FakeFfmpeg::new();
     *fake.script.borrow_mut() = Some(Rc::new(|_c| {}));
     let options = HlsOptions {
@@ -1087,7 +1135,7 @@ fn idle_hls(root: &Path) -> HlsConversion {
         host: None,
         root: root.to_owned(),
     };
-    HlsConversion::new("/media/h/", options).unwrap()
+    HlsConversion::new("/media/h/", options)
 }
 
 /// Found in review: a delivery's lease can outlive the runtime (a service dropped after it), and

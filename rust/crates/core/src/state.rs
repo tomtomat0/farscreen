@@ -47,6 +47,7 @@ pub fn empty_state(version: &str) -> AppState {
             remote_code: String::new(),
             local_key: String::new(),
             firewall_blocked: false,
+            firewall_unread: None,
         },
         virtual_display: VirtualDisplayInfo {
             driver_installed: false,

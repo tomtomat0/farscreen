@@ -48,8 +48,19 @@ impl Farscreen {
         extra: &[&str],
         prepare: impl FnOnce(&mut Command),
     ) -> Self {
+        Self::start_file(Path::new(EXE), data, port, extra, prepare)
+    }
+
+    /// The same with the program in another place.
+    pub fn start_file(
+        exe: &Path,
+        data: &Path,
+        port: u16,
+        extra: &[&str],
+        prepare: impl FnOnce(&mut Command),
+    ) -> Self {
         let instance = format!("farscreen-test-{}-{port}", std::process::id());
-        let mut command = Command::new(EXE);
+        let mut command = Command::new(exe);
         command
             .args(["--stdio", "--no-focus", "--port", &port.to_string()])
             .arg("--data-dir")

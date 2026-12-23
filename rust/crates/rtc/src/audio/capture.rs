@@ -2,9 +2,13 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::thread;
+#[cfg(windows)]
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use parking_lot::{Condvar, Mutex};
 
@@ -13,6 +17,8 @@ use super::apartment::Apartment;
 use super::endpoint::{Devices, Endpoint, PROGRAMS_RATE, SoundSource};
 use super::format::MixFormat;
 use super::mute::LocalMute;
+#[cfg(target_os = "linux")]
+use super::mute::Turn;
 use super::priority::prioritize;
 use super::source::{Consumer, Consumers, POLL, PcmSink, PcmSource, PcmSpec, Subscription};
 use crate::AudioError;
@@ -23,6 +29,13 @@ use crate::wait::{Event, Timer, wait};
 const SETTLE: Duration = Duration::from_millis(300);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_LAST: Duration = Duration::from_secs(15);
+/// How long a drop waits for the loudspeakers to be on again. Usually a few milliseconds, but a sound
+/// server that hangs would take seconds, and the thread that drops this has other work.
+#[cfg(target_os = "linux")]
+const END: Duration = Duration::from_millis(400);
+/// Between two questions for the marker file.
+#[cfg(target_os = "linux")]
+const TURN: Duration = Duration::from_millis(100);
 
 enum Command {
     Add(Box<Consumer>),
@@ -61,7 +74,11 @@ impl Shared {
 /// The sound of the whole computer. The device is open only while somebody is subscribed.
 pub struct SystemAudio {
     shared: Arc<Shared>,
+    #[cfg(windows)]
     thread: Option<JoinHandle<()>>,
+    /// Closed once the thread has unmuted what it could.
+    #[cfg(target_os = "linux")]
+    over: Receiver<()>,
 }
 
 impl SystemAudio {
@@ -77,13 +94,28 @@ impl SystemAudio {
         });
         let timer = Timer::new()?;
         let for_worker = shared.clone();
+        #[cfg(target_os = "linux")]
+        let (at_work, over) = bounded(0);
+        let work = move || {
+            let worker = Worker::new(for_worker, inbox, timer, source, mute);
+            #[cfg(windows)]
+            worker.run();
+            #[cfg(target_os = "linux")]
+            worker.run(at_work);
+        };
         let thread = thread::Builder::new()
             .name("farscreen-sound".into())
-            .spawn(move || Worker::new(for_worker, inbox, timer, source, mute).run())
+            .spawn(work)
             .map_err(|err| AudioError::Thread(err.to_string()))?;
+        // It ends by itself, perhaps long after this.
+        #[cfg(target_os = "linux")]
+        drop(thread);
         Ok(Self {
             shared,
+            #[cfg(windows)]
             thread: Some(thread),
+            #[cfg(target_os = "linux")]
+            over,
         })
     }
 
@@ -119,8 +151,13 @@ impl SystemAudio {
 impl Drop for SystemAudio {
     fn drop(&mut self) {
         self.shared.send(Command::End);
+        #[cfg(windows)]
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        #[cfg(target_os = "linux")]
+        if self.over.recv_timeout(END) == Err(RecvTimeoutError::Timeout) {
+            tracing::warn!("the sound server does not answer");
         }
     }
 }
@@ -141,6 +178,12 @@ struct Worker {
     timer: Timer,
     source: SoundSource,
     mute: Option<LocalMute>,
+    /// Without it, `mute` is not used: the capture before this one is still unmuting.
+    #[cfg(target_os = "linux")]
+    turn: Option<Turn>,
+    /// When to try again what could not be unmuted, and the pause before that.
+    #[cfg(target_os = "linux")]
+    unmute: Option<(Instant, Duration)>,
     consumers: Consumers,
     endpoint: Option<Endpoint>,
     opening: Option<Receiver<Opened>>,
@@ -169,6 +212,10 @@ impl Worker {
             timer,
             source,
             mute,
+            #[cfg(target_os = "linux")]
+            turn: None,
+            #[cfg(target_os = "linux")]
+            unmute: None,
             consumers: Consumers::default(),
             endpoint: None,
             opening: None,
@@ -180,9 +227,22 @@ impl Worker {
         }
     }
 
+    #[cfg(windows)]
     fn run(mut self) {
-        #[cfg(windows)]
         let _apartment = Apartment::enter();
+        self.work();
+        self.mute = None; // which unmutes
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run(mut self, at_work: Sender<()>) {
+        self.work();
+        if let Some(mute) = self.mute.take() {
+            mute.restore_for_good(self.turn.take(), || drop(at_work));
+        }
+    }
+
+    fn work(&mut self) {
         let _priority = prioritize();
         if let Err(err) = self.serve() {
             tracing::error!(%err, "computer sound is not available");
@@ -193,7 +253,6 @@ impl Worker {
             }
         }
         self.close();
-        self.mute = None; // which unmutes
     }
 
     fn serve(&mut self) -> SystemResult<()> {
@@ -223,6 +282,8 @@ impl Worker {
                     self.shared.set_status(Status::Idle);
                 }
                 self.update_mute(&devices);
+                #[cfg(target_os = "linux")]
+                self.unmute_again(&devices, now);
                 continue;
             }
             self.finish_opening();
@@ -256,7 +317,10 @@ impl Worker {
     /// False when the thread should end.
     fn wait_and_obey(&mut self) -> bool {
         let tick = (!self.consumers.is_empty()).then(|| Instant::now() + POLL);
-        let deadline = tick.into_iter().chain(self.check_at).min();
+        let deadline = tick.into_iter().chain(self.check_at);
+        #[cfg(target_os = "linux")]
+        let deadline = deadline.chain(self.next_unmute());
+        let deadline = deadline.min();
         wait(&self.shared.wake, &self.timer, deadline);
         while let Ok(command) = self.inbox.try_recv() {
             match command {
@@ -351,8 +415,43 @@ impl Worker {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn next_unmute(&self) -> Option<Instant> {
+        if self.mute.is_some() && self.turn.is_none() {
+            return Some(Instant::now() + TURN);
+        }
+        // While somebody listens nothing is tried, and a time in the past would never let it wait.
+        let unmute = self.unmute.filter(|_| self.consumers.is_empty());
+        unmute.map(|(at, _)| at)
+    }
+
+    /// Tries again what could not be unmuted. Only while nobody listens: a server that hangs holds
+    /// this thread up for seconds.
+    #[cfg(target_os = "linux")]
+    fn unmute_again(&mut self, devices: &Devices, now: Instant) {
+        let Some(mute) = self.mute.as_mut().filter(|mute| mute.is_behind()) else {
+            self.unmute = None;
+            return;
+        };
+        let (at, pause) = *self.unmute.get_or_insert((now + RETRY_FIRST, RETRY_FIRST));
+        if now >= at {
+            mute.look_again();
+            self.update_mute(devices);
+            let pause = (pause * 2).min(RETRY_LAST);
+            self.unmute = Some((Instant::now() + pause, pause));
+        }
+    }
+
     fn update_mute(&mut self, devices: &Devices) {
         let Some(mute) = &mut self.mute else { return };
+        #[cfg(target_os = "linux")]
+        if self.turn.is_none() {
+            self.turn = Turn::take(mute.marker());
+            if self.turn.is_none() {
+                return;
+            }
+            mute.read_again();
+        }
         let captured = match &self.endpoint {
             None => None,
             Some(endpoint) => match devices.mute_switch(endpoint) {

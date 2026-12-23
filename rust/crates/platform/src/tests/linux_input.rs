@@ -141,6 +141,43 @@ impl Session {
     }
 }
 
+/// logind with that session alone, on a bus of its own.
+pub struct LockedSession {
+    bus: PrivateBus,
+    _services: Connection,
+    locked: Arc<Mutex<bool>>,
+}
+
+impl LockedSession {
+    pub async fn start() -> Self {
+        let bus = PrivateBus::start();
+        let services = bus.connect().await;
+        let locked = Arc::<Mutex<bool>>::default();
+        serve_session(&services, &locked).await;
+        Self {
+            bus,
+            _services: services,
+            locked,
+        }
+    }
+
+    pub fn bus(&self) -> crate::linux::bus::Bus {
+        self.bus.bus()
+    }
+
+    pub fn lock(&self, locked: bool) {
+        *self.locked.lock().unwrap() = locked;
+    }
+}
+
+async fn serve_session(services: &Connection, locked: &Arc<Mutex<bool>>) {
+    let path = "/org/freedesktop/login1/session/auto";
+    let session = Session(locked.clone());
+    services.object_server().at(path, session).await.unwrap();
+    let name = "org.freedesktop.login1";
+    services.request_name(name).await.unwrap();
+}
+
 struct Setup {
     bus: PrivateBus,
     services: Connection,
@@ -172,14 +209,9 @@ impl Setup {
             session: setup.session.clone(),
         };
         server.at(PORTAL_PATH, desktop).await.unwrap();
-        let path = "/org/freedesktop/login1/session/auto";
-        server
-            .at(path, Session(setup.locked.clone()))
-            .await
-            .unwrap();
-        for name in ["org.freedesktop.portal.Desktop", "org.freedesktop.login1"] {
-            setup.services.request_name(name).await.unwrap();
-        }
+        let name = "org.freedesktop.portal.Desktop";
+        setup.services.request_name(name).await.unwrap();
+        serve_session(&setup.services, &setup.locked).await;
         setup
     }
 
@@ -277,7 +309,7 @@ async fn the_first_input_opens_one_session_and_everything_arrives_in_order() {
     until("the key", || s.sent().len() == 2).await;
     assert!(calls(&s.calls).contains(&"select 3 2 token-0".into()));
     assert_eq!(std::fs::read_to_string(s.token()).unwrap(), "token-1");
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -289,7 +321,7 @@ async fn a_damaged_token_is_dropped_and_the_user_asked_instead() {
     until("the key", || s.sent().len() == 2).await;
     assert_eq!(s.count("start"), 1);
     assert_eq!(std::fs::read_to_string(s.token()).unwrap(), "token-0");
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -331,7 +363,7 @@ async fn taps_from_while_the_question_was_open_are_not_carried_out_later() {
     input.handle(&key(RemoteKey::Escape));
     until("the key", || s.sent().len() == 2).await;
     assert_eq!(s.sent(), ["key ff1b 1", "key ff1b 0"]);
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -409,5 +441,5 @@ async fn a_desktop_without_the_portal_is_tried_again_later_without_asking_anybod
     tokio::time::sleep(Duration::from_millis(300)).await;
     input.handle(&key(RemoteKey::Escape));
     until("the key", || s.sent().len() == 2).await;
-    input.close();
+    drop(input.close());
 }

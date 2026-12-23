@@ -20,6 +20,9 @@ pub struct Desktop {
     pub published: PublishedState,
     /// Set right after the shell is made.
     pub shell: Arc<OnceLock<ShellHandle>>,
+    /// Since the computer began to go to sleep, core refuses every command, also that to quit.
+    #[cfg(target_os = "linux")]
+    pub asleep: std::cell::Cell<bool>,
 }
 
 impl ShellHandler for Desktop {
@@ -55,6 +58,8 @@ impl ShellHandler for Desktop {
         let answer = Box::new(move |result: farscreen_model::CommandResult| {
             reply.send(shell_result(result));
         });
+        #[cfg(target_os = "linux")]
+        let quits = command["type"] == "app.quit";
         // Never waits: when the core is far behind, the dropped reply tells the page it failed.
         let sent = self.to_core.try_send(ToCore::Command {
             origin,
@@ -64,16 +69,29 @@ impl ShellHandler for Desktop {
         if sent.is_err() {
             tracing::warn!("a command was dropped: the core thread is busy");
         }
+        // The core thread may be busy for a while before it begins with the end.
+        #[cfg(target_os = "linux")]
+        if sent.is_ok()
+            && quits
+            && !self.asleep.get()
+            && let Some(shell) = self.shell.get()
+        {
+            shell.leave();
+        }
     }
 
     fn event(&self, event: ShellEvent) {
         let event = match event {
             ShellEvent::Suspend => {
+                #[cfg(target_os = "linux")]
+                self.asleep.set(true);
                 let waited = wait_for_core(&self.to_core, ToCore::Suspend, SUSPEND_LIMIT);
                 tracing::info!("ready for sleep after {} ms", waited.as_millis());
                 return;
             }
             ShellEvent::Resume => {
+                #[cfg(target_os = "linux")]
+                self.asleep.set(false);
                 let _ = self.to_core.try_send(ToCore::Resume);
                 return;
             }
@@ -200,6 +218,7 @@ pub fn tray_state(state: &AppState) -> TrayState {
         update: state.update.as_ref().map(|u| TrayUpdate {
             status: u.status.as_str().into(),
             version: u.version.clone(),
+            restart: u.restart == Some(true),
         }),
     }
 }

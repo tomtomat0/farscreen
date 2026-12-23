@@ -1,5 +1,6 @@
 //! What ufw and firewalld let in, as far as it can be read without root. Never changes anything
-//! and never makes a password prompt appear. What cannot be known counts as open.
+//! and never makes a password prompt appear. What cannot be known counts as open, but a firewall that
+//! is switched on and cannot be read is named.
 
 use super::bus::{Bus, has_owner};
 use crate::seams::FirewallReader;
@@ -14,6 +15,8 @@ use zbus::{Connection, Proxy};
 pub(crate) struct Rules {
     pub ufw: Option<Ufw>,
     pub firewalld: Option<Vec<Zone>>,
+    /// A firewall that is switched on, and does not say what it lets in.
+    pub unread: Option<&'static str>,
 }
 
 impl Rules {
@@ -61,11 +64,25 @@ impl FirewallReader for Reader {
                 Ok((read_ufw(&root), interfaces(&routes.unwrap_or_default())))
             });
             let (ufw, interfaces) = files.await.unwrap_or_default();
+            let (ufw, unread) = match ufw {
+                UfwState::Known(ufw) => (Some(ufw), None),
+                UfwState::Unread => (None, Some("ufw")),
+                UfwState::Off => (None, None),
+            };
             let firewalld = read_firewalld(&bus, &interfaces)
                 .await
                 .inspect_err(|e| tracing::debug!("firewalld did not tell its rules: {e}"))
-                .unwrap_or_default();
-            Rules { ufw, firewalld }
+                .unwrap_or(Firewalld::Off);
+            let (firewalld, unread) = match firewalld {
+                Firewalld::Known(zones) => (Some(zones), unread),
+                Firewalld::Unread => (None, unread.or(Some("firewalld"))),
+                Firewalld::Off => (None, unread),
+            };
+            Rules {
+                ufw,
+                firewalld,
+                unread,
+            }
         })
     }
 }
@@ -83,6 +100,15 @@ fn interfaces(routes: &str) -> BTreeSet<String> {
 }
 
 // ---- ufw ----------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum UfwState {
+    #[default]
+    Off,
+    Known(Ufw),
+    /// It turns away what no rule lets in, and only root can read the rules. This is the usual case.
+    Unread,
+}
 
 /// ufw while it is switched on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,24 +145,31 @@ impl Ufw {
     }
 }
 
-/// `None` when ufw is off or its rules cannot be read; usually only root can.
-fn read_ufw(root: &Path) -> Option<Ufw> {
+fn read_ufw(root: &Path) -> UfwState {
     let read = |name: &str| std::fs::read_to_string(root.join(name)).ok();
-    if !setting(&read("etc/ufw/ufw.conf")?, "ENABLED")?.eq_ignore_ascii_case("yes") {
-        return None;
+    let set = |file: &str, key: &str| setting(&read(file)?, key);
+    if !set("etc/ufw/ufw.conf", "ENABLED").is_some_and(|on| on.eq_ignore_ascii_case("yes")) {
+        return UfwState::Off;
     }
-    let policy = setting(&read("etc/default/ufw")?, "DEFAULT_INPUT_POLICY")?;
+    let policy = set("etc/default/ufw", "DEFAULT_INPUT_POLICY").unwrap_or_default();
     let open = match policy.to_ascii_uppercase().as_str() {
         "ACCEPT" => true,
         "DROP" | "REJECT" => false,
-        _ => return None,
+        _ => return UfwState::Unread,
     };
-    let rules = read("etc/ufw/user.rules")?;
+    let Some(rules) = read("etc/ufw/user.rules") else {
+        // A rule against one port is rare where everything else is let in.
+        return if open {
+            UfwState::Off
+        } else {
+            UfwState::Unread
+        };
+    };
     let tuples = rules
         .lines()
         .filter_map(|l| l.trim().strip_prefix("### tuple ###"));
     let rules = tuples.filter_map(ufw_rule).collect();
-    Some(Ufw { rules, open })
+    UfwState::Known(Ufw { rules, open })
 }
 
 /// The last `KEY=value` of a shell-like file, without quotes.
@@ -201,6 +234,14 @@ const PERMISSIONS: [&str; 2] = [
     "org.fedoraproject.FirewallD1.config.info",
 ];
 
+enum Firewalld {
+    /// Not there, or no network in use.
+    Off,
+    Known(Vec<Zone>),
+    /// Only an administrator may read its rules.
+    Unread,
+}
+
 /// One zone of firewalld that is in use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Zone {
@@ -238,23 +279,19 @@ fn field<T: TryFrom<OwnedValue> + Default>(settings: &Settings, key: &str) -> T 
     value.and_then(|v| T::try_from(v).ok()).unwrap_or_default()
 }
 
-/// The zones of `interfaces`, and those for certain senders. `None` where firewalld does not run
-/// or does not let us read.
-async fn read_firewalld(
-    bus: &Bus,
-    interfaces: &BTreeSet<String>,
-) -> zbus::Result<Option<Vec<Zone>>> {
+/// The zones of `interfaces`, and those for certain senders.
+async fn read_firewalld(bus: &Bus, interfaces: &BTreeSet<String>) -> zbus::Result<Firewalld> {
     if interfaces.is_empty() {
-        return Ok(None);
+        return Ok(Firewalld::Off);
     }
     let bus = bus.connect().await?;
     if !has_owner(&bus, FIREWALLD).await? {
-        return Ok(None);
+        return Ok(Firewalld::Off);
     }
     for permission in PERMISSIONS {
         if !allowed(&bus, permission).await? {
             tracing::debug!("only an administrator may read the rules of firewalld");
-            return Ok(None);
+            return Ok(Firewalld::Unread);
         }
     }
     let main = Proxy::new(&bus, FIREWALLD, FIREWALLD_PATH, FIREWALLD).await?;
@@ -291,7 +328,7 @@ async fn read_firewalld(
         }
         zones.push(found);
     }
-    Ok(Some(zones))
+    Ok(Firewalld::Known(zones))
 }
 
 /// Asks polkit whether we have the permission already. Without the flag for it nobody is asked for
@@ -348,8 +385,14 @@ mod tests {
             "etc/ufw/user.rules",
             format!("*filter\n### RULES ###\n\n{tuples}"),
         );
+        let (ufw, unread) = match read_ufw(root.path()) {
+            UfwState::Known(ufw) => (Some(ufw), None),
+            UfwState::Unread => (None, Some("ufw")),
+            UfwState::Off => (None, None),
+        };
         Rules {
-            ufw: read_ufw(root.path()),
+            ufw,
+            unread,
             firewalld: None,
         }
     }
@@ -399,14 +442,24 @@ mod tests {
     }
 
     #[test]
-    fn a_firewall_that_is_off_or_cannot_be_read_gives_no_warning() {
-        assert_eq!(ufw("no", "DROP", &[]).ufw, None);
-        assert_eq!(ufw("yes", "SOMETHING", &[]).ufw, None);
+    fn a_firewall_that_is_off_gives_no_warning_and_one_that_cannot_be_read_is_named() {
+        assert_eq!(ufw("no", "DROP", &[]), Rules::default());
+        let odd = ufw("yes", "SOMETHING", &[]);
+        assert_eq!((odd.ufw.as_ref(), odd.unread), (None, Some("ufw")));
+        assert!(odd.reachable(4747));
         let root = TempFolder::new();
         std::fs::create_dir_all(root.path().join("etc/ufw")).unwrap();
         std::fs::write(root.path().join("etc/ufw/ufw.conf"), "ENABLED=yes\n").unwrap();
-        // The rules belong to root on most computers.
-        assert_eq!(read_ufw(root.path()), None);
+        std::fs::create_dir_all(root.path().join("etc/default")).unwrap();
+        // The rules belong to root on most computers, and what is said beside them does not.
+        let state = |policy: &str| {
+            let text = format!("DEFAULT_INPUT_POLICY=\"{policy}\"\n");
+            std::fs::write(root.path().join("etc/default/ufw"), text).unwrap();
+            read_ufw(root.path())
+        };
+        assert_eq!(state("DROP"), UfwState::Unread);
+        assert_eq!(state("REJECT"), UfwState::Unread);
+        assert_eq!(state("ACCEPT"), UfwState::Off);
         assert!(Rules::default().reachable(4747));
     }
 

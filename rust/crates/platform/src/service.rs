@@ -156,12 +156,13 @@ impl Platform {
     }
 
     /// Shutdown: ends the input thread, power requests and helper programs. Idempotent.
-    pub fn close(&self) {
+    pub fn close(&self) -> Task<()> {
         self.closed.set(true);
-        self.input.close();
+        let input = self.input.close();
         let awake = std::mem::take(&mut *self.awake.borrow_mut());
         drop(awake);
         self.end_helpers();
+        input
     }
 
     fn rc(&self) -> Option<Rc<Self>> {
@@ -357,6 +358,12 @@ impl PlatformService for Platform {
             });
             wait.await.is_none_or(|firewall| firewall.reachable(port))
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unread_firewall(&self) -> Option<&'static str> {
+        let known = self.firewall.borrow();
+        known.as_ref().and_then(|(_, firewall)| firewall.unread)
     }
 
     fn keep_awake(&self, display: bool) -> Lease {

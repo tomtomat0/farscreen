@@ -75,7 +75,10 @@ pub(crate) struct Inner {
 
 impl Inner {
     pub fn new(options: ShellOptions, handler: Box<dyn ShellHandler>, system: System) -> Self {
+        #[cfg(windows)]
         let handle = ShellHandle::default();
+        #[cfg(target_os = "linux")]
+        let handle = ShellHandle::listening(system.listening());
         handle.0.pinned.store(options.pinned, SeqCst);
         handle.0.attach(system.waker());
         Self {
@@ -103,6 +106,8 @@ impl Inner {
 
     fn end_session(&self) {
         if !self.session_over.replace(true) {
+            #[cfg(target_os = "linux")]
+            self.handle.leave();
             self.handler.end_session();
             self.quit();
         }

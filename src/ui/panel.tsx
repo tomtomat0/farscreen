@@ -46,11 +46,11 @@ export function Panel(): JSX.Element {
             <Mark />
             <span class="app-name">Farscreen</span>
             <IconButton
-              icon="pin" size={18} label={state.panelPinned ? 'Close this panel when you click elsewhere' : 'Keep this panel open'} pressed={!!state.panelPinned}
+              class="untitled" icon="pin" size={18} label={state.panelPinned ? 'Close this panel when you click elsewhere' : 'Keep this panel open'} pressed={!!state.panelPinned}
               onClick={() => void run({ type: 'app.setPanelPinned', pinned: !state.panelPinned })}
             />
             <IconButton icon="settings" size={18} label="Settings" onClick={() => void run({ type: 'app.openSettings' })} />
-            <IconButton icon="close" size={18} label="Close" onClick={() => void run({ type: 'app.hidePanel' })} />
+            <IconButton class="untitled" icon="close" size={18} label="Close" onClick={() => void run({ type: 'app.hidePanel' })} />
           </header>
 
           <main class="flow">

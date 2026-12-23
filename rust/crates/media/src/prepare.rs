@@ -271,6 +271,21 @@ impl Delivery {
         None
     }
 
+    /// Why ffmpeg cannot decode what Farscreen plays itself; `None` when it can. Where Windows decodes,
+    /// ffmpeg is one more converter, and the setting switches it off too.
+    #[cfg(windows)]
+    async fn decoder_problem(&self, ask: &Ask) -> Option<&'static str> {
+        self.converter_problem(ask, false).await
+    }
+
+    /// Why ffmpeg cannot decode what Farscreen plays itself; `None` when it can. It is the only decoder
+    /// here, and the setting is about converting for devices.
+    #[cfg(target_os = "linux")]
+    #[expect(clippy::unused_async, reason = "Windows waits here")]
+    async fn decoder_problem(&self, ask: &Ask) -> Option<&'static str> {
+        ask.tools.ffmpeg_path.is_none().then_some(FFMPEG_HINT)
+    }
+
     /// Keeps what a delivery holds; the lease releases it, and so does closing the library.
     fn lease(&self, held: Vec<Box<dyn Any>>) -> Lease {
         let bundle: Bundle = Rc::new(RefCell::new(Some(held)));
@@ -663,7 +678,7 @@ impl Job<'_> {
             );
             return Ok(PreparedMedia::Recapture { input });
         }
-        if let Some(problem) = self.delivery.converter_problem(self.ask, false).await {
+        if let Some(problem) = self.delivery.decoder_problem(self.ask).await {
             return Ok(with(problem));
         }
         input.ffmpeg = self.ask.tools.ffmpeg_path.as_ref().map(PathBuf::from);

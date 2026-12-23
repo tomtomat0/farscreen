@@ -1,12 +1,18 @@
 //! The monitors and windows that an X server knows. Where Wayland shows the windows, programs do
 //! not get to know them, and the list has the ways to ask for them.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use parking_lot::Mutex;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState, Window, WindowClass};
 
-use super::{DisplayInfo, SourceInfo, number_duplicates, stable_id};
+use super::{DisplayInfo, SourceInfo, find, number_duplicates, stable_id};
 use crate::capture::{Backend, CaptureTarget};
 use crate::error::Result;
 use crate::portal::{self, Choice, Offer};
@@ -16,6 +22,81 @@ use crate::x11::{Monitor, Server};
 const ALL_DESKTOPS: u32 = 0xffff_ffff;
 /// `WM_STATE` of a minimised window.
 const ICONIC: u32 = 3;
+
+/// How long [`resolve`] waits. The server usually needs a few milliseconds. While a program has it for
+/// itself, as some do as long as a menu is open or a window is moved, it answers nobody else.
+const ANSWER: Duration = Duration::from_millis(300);
+
+/// What the screens of the last list stand for.
+static SCREENS: LazyLock<Mutex<HashMap<String, CaptureTarget>>> = LazyLock::new(Mutex::default);
+/// Questions that nobody waits for any more.
+static UNANSWERED: AtomicUsize = AtomicUsize::new(0);
+
+/// One question. Of the two who let go of it, the one who asked and the thread that asks, the first may
+/// be the one who asked. Then it counts as unanswered until the thread is done, however that ends.
+#[derive(Clone, Default)]
+struct Question(Arc<AtomicBool>);
+
+impl Question {
+    /// Whether the other one was first.
+    fn let_go(&self) -> bool {
+        self.0.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// The side of the thread.
+struct Asking(Question);
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        if self.0.let_go() {
+            UNANSWERED.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// See [`super::resolve`].
+pub(super) fn resolve(id: &str) -> Option<CaptureTarget> {
+    if Backend::choose() != Backend::X11 {
+        return find(id);
+    }
+    // One question that hangs is enough to know that the next one would.
+    if UNANSWERED.load(Ordering::Acquire) > 0 {
+        return remembered(id);
+    }
+    let (tell, told) = crossbeam_channel::bounded(1);
+    let question = Question::default();
+    let (wanted, asking) = (id.to_owned(), Asking(question.clone()));
+    let thread = std::thread::Builder::new()
+        .name("farscreen-resolve".into())
+        .spawn(move || {
+            let _asking = asking;
+            let _ = tell.send(find(&wanted));
+        });
+    if let Err(err) = thread {
+        tracing::warn!(%err, "no thread to ask the X server");
+        return remembered(id);
+    }
+    if let Ok(found) = told.recv_timeout(ANSWER) {
+        return found;
+    }
+    UNANSWERED.fetch_add(1, Ordering::AcqRel);
+    if question.let_go() {
+        // It came just now, or never will.
+        UNANSWERED.fetch_sub(1, Ordering::AcqRel);
+        return told.try_recv().unwrap_or_default();
+    }
+    tracing::warn!("the X server does not answer");
+    remembered(id)
+}
+
+/// The best answer without the server. The id of a window is its number.
+fn remembered(id: &str) -> Option<CaptureTarget> {
+    match id.strip_prefix("window:") {
+        Some(window) => window.parse().ok().map(CaptureTarget::Window),
+        None => SCREENS.lock().get(id).copied(),
+    }
+}
 
 pub(super) fn sources() -> Vec<SourceInfo> {
     if Backend::choose() == Backend::Portal {
@@ -160,6 +241,10 @@ fn displays_of(server: &Server) -> Vec<SourceInfo> {
     }
     found.sort_by_key(|source| !source.display.as_ref().is_some_and(|d| d.primary));
     number_duplicates(&mut found);
+    let screens = found
+        .iter()
+        .map(|source| (source.id.clone(), source.target));
+    *SCREENS.lock() = screens.collect();
     found
 }
 

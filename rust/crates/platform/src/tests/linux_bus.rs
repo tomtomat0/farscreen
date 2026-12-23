@@ -581,7 +581,9 @@ async fn firewalld_is_read_for_the_network_in_use_and_only_when_no_password_is_n
         .await
         .unwrap();
     services.request_name(polkit).await.unwrap();
-    assert_eq!(read("tun0").await, Rules::default(), "administrators only");
+    let closed = read("tun0").await;
+    assert_eq!(closed.unread, Some("firewalld"), "administrators only");
+    assert!(closed.reachable(4747));
     assert!(
         calls(&log).iter().all(|c| c.starts_with("may ")),
         "asking firewalld now would show a password prompt: {:?}",

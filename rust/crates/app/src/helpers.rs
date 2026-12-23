@@ -326,6 +326,7 @@ mod tests {
             remote_code: "123456".into(),
             local_key: "k".into(),
             firewall_blocked: false,
+            firewall_unread: None,
         };
         let addresses = [Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(192, 168, 56, 1)];
         fill_server_info(&mut info, 4747, &addresses, true);

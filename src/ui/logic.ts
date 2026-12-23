@@ -123,13 +123,14 @@ export interface FirewallCommand {
   command: string
 }
 
-/** Commands that open the port in use, for the two firewalls Linux systems come with. Empty while the server is not running. */
-export function firewallCommands(port: number): FirewallCommand[] {
+/** Commands that open the port in use, for the two firewalls Linux systems come with, or for the one that is on. Empty while the server is not running. */
+export function firewallCommands(port: number, only?: string): FirewallCommand[] {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return []
-  return [
+  const both = [
     { tool: 'ufw (Ubuntu, Debian, Mint)', command: `sudo ufw allow ${port}/tcp` },
     { tool: 'firewalld (Fedora, openSUSE)', command: `sudo firewall-cmd --permanent --add-port=${port}/tcp && sudo firewall-cmd --reload` },
   ]
+  return only ? both.filter(c => c.tool.startsWith(only)) : both
 }
 
 // ---- updates --------------------------------------------------------------------------------
@@ -142,6 +143,7 @@ export function lastChecked(update: UpdateInfo): string | null {
 
 /** What the settings page of the Linux version says about updates. `ready` means there: nothing is downloaded. */
 export function linuxUpdateHelp(update: UpdateInfo, automatic: boolean): string {
+  if (update.restart) return 'The new version is installed. Restart Farscreen to use it.'
   const checked = lastChecked(update)
   switch (update.status) {
     case 'unavailable':
@@ -172,9 +174,9 @@ export function addressParts(address: string): string[] {
   return address.split(/(?<=:\/\/)|(?<=[^/]\/)(?=[^/])|(?=[?#])/).filter(Boolean)
 }
 
-/** Whether to say that other devices can reach the server: never while it is not running. */
-export function showReachable(server: Pick<AppState['server'], 'port' | 'firewallBlocked'>): boolean {
-  return server.port > 0 && !server.firewallBlocked
+/** Whether to say that other devices can reach the server: never while it is not running, and not on Linux, where most firewalls cannot be read. */
+export function showReachable(server: Pick<AppState['server'], 'port' | 'firewallBlocked'>, platform?: AppState['platform']): boolean {
+  return platform !== 'linux' && server.port > 0 && !server.firewallBlocked
 }
 
 // ---- receivers ------------------------------------------------------------------------------

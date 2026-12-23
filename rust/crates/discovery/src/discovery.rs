@@ -13,7 +13,7 @@ use crate::bluetooth::{
 use crate::dns::{DnsQuestion, kind, split_name};
 use crate::mdns_cache::{CacheEvent, MdnsCache};
 use crate::registry::{Registry, family_enabled};
-use crate::sockets::{Deliver, Packet, SocketOptions, Sockets};
+use crate::sockets::{Deliver, Packet, SocketOptions, Sockets, adapter_index};
 use crate::ssdp::{SsdpKind, SsdpMessage, usn_device};
 use farscreen_core::{
     BaseDeps, Drivers, Event, EventSender, EventStream, LanAddress, Lease, MdnsService,
@@ -634,6 +634,8 @@ struct Owner {
     serial: u64,
     sockets: Option<Sockets>,
     interfaces: Option<String>,
+    /// The adapters behind the open sockets, with the numbers they had then.
+    adapters: Vec<(String, u32)>,
     net_settle: Option<Instant>,
     background_at: Instant,
     cache: MdnsCache,
@@ -674,6 +676,7 @@ impl Owner {
             serial: 0,
             sockets: None,
             interfaces: None,
+            adapters: Vec::new(),
             net_settle: None,
             background_at: now + interval,
             cache: MdnsCache::default(),
@@ -774,7 +777,13 @@ impl Owner {
                 self.cache_events();
             }
             Msg::Packet(Packet::Ssdp(message)) => self.on_ssdp(message),
-            Msg::Rescan(reply) => self.start_sweep(reply),
+            Msg::Rescan(reply) => {
+                // Asked for by the user or after standby, when adapters like to start anew.
+                if self.adapters_replaced() {
+                    self.open_sockets(false);
+                }
+                self.start_sweep(reply);
+            }
             #[cfg(test)]
             Msg::Cache(event) => self.on_cache_event(event),
             #[cfg(test)]
@@ -803,6 +812,9 @@ impl Owner {
             let questions = self.cache.tick(self.now_ms());
             self.send_questions(&questions);
             self.cache_events();
+            if self.net_settle.is_none() && self.adapters_replaced() {
+                self.net_settle = Some(now + NET_SETTLE);
+            }
         }
         if self.search_again_at.is_some_and(|at| at <= now) {
             self.search_again_at = None;
@@ -827,26 +839,36 @@ impl Owner {
 
     // ---- sockets and schedules ----------------------------------------------------------------
 
-    /// (Re)opens sockets when the set of local addresses changed. True when it did.
+    /// An adapter went away, or came back so fast that the list of addresses never changed.
+    fn adapters_replaced(&self) -> bool {
+        (self.adapters.iter()).any(|(name, index)| adapter_index(name) != *index)
+    }
+
+    /// (Re)opens sockets when the set of local addresses or an adapter changed. True when it did.
     fn open_sockets(&mut self, force: bool) -> bool {
         let options = &self.ctx.options.sockets;
         if !options.enabled {
             return false;
         }
         let mut list: Vec<Ipv4Addr> = Vec::new();
+        let mut adapters: Vec<(String, u32)> = Vec::new();
         for a in self.ctx.deps.net.addresses() {
             if !list.contains(&a.address) {
                 list.push(a.address);
+                let index = adapter_index(&a.interface);
+                adapters.push((a.interface, index));
             }
         }
         let key: Vec<String> = list.iter().map(ToString::to_string).collect();
         let key = key.join(" ");
-        if !force && self.interfaces.as_ref() == Some(&key) {
+        let same = self.interfaces.as_ref() == Some(&key) && !self.adapters_replaced();
+        if !force && same {
             return false;
         }
         let shown = if key.is_empty() { "no network" } else { &key };
         tracing::info!("looking for receivers on {shown}");
         self.interfaces = Some(key);
+        self.adapters = adapters;
         self.sockets = None;
         self.sockets = Some(Sockets::open(&list, options, &self.deliver));
         self.burst();

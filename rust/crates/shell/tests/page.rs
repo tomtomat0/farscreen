@@ -29,7 +29,7 @@ setTimeout(() => {
   location.href = 'farscreen://app/other.html'
   setTimeout(() => say('still here', {
     at: location.href, fetched: tried.filter(t => t.status === 'fulfilled').length, opened: !!opened,
-    secure: isSecureContext,
+    secure: isSecureContext, titled: document.documentElement.classList.contains('titled'),
   }), 300)
 }, 300)
 "#;
@@ -73,8 +73,9 @@ fn a_page_talks_to_the_app_and_stays_where_it_is() {
     assert_eq!(first, "PanelVisible(true)");
     running.wait_for(r#"Panel {"name":"R&D <1>","type":"state","windowKind":"panel"}"#);
     running.wait_for("painted Panel");
+    // Without a tray icon the panel is a window with a title bar, and the page knows it.
     running.wait_for(
-        r#"Panel {"at":"farscreen://app/index.html?window=panel","fetched":0,"opened":false,"secure":true,"type":"still here"}"#,
+        r#"Panel {"at":"farscreen://app/index.html?window=panel","fetched":0,"opened":false,"secure":true,"titled":true,"type":"still here"}"#,
     );
     assert!(outside.accept().is_err(), "the page reached a server");
     assert!(running.shell.window(WindowKind::Panel).is_some());

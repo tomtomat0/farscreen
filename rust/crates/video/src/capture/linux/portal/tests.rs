@@ -190,12 +190,25 @@ impl Desktop {
         let off = "wireplumber.profiles = { main = { hardware.bluetooth = disabled, \
                    support.logind = disabled } }\n";
         std::fs::write(new.join("80-off.conf"), off).unwrap();
-        desktop.run("pipewire");
-        let socket = desktop.folder.join("pipewire-0");
-        assert!(within(5000, || socket.exists()), "PipeWire does not run");
-        desktop.run("wireplumber");
-        desktop.manners.lock().pipewire = Some(socket);
+        desktop.start_pipewire();
         desktop
+    }
+
+    fn start_pipewire(&mut self) {
+        self.run("pipewire");
+        let socket = self.folder.join("pipewire-0");
+        assert!(within(5000, || socket.exists()), "PipeWire does not run");
+        self.run("wireplumber");
+        self.manners.lock().pipewire = Some(socket);
+    }
+
+    /// PipeWire crashes. Everything but the bus goes with it.
+    fn end_pipewire(&mut self) {
+        for mut child in self.children.drain(1..) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let _ = std::fs::remove_file(self.folder.join("pipewire-0"));
     }
 
     /// The number of a node by its name.
@@ -866,6 +879,59 @@ fn a_source_that_goes_away_is_closed() {
     desktop.hears("select 3 token - persist 2 cursor 2");
     desktop.hears("start");
     desktop.hears("session closed");
+}
+
+/// The source of 1.0.5 does not even notice. Nobody has stopped anything, so what was shared is taken
+/// up again, and nobody is asked.
+#[test]
+#[ignore = "needs PipeWire"]
+fn the_end_of_pipewire_ends_the_picture_and_not_the_permission() {
+    let mut desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let capture = open(Choice::Last);
+    assert!(is_followed(&source, &capture, Size::new(64, 48), RED));
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    desktop.end_pipewire();
+    drop(source);
+    let interrupted = |capture| matches!(end(capture), Some(VideoError::Interrupted(_)));
+    assert!(interrupted(&capture));
+    desktop.hears("session closed");
+    // Too early: the desktop shares, but there is nothing to connect to yet.
+    desktop.manners.lock().pipewire = None;
+    let early = open_again(Choice::Last);
+    desktop.hears("select 3 token one persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(interrupted(&early));
+    desktop.hears_the_end();
+
+    desktop.start_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "two"));
+    let capture = open_again(Choice::Last);
+    assert!(capture.latest().is_none(), "the old picture");
+    desktop.hears("select 3 token one persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(is_followed(&source, &capture, Size::new(64, 48), GREEN));
+
+    // A desktop closes the session because its own connection has ended, perhaps a little earlier.
+    desktop.end_session();
+    desktop.end_pipewire();
+    assert!(interrupted(&capture));
+    drop(source);
+
+    // While nobody wants its pictures, a session of the past is not kept for the next one either.
+    desktop.start_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "three"));
+    let capture = open(Choice::Last);
+    assert!(is_followed(&source, &capture, Size::new(64, 48), RED));
+    drop(capture);
+    desktop.end_pipewire();
+    drop(source);
+    assert!(within(1000, || CASTS.lock().is_empty()));
+    assert!(!stopped(Choice::Last).load(Ordering::Acquire));
 }
 
 /// The desktop's button still works while the receiver is away.

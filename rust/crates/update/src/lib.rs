@@ -10,6 +10,7 @@
 //!
 //! On Linux nothing is downloaded or installed (`LINUX.md`, "Updates"): the updater tells that a
 //! version is there and opens its release page, and the package manager or the user does the rest.
+//! Once that has replaced the file of the running program, the updater offers to start the new one.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::await_holding_refcell_ref)]
@@ -21,6 +22,8 @@ mod github;
 #[cfg(windows)]
 mod install;
 pub mod manifest;
+#[cfg(target_os = "linux")]
+mod program;
 mod updater;
 
 pub use error::UpdateError;
@@ -29,6 +32,8 @@ pub use github::Downloaded;
 pub use github::{FeedOptions, GitHub, Release};
 #[cfg(windows)]
 pub use install::{Launcher, SystemLauncher, install, installer_arguments};
+#[cfg(target_os = "linux")]
+pub use program::{OwnProgram, Program};
 pub use updater::{CHECK_INTERVAL, FIRST_CHECK, UpdateDeps, Updater};
 
 /// Shown in the state and as a warning after a manual check that failed.

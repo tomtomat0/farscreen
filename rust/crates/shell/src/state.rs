@@ -83,6 +83,8 @@ pub struct TrayQueueItem {
 pub struct TrayUpdate {
     pub status: String,
     pub version: Option<String>,
+    /// Linux: it is installed and takes over after a restart.
+    pub restart: bool,
 }
 
 /// Windows shows at most 127 UTF-16 units of a tray tooltip.

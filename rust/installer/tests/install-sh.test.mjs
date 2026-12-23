@@ -75,13 +75,60 @@ test('apt gets the .deb, from the address of that version', { skip }, t => {
 })
 
 test('dnf and zypper get the .rpm', { skip }, t => {
-  assert.match(setup(t, { managers: ['dnf'] }).run().commands[0], new RegExp(`^sudo dnf install -y --nogpgcheck /.*/${rpm}$`))
+  assert.match(setup(t, { managers: ['dnf'] }).run().commands[0], new RegExp(`^sudo dnf install -y --setopt=localpkg_gpgcheck=0 /.*/${rpm}$`))
   assert.match(setup(t, { managers: ['zypper'] }).run().commands[0], new RegExp(`^sudo zypper .*install --allow-unsigned-rpm /.*/${rpm}$`))
 })
 
 test('other systems and --user get the .tar.gz without root', { skip }, t => {
   assert.deepEqual(setup(t).run().commands, ['tar-install'])
   assert.deepEqual(setup(t, { managers: ['apt-get', 'dpkg'] }).run('--user').commands, ['tar-install'])
+})
+
+test('an older version is installed when it is named', { skip }, t => {
+  const run = managers => setup(t, { managers }).run('--version', version).commands.at(-1)
+  assert.match(run(['apt-get', 'dpkg']), new RegExp(`^sudo apt-get install -y --allow-downgrades /.*/${deb}$`))
+  assert.match(run(['zypper']), new RegExp(`install --allow-unsigned-rpm --oldpackage /.*/${rpm}$`))
+})
+
+test('the copy below ~/.local is updated where it is, and named beside a package', { skip }, t => {
+  const own = box => {
+    const dir = join(box.release, '..', '.local', 'share', 'farscreen')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'uninstall.sh'), '')
+  }
+  const box = setup(t, { managers: ['apt-get', 'dpkg', 'dpkg-query'] })
+  own(box)
+  assert.deepEqual(box.run().commands, ['tar-install'])
+  const both = setup(t, { managers: ['dnf'] })
+  own(both)
+  writeFileSync(join(both.release, '..', 'bin', 'rpm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const r = both.run()
+  assert.match(r.commands[0], /^sudo dnf install/)
+  assert.match(r.stdout, /second copy below ~\/\.local[^]*uninstall\.sh/)
+})
+
+test('wget follows redirects itself, and never one to http', { skip }, t => {
+  const wget = location => `while [ $# -gt 1 ]; do [ "$1" = -O ] && out=$2; shift; done
+echo "get $1" >> "$LOG"
+case $1 in
+  *github.com*) printf '  HTTP/1.1 302 Found\\r\\n  Location: ${location}/%s\\r\\n' "\${1##*/}" >&2; exit 8 ;;
+  *) cp "$RELEASE/\${1##*/}" "$out" || exit 8 ;;
+esac`
+  const run = location => {
+    const box = setup(t, { managers: ['dnf'] })
+    const bin = join(box.release, '..', 'bin')
+    rmSync(join(bin, 'curl'))
+    symlinkSync(execFileSync('sh', ['-c', 'command -v tail'], { encoding: 'utf8' }).trim(), join(bin, 'tail'))
+    writeFileSync(join(bin, 'wget'), `#!/bin/sh\n${wget(location)}\n`, { mode: 0o755 })
+    return box.run()
+  }
+  const good = run('https://files.example')
+  assert.equal(good.status, 0, good.stderr)
+  assert.equal(good.commands.length, 1)
+  const bad = run('http://files.example')
+  assert.equal(bad.status, 1)
+  assert.deepEqual(bad.commands, [])
+  assert.equal(bad.urls.length, 1, 'the http address was not asked')
 })
 
 test('a damaged file is not installed', { skip }, t => {

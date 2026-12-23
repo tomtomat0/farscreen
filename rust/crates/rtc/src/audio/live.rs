@@ -18,6 +18,8 @@ use super::pulse::{Connection, SERVER, Switch};
 use super::*;
 
 const RATE: f64 = 48_000.0;
+/// For the one who sets [`SERVER`].
+static ALONE: Mutex<()> = Mutex::new(());
 /// Between the clicks of the player.
 const CLICKS: u64 = 24_000;
 
@@ -52,7 +54,6 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 impl Server {
     fn start(kind: Kind) -> Self {
-        static ALONE: Mutex<()> = Mutex::new(());
         let alone = ALONE.lock();
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
@@ -173,6 +174,13 @@ impl Server {
         for socket in ["pulse/native", "pipewire-0", "bus"] {
             let _ = fs::remove_file(self.folder.join(socket));
         }
+    }
+
+    /// To the program that speaks PulseAudio's protocol.
+    fn signal(&self, signal: i32) {
+        let pid = self.children.last().unwrap().id();
+        // SAFETY: a plain call for a child that was not waited for yet.
+        assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
     }
 
     fn control(&self) -> Connection {
@@ -644,6 +652,114 @@ fn repairs_a_crash(kind: Kind) {
     assert!(server.is_as_before("a") && !marker.exists());
 }
 
+/// The server stops answering while this computer is silenced, for example in a debugger.
+fn hangs(kind: Kind) {
+    let server = Server::start(kind);
+    let marker = server.folder.join("muted");
+    let _player = Player::tone();
+    let mut listener = Listener::new(Some(&marker));
+    until("sound", || is_tone(&listener.last_second()));
+    until("silence here", || !server.is_as_before("a"));
+
+    // Without anybody who listens, the capture itself goes on trying.
+    server.signal(libc::SIGSTOP);
+    listener.subscription = None;
+    thread::sleep(ms(3500));
+    server.signal(libc::SIGCONT);
+    until("sound here", || server.is_as_before("a"));
+    until("no marker", || !marker.exists());
+
+    listener.heard = Arc::default();
+    listener.listen(true);
+    until("silence again", || !server.is_as_before("a"));
+    server.signal(libc::SIGSTOP);
+    let began = Instant::now();
+    drop(listener);
+    let took = began.elapsed();
+    println!("{kind:?}: ended after {took:?}");
+    assert!(took < ms(1000), "{took:?}");
+    assert!(marker.exists());
+    // Long enough for the first try to fail.
+    thread::sleep(ms(4000));
+    server.signal(libc::SIGCONT);
+    until("sound here", || server.is_as_before("a"));
+    until("no marker", || !marker.exists());
+
+    // The next capture comes before the last one has cleaned up.
+    let listener = Listener::new(Some(&marker));
+    until("silence once more", || !server.is_as_before("a"));
+    server.signal(libc::SIGSTOP);
+    drop(listener);
+    let listener = Listener::new(Some(&marker));
+    thread::sleep(ms(1000));
+    server.signal(libc::SIGCONT);
+    until("sound of the next one", || is_tone(&listener.last_second()));
+    until("silence for the next one", || !server.is_as_before("a"));
+    let line = server.switch("a").to_string();
+    // The one before must not undo it any more.
+    thread::sleep(ms(3000));
+    assert!(!server.is_as_before("a"));
+    assert_eq!(fs::read_to_string(&marker).unwrap(), line);
+    drop(listener);
+    until("sound at the end", || server.is_as_before("a"));
+    until("no marker at the end", || !marker.exists());
+}
+
+/// Headphones that were silenced and then unplugged stay in the marker file. That must not keep the
+/// thread busy.
+fn rests_while_a_silenced_device_is_gone(kind: Kind) {
+    let server = Server::start(kind);
+    let marker = server.folder.join("muted");
+    fs::write(&marker, "mute\tgone").unwrap();
+    let line = server.switch("a").to_string();
+    let mut listener = Listener::new(Some(&marker));
+    // Without anybody who listens, it plans another try, and that time passes while somebody does.
+    listener.subscription = None;
+    thread::sleep(ms(400));
+    listener.heard = Arc::default();
+    listener.listen(true);
+    thread::sleep(ms(1500));
+    let used = || {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: it writes the one struct it is given, for which zeros are fine.
+        let usage = unsafe {
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()), 0);
+            usage.assume_init()
+        };
+        let time = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        time(usage.ru_utime) + time(usage.ru_stime)
+    };
+    let before = used();
+    thread::sleep(ms(2000));
+    let busy = used() - before;
+    println!("{kind:?}: {busy:.2} s of processor time in 2 s");
+    assert!(busy < 0.6, "{busy}");
+    let marked = fs::read_to_string(&marker).unwrap();
+    assert_eq!(marked, format!("mute\tgone\n{line}"));
+}
+
+/// The thread that stops a capture also stops everything else, so it cannot wait for this.
+#[test]
+fn a_server_that_never_answers_does_not_hold_up_the_end() {
+    let _alone = ALONE.lock();
+    let folder = std::env::temp_dir().join(format!("farscreen-deaf-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let socket = folder.join("native");
+    let _deaf = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    *SERVER.lock() = Some(format!("unix:{}", socket.display()));
+    let marker = folder.join("muted");
+    fs::write(&marker, "mute\ta").unwrap();
+    let listener = Listener::new(Some(&marker));
+    thread::sleep(ms(200));
+    let began = Instant::now();
+    drop(listener);
+    let took = began.elapsed();
+    *SERVER.lock() = None;
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "mute\ta");
+    let _ = fs::remove_dir_all(&folder);
+    assert!(took < ms(1000), "{took:?}");
+}
+
 macro_rules! live {
     ($($name:ident)*) => {
         mod pipewire {
@@ -664,4 +780,4 @@ macro_rules! live {
     };
 }
 
-live!(tone_and_silence times follows mutes repairs_a_crash);
+live!(tone_and_silence times follows mutes repairs_a_crash hangs rests_while_a_silenced_device_is_gone);

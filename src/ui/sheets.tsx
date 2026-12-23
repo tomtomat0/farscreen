@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'preact/hooks'
 import { portalSource, sameSource } from '../shared/model.ts'
 import type { AuthPrompt, CaptureSource, SourceSpec } from '../shared/model.ts'
 import { effectiveSource, extendedDisplayNote, extendedDisplayWarning, specOf } from './logic.ts'
-import { CopyText, FirewallWarning, Icon, IconButton, Qr, Sheet, Switch, Thumb, useApp } from './parts.tsx'
+import { CopyText, FirewallUnread, FirewallWarning, Icon, IconButton, Qr, Sheet, Switch, Thumb, useApp } from './parts.tsx'
 
 // ---- what to send ---------------------------------------------------------------------------
 
@@ -146,6 +146,7 @@ export function AddDeviceSheet({ onClose }: { onClose(): void }): JSX.Element {
   return (
     <Sheet title="Add a device" onClose={onClose}>
       <FirewallWarning />
+      <FirewallUnread />
       <h3>Any device with a browser</h3>
       <BrowserCard />
       <h3>By its address</h3>
@@ -244,6 +245,7 @@ export function RemoteSheet({ onClose }: { onClose(): void }): JSX.Element {
   return (
     <Sheet title="Phone remote" onClose={onClose}>
       <FirewallWarning />
+      <FirewallUnread />
       <p class="muted">Choose what to send and where, and control playback from your phone.</p>
       <RemoteCard />
       {state.settings.remoteEnabled && <RemoteOptions />}

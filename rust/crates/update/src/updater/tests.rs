@@ -128,11 +128,12 @@ struct Setup {
     base: BaseDeps,
     #[cfg(windows)]
     launcher: Rc<FakeLauncher>,
-    #[cfg(windows)]
     quits: Rc<Cell<u32>>,
     /// Pages that were opened, and whether that fails.
     #[cfg(target_os = "linux")]
     pages: Rc<linux::Pages>,
+    #[cfg(target_os = "linux")]
+    program: Rc<linux::FakeProgram>,
     _folder: TempFolder,
 }
 
@@ -158,10 +159,11 @@ impl Setup {
         });
         #[cfg(windows)]
         let launcher = Rc::new(FakeLauncher::default());
-        #[cfg(windows)]
         let quits = Rc::new(Cell::new(0));
         #[cfg(target_os = "linux")]
         let pages = Rc::new(linux::Pages::default());
+        #[cfg(target_os = "linux")]
+        let program = Rc::new(linux::FakeProgram::default());
         let deps = UpdateDeps {
             base: base.clone(),
             install_dir: installed.then(|| folder.path().join("Programs").join("farscreen")),
@@ -172,9 +174,10 @@ impl Setup {
             ),
             #[cfg(target_os = "linux")]
             open_page: pages.opener(),
+            #[cfg(target_os = "linux")]
+            program: program.clone(),
             #[cfg(windows)]
             launcher: launcher.clone(),
-            #[cfg(windows)]
             quit: {
                 let quits = quits.clone();
                 Rc::new(move || quits.set(quits.get() + 1))
@@ -190,10 +193,11 @@ impl Setup {
             base,
             #[cfg(windows)]
             launcher,
-            #[cfg(windows)]
             quits,
             #[cfg(target_os = "linux")]
             pages,
+            #[cfg(target_os = "linux")]
+            program,
             _folder: folder,
         }
     }

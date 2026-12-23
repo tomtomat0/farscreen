@@ -11,8 +11,11 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
 };
 
 use super::{FIRST_COPY_START, Instance};
@@ -22,12 +25,30 @@ const SHOW: &str = "show";
 const DONE: &[u8] = b"ok";
 /// Longest wait for a second copy that connected and says nothing.
 const REQUEST_LIMIT: Duration = Duration::from_millis(500);
+/// How long a copy that is ending may keep the next one waiting: a little more than the program gives
+/// itself for its end.
+const LEAVING_LIMIT: Duration = Duration::from_secs(15);
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
 /// The instances of this process, for the shell that comes later. A list, as tests have several.
 static LISTENING: Mutex<Vec<(String, Arc<Listening>)>> = Mutex::new(Vec::new());
 
 /// Where a second copy asks.
-pub(crate) struct Listening(UnixListener);
+pub(crate) struct Listening {
+    listener: UnixListener,
+    path: PathBuf,
+    /// This copy is ending and answers nobody any more, so that the next one takes over.
+    leaving: AtomicBool,
+}
+
+/// What a second copy hears.
+enum Answer {
+    Shown,
+    /// Somebody took the call and says nothing.
+    Silent(io::Error),
+    /// Nobody is there: not yet, or not any more.
+    Gone(io::Error),
+}
 
 pub struct InstanceGuard {
     name: String,
@@ -45,10 +66,12 @@ impl Drop for InstanceGuard {
 
 /// `name` must match `ShellOptions::instance_name`. Use another one for development builds.
 pub fn acquire_instance(name: &str) -> Result<Instance> {
-    acquire_in(&runtime_folder()?, name, FIRST_COPY_START)
+    acquire_in(&runtime_folder()?, name, FIRST_COPY_START, LEAVING_LIMIT)
 }
 
-fn acquire_in(folder: &Path, name: &str, patience: Duration) -> Result<Instance> {
+/// Waits `patience` for an answer, and `limit` for the end of a copy that gives none because it is
+/// ending.
+fn acquire_in(folder: &Path, name: &str, patience: Duration, limit: Duration) -> Result<Instance> {
     let failed = |e: io::Error| ShellError::system("the lock of this program did not work", e);
     let lock = OpenOptions::new()
         .write(true)
@@ -58,22 +81,33 @@ fn acquire_in(folder: &Path, name: &str, patience: Duration) -> Result<Instance>
         .open(folder.join(format!("{name}.lock")))
         .map_err(failed)?;
     let socket = folder.join(format!("{name}.sock"));
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            let asked = ask(&socket, patience)
-                .inspect_err(|e| tracing::warn!(%e, "the running copy does not answer"));
-            return Ok(Instance::Second {
-                asked: asked.is_ok(),
-            });
+    let started = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(failed(e)),
         }
-        Err(TryLockError::Error(e)) => return Err(failed(e)),
+        match ask(&socket, patience) {
+            Answer::Shown => return Ok(Instance::Second { asked: true }),
+            // It is between its lock and its socket, or it is ending.
+            Answer::Gone(_) if started.elapsed() < limit => std::thread::sleep(LOOK_AGAIN),
+            Answer::Gone(e) | Answer::Silent(e) => {
+                tracing::warn!(%e, "the running copy does not answer");
+                return Ok(Instance::Second { asked: false });
+            }
+        }
     }
     // Left behind by a copy that crashed; we hold the lock.
     let _ = fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).map_err(failed)?;
     listener.set_nonblocking(true).map_err(failed)?;
-    listening().push((name.to_owned(), Arc::new(Listening(listener))));
+    let here = Listening {
+        listener,
+        path: socket.clone(),
+        leaving: AtomicBool::new(false),
+    };
+    listening().push((name.to_owned(), Arc::new(here)));
     Ok(Instance::First(InstanceGuard {
         name: name.to_owned(),
         socket,
@@ -92,18 +126,22 @@ pub(crate) fn listener(name: &str) -> Option<Arc<Listening>> {
 }
 
 /// Asks the first copy for its panel and waits for its answer.
-fn ask(socket: &Path, patience: Duration) -> io::Result<()> {
-    let started = std::time::Instant::now();
-    // The first copy may be between its lock and its socket.
-    let mut stream = loop {
-        match UnixStream::connect(socket) {
-            Ok(stream) => break stream,
-            Err(e) if started.elapsed() >= patience => return Err(e),
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-        }
+fn ask(socket: &Path, patience: Duration) -> Answer {
+    let mut stream = match UnixStream::connect(socket) {
+        Ok(stream) => stream,
+        Err(e) => return Answer::Gone(e),
     };
-    let left = patience.saturating_sub(started.elapsed());
-    stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+    match talk(&mut stream, patience) {
+        Ok(answer) if answer == DONE => Answer::Shown,
+        Ok(_) => Answer::Silent(io::ErrorKind::InvalidData.into()),
+        // What a time limit of a socket reports.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Answer::Silent(e),
+        Err(e) => Answer::Gone(e),
+    }
+}
+
+fn talk(stream: &mut UnixStream, patience: Duration) -> io::Result<[u8; DONE.len()]> {
+    stream.set_read_timeout(Some(patience))?;
     stream.set_write_timeout(Some(REQUEST_LIMIT))?;
     // The desktop gave this copy the right to open a window; the first one needs it to come to the
     // front. X11 calls it startup id.
@@ -115,22 +153,30 @@ fn ask(socket: &Path, patience: Duration) -> io::Result<()> {
     stream.shutdown(std::net::Shutdown::Write)?;
     let mut answer = [0; DONE.len()];
     stream.read_exact(&mut answer)?;
-    if answer == DONE {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::InvalidData.into())
-    }
+    Ok(answer)
 }
 
 impl Listening {
     pub fn socket(&self) -> &UnixListener {
-        &self.0
+        &self.listener
+    }
+
+    /// From any thread. Whoever asked already hears nothing, and tries again.
+    pub fn leave(&self) {
+        // The lock is still ours, so this is not the socket of another copy.
+        if !self.leaving.swap(true, SeqCst) {
+            let _ = fs::remove_file(&self.path);
+        }
+        while self.listener.accept().is_ok() {}
     }
 
     /// Answers the next request; its token, or `None` when no more wait.
     pub fn next(&self) -> Option<Option<String>> {
         loop {
-            let (stream, _) = self.0.accept().ok()?;
+            let (stream, _) = self.listener.accept().ok()?;
+            if self.leaving.load(SeqCst) {
+                continue;
+            }
             match answer(stream) {
                 Ok(token) => return Some(token),
                 Err(e) => tracing::warn!(%e, "a second copy asked for something unknown"),
@@ -188,7 +234,7 @@ fn own_folder(folder: &Path, user: u32) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::PermissionsExt, thread, time::Instant};
+    use std::{os::unix::fs::PermissionsExt, thread};
 
     struct Folder(PathBuf);
 
@@ -208,25 +254,26 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(300);
+    const LONG: Duration = Duration::from_secs(5);
 
     #[test]
     fn the_second_copy_asks_the_first() {
         let folder = Folder::new("ask");
-        let Ok(Instance::First(guard)) = acquire_in(&folder.0, "one", SHORT) else {
+        let Ok(Instance::First(guard)) = acquire_in(&folder.0, "one", SHORT, SHORT) else {
             panic!("not the first");
         };
         // Another name is another program.
-        let other = acquire_in(&folder.0, "two", SHORT);
+        let other = acquire_in(&folder.0, "two", SHORT, SHORT);
         assert!(matches!(other, Ok(Instance::First(_))));
 
         // Nobody answers before the shell runs.
-        let second = acquire_in(&folder.0, "one", SHORT).unwrap();
+        let second = acquire_in(&folder.0, "one", SHORT, SHORT).unwrap();
         assert!(matches!(second, Instance::Second { asked: false }));
 
         let listening = listener("one").unwrap();
         while listening.next().is_some() {} // what the one above left
         let at = folder.0.clone();
-        let second = thread::spawn(move || acquire_in(&at, "one", Duration::from_secs(5)));
+        let second = thread::spawn(move || acquire_in(&at, "one", LONG, LONG));
         let deadline = Instant::now() + Duration::from_secs(5);
         while listening.next().is_none() {
             assert!(Instant::now() < deadline);
@@ -237,8 +284,32 @@ mod tests {
 
         drop(guard);
         assert!(listener("one").is_none());
-        let next = acquire_in(&folder.0, "one", SHORT);
+        let next = acquire_in(&folder.0, "one", SHORT, SHORT);
         assert!(matches!(next, Ok(Instance::First(_))));
+    }
+
+    /// The user quits and starts Farscreen again at once.
+    #[test]
+    fn the_copy_after_one_that_is_ending_takes_over() {
+        let folder = Folder::new("leaving");
+        let Ok(Instance::First(guard)) = acquire_in(&folder.0, "end", SHORT, SHORT) else {
+            panic!("not the first");
+        };
+        let listening = listener("end").unwrap();
+        // This one asks before the end begins, and nobody has answered yet.
+        let at = folder.0.clone();
+        let next = thread::spawn(move || acquire_in(&at, "end", LONG, LONG));
+        thread::sleep(Duration::from_millis(100));
+        listening.leave();
+        assert!(listening.next().is_none());
+        // Without an end the one that waits says so.
+        let other = acquire_in(&folder.0, "end", SHORT, SHORT).unwrap();
+        assert!(matches!(other, Instance::Second { asked: false }));
+        assert!(!next.is_finished());
+        drop(guard);
+        let next = next.join().unwrap().unwrap();
+        assert!(matches!(next, Instance::First(_)));
+        assert!(listener("end").is_some() && folder.0.join("end.sock").exists());
     }
 
     /// The lock file and the socket of a crashed copy are still there, but nobody holds the lock.
@@ -247,7 +318,7 @@ mod tests {
         let folder = Folder::new("crash");
         fs::write(folder.0.join("one.lock"), "").unwrap();
         drop(UnixListener::bind(folder.0.join("one.sock")).unwrap());
-        let next = acquire_in(&folder.0, "one", SHORT);
+        let next = acquire_in(&folder.0, "one", SHORT, SHORT);
         assert!(matches!(next, Ok(Instance::First(_))));
     }
 

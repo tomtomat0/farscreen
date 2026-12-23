@@ -3,12 +3,16 @@
 #[cfg_attr(windows, path = "mute/windows.rs")]
 #[cfg_attr(target_os = "linux", path = "mute/linux.rs")]
 mod system;
+#[cfg(target_os = "linux")]
+mod turn;
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::SystemResult;
+#[cfg(target_os = "linux")]
+pub(super) use turn::Turn;
 
 /// The mute switches of the sound devices, by the id of the device. Tests use a fake: the real
 /// ones belong to whoever sits at the computer.
@@ -40,6 +44,9 @@ pub struct LocalMute {
     target: Option<String>,
     /// A device may have come back.
     look_again: bool,
+    /// Those the log knows to be gone. They are tried again and again.
+    #[cfg(target_os = "linux")]
+    gone: std::collections::HashSet<String>,
 }
 
 impl LocalMute {
@@ -49,7 +56,19 @@ impl LocalMute {
     }
 
     fn with(switches: Box<dyn Switches>, marker: PathBuf) -> Self {
-        let ours = match fs::read_to_string(&marker) {
+        Self {
+            switches,
+            ours: Self::lines(&marker),
+            marker,
+            target: None,
+            look_again: true,
+            #[cfg(target_os = "linux")]
+            gone: std::collections::HashSet::new(),
+        }
+    }
+
+    fn lines(marker: &Path) -> Vec<String> {
+        match fs::read_to_string(marker) {
             Ok(text) => text.lines().map(str::to_owned).collect(),
             Err(err) => {
                 if err.kind() != ErrorKind::NotFound {
@@ -57,13 +76,6 @@ impl LocalMute {
                 }
                 Vec::new()
             }
-        };
-        Self {
-            switches,
-            marker,
-            ours,
-            target: None,
-            look_again: true,
         }
     }
 
@@ -126,6 +138,8 @@ impl LocalMute {
             switches,
             ours,
             target,
+            #[cfg(target_os = "linux")]
+            gone,
             ..
         } = self;
         ours.retain(|device| {
@@ -140,7 +154,13 @@ impl LocalMute {
                     Ok(())
                 }
             });
-            if let Err(err) = &unmuted {
+            #[cfg(target_os = "linux")]
+            let news = unmuted.is_err() && gone.insert(device.clone());
+            #[cfg(windows)]
+            let news = true;
+            if let Err(err) = &unmuted
+                && news
+            {
                 tracing::info!(%err, "a muted sound device is gone, it is unmuted when it returns");
             }
             unmuted.is_err()
@@ -178,7 +198,6 @@ mod tests {
     use super::*;
     use parking_lot::Mutex;
     use std::collections::BTreeMap;
-    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -381,6 +400,55 @@ mod tests {
         assert_eq!(pc.muted("a"), Some(true), "nobody said that it is back");
         mute.look_again();
         mute.silence(None);
+        assert_eq!((pc.muted("a"), pc.marker.exists()), (Some(false), false));
+    }
+
+    /// Like a sound server that does not answer for a while.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_cannot_be_unmuted_is_tried_again_by_one_at_a_time() {
+        use std::time::{Duration, Instant};
+        let within = |done: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !done() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done()
+        };
+        let pc = Computer::new();
+        let mut mute = pc.start();
+        mute.silence(Some("a"));
+        pc.set("a", None);
+        mute.restore_in_background();
+        assert_eq!(pc.marked(), "a");
+        pc.set("a", Some(true));
+        assert!(within(&|| !pc.marker.exists()));
+        assert_eq!(pc.muted("a"), Some(false));
+
+        // The next one takes over, and what it mutes stays muted.
+        let mut mute = pc.start();
+        assert!(within(&|| {
+            let turn = Turn::take(&pc.marker);
+            turn.is_some()
+        }));
+        mute.silence(Some("a"));
+        pc.set("a", None);
+        mute.restore_in_background();
+        let mut next = pc.start();
+        let turn = std::cell::RefCell::new(None);
+        assert!(within(&|| {
+            let mut turn = turn.borrow_mut();
+            *turn = turn.take().or_else(|| Turn::take(&pc.marker));
+            turn.is_some()
+        }));
+        next.read_again();
+        pc.set("a", Some(true));
+        pc.calls();
+        next.silence(Some("a"));
+        assert!(!next.is_behind());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!((pc.calls(), pc.marked()), (vec![], "a".into()));
+        next.restore_for_good(turn.take(), || {});
         assert_eq!((pc.muted("a"), pc.marker.exists()), (Some(false), false));
     }
 

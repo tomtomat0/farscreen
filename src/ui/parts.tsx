@@ -356,6 +356,20 @@ export const FIREWALL_HELP = 'https://support.microsoft.com/en-us/search/results
 export function UpdateReady(): JSX.Element | null {
   const { state, run } = useApp()
   const update = state.update
+  if (update?.restart) {
+    return (
+      <div class="notice info" role="status">
+        <Icon name="info" />
+        <div>
+          <p>
+            <strong>The new version is installed.</strong> Restart Farscreen to use it
+            {state.sessions.length > 0 ? ', which stops sending.' : '.'}
+          </p>
+          <button type="button" class="link" onClick={() => void run({ type: 'app.installUpdate' })}>Restart Farscreen</button>
+        </div>
+      </div>
+    )
+  }
   if (update?.status !== 'ready') return null
   if (state.platform === 'linux') {
     return (
@@ -382,18 +396,34 @@ export function UpdateReady(): JSX.Element | null {
   )
 }
 
-/** The commands that open the port in use, one per firewall. */
+/** The commands that open the port in use, one per firewall, or the one for a firewall that is known to be on. */
 export function FirewallCommands(): JSX.Element {
   const { state } = useApp()
   return (
     <>
-      {firewallCommands(state.server.port).map(({ tool, command }) => (
+      {firewallCommands(state.server.port, state.server.firewallUnread).map(({ tool, command }) => (
         <div key={tool} class="command">
           <span class="muted">{tool}</span>
           <CopyText text={command} what={`command for ${tool}`} command />
         </div>
       ))}
     </>
+  )
+}
+
+/** Linux: a firewall is on, and only an administrator may read what it lets in. */
+export function FirewallUnread(): JSX.Element | null {
+  const { state } = useApp()
+  const { firewallUnread, firewallBlocked, port } = state.server
+  if (!firewallUnread || firewallBlocked || port === 0) return null
+  return (
+    <div class="card">
+      <p>
+        <strong>The firewall {firewallUnread} is on.</strong> Farscreen cannot see what it lets in. If you have not done so yet, allow port{' '}
+        {port}, or other devices may not be able to connect:
+      </p>
+      <FirewallCommands />
+    </div>
   )
 }
 

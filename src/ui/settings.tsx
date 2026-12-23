@@ -4,7 +4,7 @@ import { useEffect, useId, useRef, useState } from 'preact/hooks'
 import { portalSource } from '../shared/model.ts'
 import type { Settings, UpdateInfo } from '../shared/model.ts'
 import { acceleratorFrom, lastChecked, linuxUpdateHelp, releasePage, REPO_URL, shortcutLabel, showReachable } from './logic.ts'
-import { CopyText, FirewallCommands, HelpLink, Icon, IconButton, Mark, receiverIcon, Slider, Switch, useApp } from './parts.tsx'
+import { CopyText, FirewallCommands, FirewallUnread, HelpLink, Icon, IconButton, Mark, receiverIcon, Slider, Switch, useApp } from './parts.tsx'
 import type { IconName } from './parts.tsx'
 import { Notices } from './panel.tsx'
 import { AddByAddress, BrowserCard, ExtendedDisplay, RemoteCard, RemoteOptions } from './sheets.tsx'
@@ -333,7 +333,7 @@ function Network(): JSX.Element {
           onSave={text => update({ serverPort: /^\d+$/.test(text.trim()) ? Number(text.trim()) : text.trim() === '' ? 0 : -1 })}
         />
       </Row>
-      {state.platform === 'linux' && server.port > 0 && !server.firewallBlocked && (
+      {state.platform === 'linux' && server.port > 0 && !server.firewallBlocked && !server.firewallUnread && (
         <>
           <h2>If devices cannot connect</h2>
           <div class="card">
@@ -358,7 +358,8 @@ function Network(): JSX.Element {
 function FirewallStatus(): JSX.Element {
   const { state } = useApp()
   // The warning itself is already shown above by Notices; while the server is not running nothing can reach it.
-  return showReachable(state.server) ? <p class="muted">Other devices can reach Farscreen as far as it can tell.</p> : <></>
+  if (showReachable(state.server, state.platform)) return <p class="muted">Other devices can reach Farscreen as far as it can tell.</p>
+  return <FirewallUnread />
 }
 
 function Updates(): JSX.Element {
@@ -408,7 +409,9 @@ function LinuxUpdates({ update }: { update: UpdateInfo }): JSX.Element {
   return (
     <>
       <Row name="Updates" help={linuxUpdateHelp(update, state.settings.autoUpdate)}>
-        {found || update.status === 'unavailable' ? (
+        {update.restart ? (
+          <button type="button" class="button" onClick={() => void run({ type: 'app.installUpdate' })}>Restart Farscreen</button>
+        ) : found || update.status === 'unavailable' ? (
           <HelpLink url={releasePage(update.version)}>{found ? 'Open the release page' : 'Releases'}</HelpLink>
         ) : (
           <button type="button" class="button" disabled={looking} onClick={() => void run({ type: 'app.checkForUpdates' })}>Check now</button>

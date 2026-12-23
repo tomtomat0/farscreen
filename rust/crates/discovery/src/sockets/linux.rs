@@ -8,6 +8,27 @@ use std::net::Ipv4Addr;
 /// "No such device": the adapter was unplugged. The standard library has no name for it.
 const ENODEV: i32 = 19;
 
+/// What the kernel knows about each adapter.
+const ADAPTERS: &str = "/sys/class/net";
+
+#[cfg(test)]
+thread_local! {
+    /// The number of every adapter, for tests that take one out and put it back.
+    pub(super) static ADAPTER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The number the kernel gave this adapter, 0 when there is none of that name. One that was
+/// unplugged and came back has the same name and address but another number, and everything a
+/// socket was told about the old one is lost: its groups and where it sends.
+pub(crate) fn adapter_index(name: &str) -> u32 {
+    #[cfg(test)]
+    if let Some(index) = ADAPTER.get() {
+        return index;
+    }
+    let index = std::fs::read_to_string(format!("{ADAPTERS}/{name}/ifindex"));
+    index.ok().and_then(|i| i.trim().parse().ok()).unwrap_or(0)
+}
+
 /// Binds a socket to a port that other programs use too.
 pub(super) fn bind_shared(socket: &Socket, at: &SockAddr) -> io::Result<()> {
     // Otherwise a socket gets the packets of every group that any program joined on any

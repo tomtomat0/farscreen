@@ -10,6 +10,6 @@ Icon=app.farscreen
 Terminal=false
 Categories=AudioVideo;Video;
 Keywords=mirror;cast;screen;TV;AirPlay;Chromecast;DLNA;stream;
-StartupNotify=false
+StartupNotify=true
 StartupWMClass=app.farscreen
 X-GNOME-UsesNotifications=true

@@ -323,6 +323,16 @@ pub(crate) fn xid(window: &gtk::Window) -> Option<isize> {
     Some(unsafe { get(window.to_glib_none().0) } as isize)
 }
 
+/// Whoever started a second copy shows a busy pointer until somebody says that this is done. On
+/// Wayland using the token says it.
+pub(crate) fn end_start(token: &str) {
+    if is_x11()
+        && let Some(display) = gdk::Display::default()
+    {
+        display.notify_startup_complete(token);
+    }
+}
+
 /// Brings a window to the front. Desktops only allow that for something the user has just done: a
 /// token proves it on Wayland, the present time is enough on X11.
 pub(crate) fn raise(window: &gtk::Window, token: Option<String>) {

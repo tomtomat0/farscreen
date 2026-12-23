@@ -2,19 +2,28 @@
 //!
 //! Characters that the keyboard layout lacks are put onto keys that have no meaning, typed there,
 //! and taken off again when the input thread rests.
+//!
+//! The keyboard and the buttons belong to the X server and stay as they are when a program dies. What
+//! has to be undone is therefore noted there too, and the next start does it.
 
 use super::chars::char_key;
 use super::events::{Event, Keysym, events, keysym};
 use crate::input::map::Step;
 use crate::input::worker::Sink;
+use crate::linux::bus::Bus;
+use crate::linux::lock::{LOCKED, LockWatch};
 use farscreen_model::PointerButton;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, ModMask};
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, KeyButMask, ModMask, PropMode, WindowClass,
+};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -37,33 +46,84 @@ const SETTLE: Duration = Duration::from_millis(150);
 const TAKE_IN: Duration = Duration::from_millis(20);
 /// The keyboard without a second group and without the modifier for a third level.
 const LAYOUT_COLUMNS: usize = 2;
+/// The selection that the copy with a note owns, and the property of the root window with the note:
+/// the held buttons as bits, then a key and its character for each borrowed key.
+const NOTE: &[u8] = b"_FARSCREEN_INPUT";
+/// The note is not longer than this.
+const NOTE_LIMIT: u32 = 1024;
 
 /// Connects with the first input and again after the X server has gone.
 pub(crate) struct X11Sink {
     /// `None` is the one of `DISPLAY`.
     display: Option<String>,
     link: Mutex<Option<Link>>,
+    /// The input thread is to end, so what is typed right now is broken off.
+    leaving: Arc<AtomicBool>,
+    lock: Mutex<LockWatch>,
+    /// The last input was not taken because the screen is locked.
+    locked: AtomicBool,
 }
 
 impl X11Sink {
-    pub fn new(display: Option<String>) -> Self {
+    /// `system` is the bus of logind.
+    pub fn new(display: Option<String>, system: Bus) -> Self {
         Self {
             display,
             link: Mutex::default(),
+            leaving: Arc::default(),
+            lock: Mutex::new(LockWatch::new(system)),
+            locked: AtomicBool::new(false),
         }
+    }
+}
+
+/// After a panic they are as good as before.
+fn open<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Undoes what a copy left behind that was killed, on a thread of its own: at the start of the
+/// program, as a held button or a changed keyboard is in the way of everybody.
+pub(crate) fn tidy_later(display: Option<String>) {
+    let tidy = move || {
+        let done = (|| {
+            let (x11, screen) = x11rb::connect(display.as_deref())?;
+            let root = x11.setup().roots[screen].root;
+            tidy(&x11, root, None)
+        })();
+        if let Err(e) = done {
+            tracing::debug!("could not look for changes to the keyboard: {e}");
+        }
+    };
+    let thread = std::thread::Builder::new().name("farscreen-tidy".into());
+    if let Err(e) = thread.spawn(tidy) {
+        tracing::warn!("could not look for changes to the keyboard: {e}");
     }
 }
 
 impl Sink for X11Sink {
     fn send(&self, steps: &[Step]) -> usize {
-        // After a panic the connection is as good as before.
-        let mut slot = self.link.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut events = events(steps);
+        // A locker is a program like others here, and would take a password from the remote.
+        let locked = open(&self.lock).is_locked();
+        self.locked.store(locked, Ordering::Release);
+        let mut slot = open(&self.link);
+        if locked {
+            // What was held before is let go.
+            events.retain(|e| matches!(e, Event::Button { down: false, .. }));
+            if events.is_empty() || slot.is_none() {
+                return 0;
+            }
+        }
         let sent = (|| {
             let link = match &mut *slot {
                 Some(link) => link,
-                empty => empty.insert(Link::open(self.display.as_deref())?),
+                empty => {
+                    let leaving = self.leaving.clone();
+                    empty.insert(Link::open(self.display.as_deref(), leaving)?)
+                }
             };
-            link.send(&events(steps))
+            link.send(&events)
         })();
         match sent {
             Ok(()) => steps.len(),
@@ -76,17 +136,43 @@ impl Sink for X11Sink {
     }
 
     fn blocked(&self) -> &'static str {
-        BLOCKED
+        if self.locked.load(Ordering::Acquire) {
+            LOCKED
+        } else {
+            BLOCKED
+        }
+    }
+
+    fn interrupt(&self) {
+        self.leaving.store(true, Ordering::Release);
     }
 
     fn rest(&self) {
-        let link = (self.link.lock().unwrap_or_else(PoisonError::into_inner)).take();
+        let link = open(&self.link).take();
+        self.leaving.store(false, Ordering::Release);
         if let Some(mut link) = link
             && let Err(e) = link.restore()
         {
             tracing::debug!("the keyboard keeps borrowed keys: {e}");
         }
     }
+}
+
+/// Adds `by` to what was turned less than a notch so far. Returns the whole notches.
+fn turn(kept: &mut i32, by: i32) -> i32 {
+    // The two directions come one after the other, each with nothing for the other one.
+    if by == 0 {
+        return 0;
+    }
+    // Turning back starts at once.
+    *kept = if (*kept < 0) == (by < 0) {
+        *kept + by
+    } else {
+        by
+    };
+    let notches = *kept / NOTCH;
+    *kept -= notches * NOTCH;
+    notches
 }
 
 /// A key without a meaning of its own, and what we made of it.
@@ -105,6 +191,11 @@ struct Link {
     idle_key: Option<u8>,
     spares: Vec<Spare>,
     xkb: bool,
+    /// The buttons that are down because of us: bit 0 is button 1.
+    held: u32,
+    /// Where the note goes. `None` when another copy uses this display and has one.
+    note: Option<Atom>,
+    leaving: Arc<AtomicBool>,
 }
 
 /// The keyboard layout as the X server describes it now.
@@ -148,8 +239,47 @@ impl Layout {
     }
 }
 
+/// Puts right what a note says that nobody has any more, and takes the note over for `owner`. False
+/// when the copy that wrote it still runs.
+fn tidy(x11: &RustConnection, root: u32, owner: Option<u32>) -> Result<bool> {
+    let atom = x11.intern_atom(false, NOTE)?.reply()?.atom;
+    // Another copy must not begin a note between the question and the end of this.
+    x11.grab_server()?;
+    let done = (|| {
+        if x11.get_selection_owner(atom)?.reply()?.owner != x11rb::NONE {
+            return Ok(false);
+        }
+        let note = x11.get_property(true, root, atom, AtomEnum::CARDINAL, 0, NOTE_LIMIT)?;
+        let note: Vec<u32> = (note.reply()?.value32()).map_or_else(Vec::new, Iterator::collect);
+        if let Some((held, keys)) = note.split_first() {
+            tracing::info!("putting the keyboard and the mouse back in order");
+            for button in (1..=3).filter(|b| held & (1 << (b - 1)) != 0) {
+                x11.xtest_fake_input(BUTTON_RELEASE, button, 0, root, 0, 0, 0)?;
+            }
+            for &[code, key] in keys.as_chunks::<2>().0 {
+                let Ok(code) = u8::try_from(code) else {
+                    continue;
+                };
+                // Only while nobody has given it a meaning since.
+                let now = x11.get_keyboard_mapping(code, 1)?.reply();
+                let ours = |now: &[Keysym]| now.iter().all(|&k| k == key || k == 0);
+                if now.is_ok_and(|now| ours(&now.keysyms)) {
+                    x11.change_keyboard_mapping(1, code, 2, &[0, 0])?;
+                }
+            }
+        }
+        if let Some(owner) = owner {
+            x11.set_selection_owner(owner, atom, x11rb::CURRENT_TIME)?;
+        }
+        Ok(true)
+    })();
+    x11.ungrab_server()?;
+    x11.get_input_focus()?.reply()?;
+    done
+}
+
 impl Link {
-    fn open(display: Option<&str>) -> Result<Self> {
+    fn open(display: Option<&str>, leaving: Arc<AtomicBool>) -> Result<Self> {
         let (x11, screen) = x11rb::connect(display)?;
         let root = x11.setup().roots[screen].root;
         x11.xtest_get_version(2, 2)?.reply()?;
@@ -157,6 +287,27 @@ impl Link {
             .xkb_use_extension(1, 0)?
             .reply()
             .is_ok_and(|r| r.supported);
+        // Owns the selection, and with it the note, for as long as this connection lives.
+        let owner = x11.generate_id()?;
+        let values = CreateWindowAux::new();
+        x11.create_window(
+            0,
+            owner,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &values,
+        )?;
+        let note = if tidy(&x11, root, Some(owner))? {
+            Some(x11.intern_atom(false, NOTE)?.reply()?.atom)
+        } else {
+            None
+        };
         let mut link = Self {
             x11,
             root,
@@ -164,6 +315,9 @@ impl Link {
             idle_key: None,
             spares: Vec::new(),
             xkb,
+            held: 0,
+            note,
+            leaving,
         };
         let layout = link.layout()?;
         let unused = layout.rows().filter(|(_, row)| row.iter().all(|&k| k == 0));
@@ -199,7 +353,16 @@ impl Link {
                         PointerButton::Middle => 2,
                         PointerButton::Right => 3,
                     };
-                    self.fake(if down { BUTTON_PRESS } else { BUTTON_RELEASE }, number)?;
+                    let bit = 1 << (number - 1);
+                    if down {
+                        self.held |= bit;
+                        self.write_note()?;
+                        self.fake(BUTTON_PRESS, number)?;
+                    } else {
+                        self.held &= !bit;
+                        self.fake(BUTTON_RELEASE, number)?;
+                        self.write_note()?;
+                    }
                 }
                 Event::Key { .. } | Event::Char(_) => {}
             }
@@ -207,6 +370,26 @@ impl Link {
         }
         // Waits until the server has done all of it, and learns whether the connection still is.
         self.sync()
+    }
+
+    /// Notes what the next start has to undo if this one never gets to it.
+    fn write_note(&self) -> Result<()> {
+        let Some(atom) = self.note else { return Ok(()) };
+        let mut note = vec![self.held];
+        for spare in &self.spares {
+            note.extend(
+                (spare.key)
+                    .into_iter()
+                    .flat_map(|key| [spare.code.into(), key]),
+            );
+        }
+        if note == [0] {
+            self.x11.delete_property(self.root, atom)?;
+        } else {
+            let kind = AtomEnum::CARDINAL;
+            (self.x11).change_property32(PropMode::REPLACE, self.root, atom, kind, &note)?;
+        }
+        Ok(())
     }
 
     fn sync(&self) -> Result<()> {
@@ -240,17 +423,6 @@ impl Link {
 
     /// Buttons 4 to 7 are the wheel, one click a notch.
     fn scroll(&mut self, v: i32, h: i32) -> Result<()> {
-        let turn = |kept: &mut i32, by: i32| {
-            // Turning back starts at once.
-            *kept = if (*kept < 0) == (by < 0) {
-                *kept + by
-            } else {
-                by
-            };
-            let notches = *kept / NOTCH;
-            *kept -= notches * NOTCH;
-            notches
-        };
         let (up, right) = (turn(&mut self.wheel.0, v), turn(&mut self.wheel.1, h));
         for (notches, plus, minus) in [(up, 4, 5), (right, 7, 6)] {
             let button = if notches > 0 { plus } else { minus };
@@ -326,7 +498,7 @@ impl Link {
 
     fn type_all(&mut self, layout: &Layout, events: &[Event]) -> Result<()> {
         let mut rest = events;
-        while !rest.is_empty() {
+        while !rest.is_empty() && !self.leaving.load(Ordering::Acquire) {
             // As many events as there are spare keys for them.
             let mut missing: Vec<Keysym> = Vec::new();
             let count = rest
@@ -421,6 +593,7 @@ impl Link {
             self.spares[i].key = Some(key);
         }
         order.sort_by_key(|&i| self.spares[i].code);
+        self.write_note()?;
         self.put(&order)?;
         self.sync()?;
         std::thread::sleep(TAKE_IN);
@@ -460,6 +633,7 @@ impl Link {
             }
         }
         self.put(&ours)?;
+        self.write_note()?;
         self.sync()
     }
 

@@ -5,10 +5,11 @@
 #
 # It takes the .deb where apt is, the .rpm where dnf or zypper is, and otherwise the .tar.gz, which
 # goes below ~/.local and needs no root. Every download is checked against the SHA-512 of the
-# release. Options, after "sh -s --" when piped:
+# release. A copy that is there already is updated the way it was installed. Options, after "sh -s --"
+# when piped:
 #
 #   --user            install below ~/.local, also where apt, dnf or zypper is
-#   --version X.Y.Z   install this version instead of the latest one
+#   --version X.Y.Z   install this version instead of the latest one, also over a newer one
 #   --uninstall       remove Farscreen; settings stay in ~/.config/Farscreen
 #   --dry-run         download and check, then only show what would be run
 
@@ -28,11 +29,25 @@ usage() {
   say 'Usage: install.sh [--user] [--version X.Y.Z] [--uninstall] [--dry-run]'
 }
 
+# wget follows a redirect to http without a word (--https-only is only for whole sites), so this
+# follows them itself.
+fetch_with_wget() { # url file
+  at=$1
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    case $at in https://*) ;; *) return 1 ;; esac
+    if LC_ALL=C wget -nv -S --max-redirect=0 --tries=3 -O "$2" "$at" 2>"$WORK/answer"; then
+      return 0
+    fi
+    at=$(sed -n 's/^[[:space:]][[:space:]]*[Ll]ocation:[[:space:]]*//p' "$WORK/answer" | tail -n 1 | tr -d '\r')
+  done
+  return 1
+}
+
 fetch() { # url file
   if has curl; then
     curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$2" "$1"
   elif has wget; then
-    wget -q --https-only -O "$2" "$1"
+    fetch_with_wget "$1" "$2"
   else
     fail 'curl or wget is needed.'
   fi
@@ -55,10 +70,34 @@ as_root() {
   fi
 }
 
+deb_is_here() {
+  # The state "installed" only: a removed package can still be known to dpkg.
+  has dpkg-query && dpkg-query -W -f '${db:Status-Status}' farscreen 2>/dev/null | grep -qx installed
+}
+rpm_is_here() {
+  # Where rpm is only a tool, as on Debian, asking it would make a database in the home folder.
+  if has dnf || has zypper; then has rpm && rpm -q farscreen >/dev/null 2>&1; else return 1; fi
+}
+
+# What --user and the .tar.gz leave below ~/.local.
+own_copy() { printf '%s' "${XDG_DATA_HOME:-$HOME/.local/share}/farscreen/uninstall.sh"; }
+
+# Whether some copy runs, whoever started it.
+is_running() {
+  for file in /proc/[0-9]*/comm; do
+    { read -r name <"$file"; } 2>/dev/null || continue
+    [ "$name" != farscreen ] || return 0
+  done
+  return 1
+}
+
 # deb, rpm or tar: what this system installs.
 kind() {
   # On an image-based system (Silverblue, Bazzite) packages do not go in this way.
   if [ "$USER_ONLY" = 1 ] || [ -e /run/ostree-booted ]; then
+    echo tar
+  # A package beside this copy would change nothing: the menu and the PATH find ~/.local first.
+  elif [ -f "$(own_copy)" ] && ! deb_is_here && ! rpm_is_here; then
     echo tar
   elif has apt-get && has dpkg; then
     echo deb
@@ -80,15 +119,14 @@ expected_hash() {
 
 uninstall() {
   removed=0
-  # The state "installed" only: a removed package can still be known to dpkg.
-  if has dpkg-query && dpkg-query -W -f '${db:Status-Status}' farscreen 2>/dev/null | grep -qx installed; then
+  if deb_is_here; then
     as_root apt-get remove -y farscreen
     removed=1
-  elif has rpm && rpm -q farscreen >/dev/null 2>&1; then
+  elif rpm_is_here; then
     if has dnf; then as_root dnf remove -y farscreen; else as_root zypper --non-interactive remove farscreen; fi
     removed=1
   fi
-  own=${XDG_DATA_HOME:-$HOME/.local/share}/farscreen/uninstall.sh
+  own=$(own_copy)
   if [ -f "$own" ]; then
     run sh "$own"
     removed=1
@@ -147,14 +185,16 @@ install() {
       chmod 644 "$WORK/$file"
       # A broken source of another program must not stop this.
       as_root apt-get update || say 'apt could not refresh all its lists; going on.'
-      as_root apt-get install -y "$WORK/$file"
+      # Whoever names a version may want an older one; apt and zypper then need a word more.
+      as_root apt-get install -y ${VERSION:+--allow-downgrades} "$WORK/$file"
       ;;
     rpm)
-      # The package has no signature; its checksum was compared above.
+      # The package has no signature; its checksum was compared above. This must hold for that file
+      # only: --nogpgcheck would also take unsigned dependencies from the network.
       if has dnf; then
-        as_root dnf install -y --nogpgcheck "$WORK/$file"
+        as_root dnf install -y --setopt=localpkg_gpgcheck=0 "$WORK/$file"
       else
-        as_root zypper --non-interactive install --allow-unsigned-rpm "$WORK/$file"
+        as_root zypper --non-interactive install --allow-unsigned-rpm ${VERSION:+--oldpackage} "$WORK/$file"
       fi
       ;;
     tar)
@@ -169,6 +209,14 @@ install() {
     say 'Nothing was installed (--dry-run).'
   elif [ "$how" != tar ]; then
     say "Farscreen $found is installed. Start it from the list of programs, or with: farscreen"
+    if is_running; then
+      say 'Farscreen is running, and stays the old version until you quit it (in the menu of its icon) and start it again.'
+    fi
+    own=$(own_copy)
+    if [ -f "$own" ]; then
+      say 'There is a second copy below ~/.local, and it is the one that your menu starts. To remove it:'
+      say "  sh \"$own\""
+    fi
   fi
 }
 

@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn on_a_network_of_this_computer_its_prefix_says_which_addresses_are_hosts() {
-        // The itgym Wi-Fi: 172.16.8.0/21.
+        // A Wi-Fi with more than one /24: 172.16.8.0/21.
         let own = [lan_address([172, 16, 12, 40], 21)];
         for ok in [[172, 16, 9, 255], [172, 16, 10, 0], [172, 16, 8, 1]] {
             assert!(may_probe(ok.into(), &own), "{ok:?}");

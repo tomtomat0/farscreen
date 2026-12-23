@@ -370,6 +370,15 @@ impl Connection {
         for old in before.sinks.iter().filter(|sink| sink.name == SILENT) {
             self.unload(old)?;
         }
+        // PulseAudio answers first and removes it then. Until it has, the new one would get another
+        // name.
+        let limit = Instant::now() + LIMIT;
+        while self.outputs()?.sink(SILENT).is_some() {
+            if Instant::now() >= limit {
+                return Err(SystemError::new(WHAT, "the old one stays"));
+            }
+            self.turn(WHAT, Some(Instant::now() + Duration::from_millis(5)))?;
+        }
         let about = format!(
             "sink_name={SILENT} format=float32le rate=48000 channels=2 \
              sink_properties=\"device.description='Farscreen-(silent)' {INSTEAD_OF}='{sink}'\""

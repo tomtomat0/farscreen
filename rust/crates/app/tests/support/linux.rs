@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use farscreen_core::testing::TempFolder;
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    MapState,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt, EventMask,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MapState,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -95,6 +96,16 @@ impl Desktop {
         self.folder.path().join(format!("{instance}.sock")).exists()
     }
 
+    /// Listens for the ends of program starts, which end the busy pointer.
+    pub fn starts(&self) -> Starts {
+        let (x, screen) = RustConnection::connect(Some(&self.display)).unwrap();
+        let root = x.setup().roots[screen].root;
+        let change = ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        let asked = x.change_window_attributes(root, &change).unwrap();
+        asked.check().unwrap();
+        Starts(x)
+    }
+
     fn system_bus(&self) -> String {
         format!("unix:path={}", self.socket().display())
     }
@@ -145,6 +156,24 @@ impl Desktop {
             let sent = x.xtest_fake_input(kind, key, 0, root, 0, 0, 0).unwrap();
             sent.check().unwrap();
         }
+    }
+}
+
+pub struct Starts(RustConnection);
+
+impl Starts {
+    /// What was said since the last look, in pieces of 20 bytes.
+    pub fn text(&self) -> String {
+        let events = std::iter::from_fn(|| self.0.poll_for_event().unwrap());
+        let mut text = Vec::new();
+        for event in events {
+            if let Event::ClientMessage(message) = event
+                && message.format == 8
+            {
+                text.extend(message.data.as_data8());
+            }
+        }
+        String::from_utf8_lossy(&text).replace('\0', "")
     }
 }
 
@@ -303,7 +332,7 @@ impl Login {
 }
 
 /// Fails after ten seconds.
-pub fn wait_until(what: &str, ok: impl Fn() -> bool) {
+pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
     while !ok() {
         assert!(Instant::now() < end, "{what} is not there");

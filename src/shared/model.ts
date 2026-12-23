@@ -388,6 +388,8 @@ export interface ServerInfo {
   localKey: string
   /** True when the firewall appears to block other devices from reaching us. */
   firewallBlocked: boolean
+  /** Linux: a firewall that is switched on and does not tell Farscreen what it lets in. */
+  firewallUnread?: 'ufw' | 'firewalld'
 }
 
 export interface VirtualDisplayInfo {
@@ -470,6 +472,8 @@ export interface UpdateInfo {
   /** Last time a check finished. */
   checkedAt?: number
   error?: string
+  /** Linux: another version was installed over this one and takes over after a restart. */
+  restart?: boolean
 }
 
 // ---------------------------------------------------------------------------------------------

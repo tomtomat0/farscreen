@@ -99,7 +99,16 @@ pub fn tray_menu(state: &TrayState) -> Vec<MenuItem> {
         json!({ "type": "media.browse" }),
     ));
     items.push(MenuItem::Separator);
-    if let Some(update) = state.update.as_ref().filter(|u| u.status == "ready") {
+    #[cfg(target_os = "linux")]
+    let restart = state.update.as_ref().is_some_and(|u| u.restart);
+    #[cfg(windows)]
+    let restart = false;
+    if restart {
+        items.push(command(
+            "Restart to use the new version".into(),
+            json!({ "type": "app.installUpdate" }),
+        ));
+    } else if let Some(update) = state.update.as_ref().filter(|u| u.status == "ready") {
         items.push(update_item(update.version.as_deref()));
     }
     items.push(command(
@@ -199,7 +208,7 @@ mod tests {
         let mut busy = sample(&["a", "b"]);
         busy.update = Some(TrayUpdate {
             status: "ready".into(),
-            version: None,
+            ..TrayUpdate::default()
         });
         assert_eq!(
             commands(&tray_menu(&busy)),
@@ -217,6 +226,21 @@ mod tests {
                 "app.quit"
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_installed_update_restarts() {
+        let mut state = sample(&[]);
+        state.update = Some(TrayUpdate {
+            status: "ready".into(),
+            version: Some("1.2.3".into()),
+            restart: true,
+        });
+        let menu = tray_menu(&state);
+        let commands = commands(&menu);
+        assert!(commands.contains(&"app.installUpdate"));
+        assert!(commands.iter().all(|c| *c != "app.openExternal"));
     }
 
     #[cfg(target_os = "linux")]

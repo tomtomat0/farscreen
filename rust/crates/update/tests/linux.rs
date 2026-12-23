@@ -7,7 +7,7 @@ mod support;
 
 use farscreen_core::testing::{TempFolder, fake_deps};
 use farscreen_model::{Command, CommandOrigin, UpdateStatus};
-use farscreen_update::{CHECK_INTERVAL, FIRST_CHECK, UpdateDeps, Updater};
+use farscreen_update::{CHECK_INTERVAL, FIRST_CHECK, OwnProgram, UpdateDeps, Updater};
 use std::cell::RefCell;
 use std::future::ready;
 use std::rc::Rc;
@@ -39,6 +39,8 @@ async fn check_now_tells_of_the_newest_version_for_linux_and_install_opens_its_p
                 Box::pin(ready(Ok(())))
             })
         },
+        program: Rc::new(OwnProgram),
+        quit: Rc::new(|| {}),
         first_check: FIRST_CHECK,
         interval: CHECK_INTERVAL,
     });

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +28,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
-use super::pipewire::{Copier, Stream, Taken, check_installed};
+use super::pipewire::{Copier, Stream, Taken, check_installed, lost};
 use super::{Board, Grabber};
 use crate::capture::next_id;
 use crate::clock::Timestamp;
@@ -61,6 +61,10 @@ const UNASKED: Duration = Duration::from_secs(4);
 /// belongs to GNOME 46 crashes when a dialog is withdrawn, and takes a moment to come back.
 const RETRIES: u32 = 4;
 const RETRY: Duration = Duration::from_millis(500);
+
+/// Without PipeWire the desktop closes the session, or the stream ends. So long the connection may take
+/// to show that this was the reason, and not the user.
+const TELL_APART: Duration = Duration::from_millis(250);
 
 /// GNOME makes the extra screen as large as its first reader wants it.
 const EXTRA_SCREEN: Size = Size::new(1920, 1080);
@@ -276,6 +280,15 @@ impl Drop for Portal {
 /// The body of the thread. An error is what the board tells about the end. The dialog may only open
 /// when the user `wished` for this.
 async fn serve(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
+    match share(cast, choice, wished).await {
+        // Nobody was asked, so this was not an answer. After the end of PipeWire, it and the desktop
+        // may need another moment.
+        Err(VideoError::System { detail, .. }) if !wished => Err(VideoError::Interrupted(detail)),
+        end => end,
+    }
+}
+
+async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
     if !wished {
         if stopped(choice).load(Ordering::Acquire) {
             return Err(VideoError::SourceGone);
@@ -308,15 +321,18 @@ async fn serve(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
     };
     let shared = async {
         let (node, remote) = answer.map_err(|err| refused(err, choice))?;
+        let line = remote.try_clone().map_err(failed)?;
+        let mut lost = pin!(lost(line));
         let stream = tokio::select! {
             biased;
             () = cast.stopped() => return Ok(()),
+            () = &mut lost => return Err(interrupted()),
             stream = open(remote, node, choice, Arc::clone(&cast.wake)) => stream?,
         };
         cast.board.asking.store(false, Ordering::Release);
         cast.board.listeners.wake();
         tracing::info!(?choice, node, "the desktop shares the screen");
-        show(cast, &stream, &mut talk.closed).await
+        show(cast, &stream, &mut talk.closed, lost).await
     };
     let end = shared.await;
     talk.close().await;
@@ -366,7 +382,12 @@ async fn open(remote: OwnedFd, node: u32, choice: Choice, wake: Arc<Notify>) -> 
 }
 
 /// Puts pictures on the board until the session ends or nobody wants it any more.
-async fn show(cast: &Arc<Cast>, stream: &Stream, closed: &mut Closed) -> Result<()> {
+async fn show(
+    cast: &Arc<Cast>,
+    stream: &Stream,
+    closed: &mut Closed,
+    mut lost: Pin<&mut impl Future<Output = ()>>,
+) -> Result<()> {
     let copier = Copier::new();
     let mut due = Timestamp::now();
     let mut waiting = None;
@@ -403,19 +424,18 @@ async fn show(cast: &Arc<Cast>, stream: &Stream, closed: &mut Closed) -> Result<
         }
         if let Some(why) = stream.end() {
             // A closed window ends its stream, and the desktop need not say anything else.
-            return Err(match size {
-                Some(_) => {
-                    tracing::debug!(why, "no more pictures");
-                    VideoError::SourceGone
-                }
-                None => failed(why),
-            });
+            if size.is_none() {
+                return Err(failed(why));
+            }
+            tracing::debug!(why, "no more pictures");
+            return Err(why_gone(lost).await);
         }
         let next = (due > now).then(|| due.since(now));
         let next = rest.into_iter().chain(next).min();
         tokio::select! {
             biased;
-            () = &mut *closed => return Err(VideoError::SourceGone),
+            () = &mut lost => return Err(interrupted()),
+            () = &mut *closed => return Err(why_gone(lost).await),
             () = cast.wake.notified() => {
                 // A new rate counts from the last picture on.
                 let step = *cast.board.step.lock();
@@ -424,6 +444,18 @@ async fn show(cast: &Arc<Cast>, stream: &Stream, closed: &mut Closed) -> Result<
             () = tokio::time::sleep(next.unwrap_or_default()), if next.is_some() => {}
         }
     }
+}
+
+/// The desktop has ended the share: because the user wanted it, or because PipeWire is gone.
+async fn why_gone(lost: Pin<&mut impl Future<Output = ()>>) -> VideoError {
+    match tokio::time::timeout(TELL_APART, lost).await {
+        Ok(()) => interrupted(),
+        Err(_) => VideoError::SourceGone,
+    }
+}
+
+fn interrupted() -> VideoError {
+    VideoError::Interrupted("PipeWire has closed it".into())
 }
 
 type Closed = Pin<Box<dyn Future<Output = ()>>>;

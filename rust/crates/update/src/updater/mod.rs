@@ -7,7 +7,8 @@
 //! "Restart to update"; app calls [`Updater::finish_quit`] after its orderly shutdown.
 //!
 //! Linux downloads nothing. There [`UpdateStatus::Ready`] means that `version` is available, and
-//! `app.installUpdate` opens its release page.
+//! `app.installUpdate` opens its release page. Once somebody has installed it, `restart` is set and
+//! `app.installUpdate` ends this copy and starts the new one.
 
 use crate::CHECK_FAILED;
 use crate::error::UpdateError;
@@ -16,6 +17,8 @@ use crate::github::Downloaded;
 use crate::github::{GitHub, Release};
 #[cfg(windows)]
 use crate::install::Launcher;
+#[cfg(target_os = "linux")]
+use crate::program::Program;
 use farscreen_core::{BaseDeps, Lease, Result, Task, spawn_scoped};
 use farscreen_model::{CommandType, NoticeLevel, SettingsKey, UpdateInfo, UpdateStatus};
 use semver::Version;
@@ -63,8 +66,10 @@ pub struct UpdateDeps {
     /// Opens the release page for `app.installUpdate`.
     #[cfg(target_os = "linux")]
     pub open_page: OpenPage,
+    /// [`crate::OwnProgram`] in the program.
+    #[cfg(target_os = "linux")]
+    pub program: Rc<dyn Program>,
     /// Asks app to quit, as `app.quit` does; app then calls [`Updater::finish_quit`].
-    #[cfg(windows)]
     pub quit: Rc<dyn Fn()>,
     /// [`FIRST_CHECK`].
     pub first_check: Duration,
@@ -110,10 +115,14 @@ pub struct Updater {
     backend: Option<Rc<dyn Backend>>,
     #[cfg(windows)]
     launcher: Rc<dyn Launcher>,
-    #[cfg(windows)]
     quit: Rc<dyn Fn()>,
     #[cfg(target_os = "linux")]
     open_page: OpenPage,
+    #[cfg(target_os = "linux")]
+    program: Rc<dyn Program>,
+    /// Looks at the program file while a window shows what it finds.
+    #[cfg(target_os = "linux")]
+    watch: RefCell<Option<Lease>>,
     state: RefCell<Inner>,
     /// The running check and download; dropping the updater ends them.
     work: RefCell<Option<Lease>>,
@@ -126,14 +135,16 @@ struct Inner {
     info: UpdateInfo,
     /// A manual check is running: its outcome is told to the user.
     manual: bool,
-    /// Open Farscreen again after installing.
-    #[cfg(windows)]
+    /// Open Farscreen again after installing, or on Linux after somebody else has installed.
     relaunch: bool,
     #[cfg(windows)]
     ready: Option<Downloaded>,
     /// Of the version that was found.
     #[cfg(target_os = "linux")]
     page: Option<String>,
+    /// Where the new program is, once the file of this one was replaced.
+    #[cfg(target_os = "linux")]
+    replaced: Option<PathBuf>,
 }
 
 impl Updater {
@@ -166,19 +177,23 @@ impl Updater {
             backend,
             #[cfg(windows)]
             launcher: deps.launcher,
-            #[cfg(windows)]
             quit: deps.quit,
             #[cfg(target_os = "linux")]
             open_page: deps.open_page,
+            #[cfg(target_os = "linux")]
+            program: deps.program,
+            #[cfg(target_os = "linux")]
+            watch: RefCell::default(),
             state: RefCell::new(Inner {
                 info: info(status),
                 manual: false,
-                #[cfg(windows)]
                 relaunch: false,
                 #[cfg(windows)]
                 ready: None,
                 #[cfg(target_os = "linux")]
                 page: None,
+                #[cfg(target_os = "linux")]
+                replaced: None,
             }),
             work: RefCell::default(),
             schedule: RefCell::default(),
@@ -194,7 +209,14 @@ impl Updater {
 
     /// The current state, as the panel and the tray show it.
     pub fn info(&self) -> UpdateInfo {
-        self.state.borrow().info.clone()
+        let state = self.state.borrow();
+        #[cfg(windows)]
+        return state.info.clone();
+        #[cfg(target_os = "linux")]
+        UpdateInfo {
+            restart: state.replaced.is_some().then_some(true),
+            ..state.info.clone()
+        }
     }
 
     /// Checks now and downloads what it finds. A manual check also tells the user "no update" and
@@ -216,6 +238,8 @@ impl Updater {
         self.closed.set(true);
         drop(self.schedule.borrow_mut().take());
         drop(self.work.borrow_mut().take());
+        #[cfg(target_os = "linux")]
+        drop(self.watch.borrow_mut().take());
     }
 
     fn register(&self) {
@@ -401,6 +425,7 @@ fn info(status: UpdateStatus) -> UpdateInfo {
         percent: None,
         checked_at: None,
         error: None,
+        restart: None,
     }
 }
 

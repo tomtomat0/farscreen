@@ -221,7 +221,7 @@ async fn the_firewall_is_read_once_a_minute_and_judged_for_each_port() {
     *e.firewall.rules.borrow_mut() = Rules {
         // One zone in use, without any open port.
         firewalld: Some(vec![Default::default()]),
-        ufw: None,
+        ..Rules::default()
     };
     assert!(p.check_inbound_reachable(4747).await, "cached");
     tokio::time::advance(Duration::from_secs(61)).await;
@@ -231,6 +231,15 @@ async fn the_firewall_is_read_once_a_minute_and_judged_for_each_port() {
     );
     assert!(!a && !b);
     assert_eq!(e.firewall.reads.get(), 2);
+
+    assert_eq!(p.unread_firewall(), None);
+    *e.firewall.rules.borrow_mut() = Rules {
+        unread: Some("ufw"),
+        ..Rules::default()
+    };
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(p.check_inbound_reachable(4747).await);
+    assert_eq!(p.unread_firewall(), Some("ufw"));
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
@@ -303,8 +312,8 @@ async fn the_commands_are_registered_and_remote_input_is_routed() {
     assert!(run(key(RemoteKey::Enter), CommandOrigin::Remote).await.ok);
     let types = [CommandType::VirtualDisplayDisable, CommandType::InputKey];
     assert!(bus.unhandled().iter().all(|t| !types.contains(t)));
-    e.platform.close();
-    e.platform.close();
+    drop(e.platform.close());
+    drop(e.platform.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -320,7 +329,7 @@ async fn input_the_desktop_does_not_take_is_reported_once() {
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].text, crate::input::BLOCKED);
     assert!(!notices[0].text.contains("Windows"));
-    input.close();
+    drop(input.close());
 }
 
 // ---- servers of our own -------------------------------------------------------------------------

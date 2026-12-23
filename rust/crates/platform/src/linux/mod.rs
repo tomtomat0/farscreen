@@ -5,6 +5,7 @@
 pub(crate) mod awake;
 pub(crate) mod bus;
 pub(crate) mod firewall;
+pub(crate) mod lock;
 pub(crate) mod login;
 pub(crate) mod open;
 pub(crate) mod picker;
@@ -44,7 +45,8 @@ pub(crate) fn real_seams(app: &AppInfo) -> Seams {
             PortalTiming::default(),
         ))
     } else {
-        Arc::new(X11Sink::new(None))
+        crate::input::linux::x11::tidy_later(None);
+        Arc::new(X11Sink::new(None, Bus::System))
     };
     Seams {
         launcher: Rc::new(open::XdgOpen::new("xdg-open", Bus::Session)),

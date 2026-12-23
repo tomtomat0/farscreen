@@ -50,7 +50,8 @@ pub(crate) fn element(factory: &str) -> Result<gst::Element> {
 fn package_of(factory: &str) -> &'static str {
     match factory {
         "x264enc" => "\"ugly\" plugins",
-        "openh264enc" | "nvh264enc" | "vah264enc" | "vah264lpenc" => "\"bad\" plugins",
+        "openh264enc" => "\"bad\" plugins or its plugin for OpenH264",
+        "nvh264enc" | "vah264enc" | "vah264lpenc" => "\"bad\" plugins",
         "vaapih264enc" => "VA-API plugins",
         _ => "\"base\" plugins",
     }

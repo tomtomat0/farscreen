@@ -161,6 +161,8 @@ impl Inner {
         match serde_json::from_str(json) {
             Ok(Message::State { id }) => {
                 let first = !page.ready.replace(true);
+                #[cfg(target_os = "linux")]
+                self.tell_title(&page);
                 page.send(&format!(
                     r#"{{"t":"answer","id":{id},"v":{}}}"#,
                     self.handler.snapshot()

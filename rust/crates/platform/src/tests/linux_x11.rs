@@ -1,9 +1,11 @@
 //! Remote input through XTEST, seen by a window of our own on an X server of our own.
 
+use super::portal::LockedSession;
 use super::*;
 use crate::input::linux::chars::char_key;
-use crate::input::linux::x11::X11Sink;
+use crate::input::linux::x11::{X11Sink, tidy_later};
 use crate::linux::awake::Inhibitors;
+use crate::linux::bus::Bus;
 use std::sync::Arc;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -17,6 +19,10 @@ struct Screen {
     display: String,
     x11: RustConnection,
     root: u32,
+}
+
+fn no_bus() -> Bus {
+    Bus::At("unix:path=/nonexistent/bus".into())
 }
 
 const WIDTH: u16 = 1280;
@@ -80,10 +86,40 @@ impl Screen {
     }
 
     fn input(&self) -> Rc<Input> {
-        let sink = X11Sink::new(Some(self.display.clone()));
+        self.input_with(no_bus()).0
+    }
+
+    fn input_with(&self, system: Bus) -> (Rc<Input>, farscreen_core::BaseDeps) {
+        let sink = X11Sink::new(Some(self.display.clone()), system);
         let (deps, _store, _clock) = fake_deps();
         let timing = quick(10_000, 10_000, 100.0);
-        Input::new(Arc::new(sink), timing, deps.notices.clone())
+        let input = Input::new(Arc::new(sink), timing, deps.notices.clone());
+        (input, deps)
+    }
+
+    /// What is left of a copy that was killed while it typed, with a button held. The connection is
+    /// cut without a word, as the system does it.
+    fn killed(&self) {
+        let sink = X11Sink::new(Some(self.display.clone()), no_bus());
+        let work = move || {
+            let steps = |action| steps(&action);
+            sink.send(&steps(Action::Text("Жä日".into())));
+            sink.send(&steps(Action::Button(
+                PointerButton::Left,
+                PointerAction::Down,
+            )));
+            // Without `rest`, which is where everything is undone.
+            drop(sink);
+        };
+        std::thread::spawn(work).join().unwrap();
+        // The server notices a little later.
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    /// Whether this button is down.
+    fn is_down(&self, button: KeyButMask) -> bool {
+        let at = self.x11.query_pointer(self.root).unwrap().reply().unwrap();
+        at.mask.contains(button)
     }
 
     fn mapping(&self) -> (usize, Vec<u32>) {
@@ -215,7 +251,29 @@ async fn the_pointer_moves_over_the_whole_screen_and_clicks_where_it_is() {
         })
         .collect();
     assert_eq!(buttons, [5, 5, 6, 4]);
-    input.close();
+
+    // A finger that also drifts sideways, less than a notch at a time in every direction.
+    for (sideways, down, expected) in [(10.0, 10.0, [7, 5]), (-10.0, -10.0, [6, 4])] {
+        for _ in 0..8 {
+            input.handle(&Command::InputScroll {
+                dx: sideways,
+                dy: down,
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut turned = [0, 0];
+        until_some(|| {
+            for seen in s.seen() {
+                if let Seen::Press(button, ..) = seen {
+                    let which = expected.iter().position(|b| *b == button);
+                    turned[which.expect("the other direction")] += 1;
+                }
+            }
+            turned == [2, 2]
+        })
+        .await;
+    }
+    drop(input.close());
 }
 
 async fn until_some(mut check: impl FnMut() -> bool) {
@@ -285,7 +343,7 @@ async fn text_comes_out_right_in_another_group_and_with_caps_lock() {
         "Caps Lock would turn letters around"
     );
     until("Caps Lock", || state() == 0x2002).await;
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
@@ -295,7 +353,103 @@ async fn more_strange_characters_than_spare_keys_still_come_out_in_order() {
     let input = s.input();
     type_text(&input, &text);
     s.typed(&text).await;
-    input.close();
+    drop(input.close());
+}
+
+/// The program ends while a phone's long text is being typed: the rest of it is dropped, and the
+/// task of `close` is done only when the keyboard is as before.
+#[tokio::test(flavor = "local")]
+async fn the_end_breaks_typing_off_and_waits_for_the_keyboard() {
+    let s = Screen::start();
+    let before = s.mapping();
+    let input = s.input();
+    let text: String = (0x4e00..0x4e00 + 400).filter_map(char::from_u32).collect();
+    type_text(&input, &text);
+    type_text(&input, &text);
+    until("borrowed keys", || s.mapping() != before).await;
+    let started = std::time::Instant::now();
+    input.close().await;
+    assert!(started.elapsed() < Duration::from_millis(440));
+    assert_eq!(s.mapping(), before);
+}
+
+/// What a copy that was killed leaves behind: characters on keys, and a button that is down. The
+/// X server keeps both.
+#[tokio::test(flavor = "local")]
+async fn the_next_start_undoes_what_a_killed_copy_left() {
+    let s = Screen::start();
+    let before = s.mapping();
+    s.killed();
+    assert_ne!(s.mapping(), before);
+    assert!(s.is_down(KeyButMask::BUTTON1));
+    tidy_later(Some(s.display.clone()));
+    let tidy = || s.mapping() == before && !s.is_down(KeyButMask::BUTTON1);
+    until("everything as before", tidy).await;
+
+    // The same without the look at the start, by the next input.
+    s.killed();
+    let input = s.input();
+    let text: String = (0x4e00..0x4e00 + 30).filter_map(char::from_u32).collect();
+    s.seen();
+    type_text(&input, &text);
+    s.typed(&text).await;
+    assert!(!s.is_down(KeyButMask::BUTTON1));
+    input.close().await;
+    assert_eq!(s.mapping(), before);
+}
+
+/// A second copy, such as a development one, must not take the keys of the first away.
+#[tokio::test(flavor = "local")]
+async fn a_copy_that_runs_keeps_its_keys_and_buttons() {
+    let s = Screen::start();
+    let input = s.input();
+    type_text(&input, "Ж");
+    s.typed("Ж").await;
+    input.handle(&Command::InputPointerButton {
+        button: PointerButton::Left,
+        action: PointerAction::Down,
+    });
+    until("the button", || s.is_down(KeyButMask::BUTTON1)).await;
+    let borrowed = s.mapping();
+    tidy_later(Some(s.display.clone()));
+    let other = s.input();
+    other.handle(&Command::InputPointerMove { dx: 5.0, dy: 0.0 });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(s.mapping(), borrowed);
+    assert!(s.is_down(KeyButMask::BUTTON1));
+    other.close().await;
+    input.close().await;
+    assert!(!s.is_down(KeyButMask::BUTTON1));
+}
+
+/// Lockers are ordinary programs on X11, and would take a password that comes from the remote.
+#[tokio::test(flavor = "local")]
+async fn a_locked_screen_takes_no_input() {
+    let s = Screen::start();
+    let logind = LockedSession::start().await;
+    let (input, deps) = s.input_with(logind.bus());
+    let left = |action| Command::InputPointerButton {
+        button: PointerButton::Left,
+        action,
+    };
+    input.handle(&left(PointerAction::Down));
+    until("the button", || s.is_down(KeyButMask::BUTTON1)).await;
+    logind.lock(true);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    s.seen();
+    type_text(&input, "secret");
+    until("the notice", || deps.notices.list().len() == 1).await;
+    let text = &deps.notices.list()[0].text;
+    assert!(text.contains("locked"), "{text}");
+    // Letting go is always possible.
+    input.handle(&left(PointerAction::Up));
+    until("no button", || !s.is_down(KeyButMask::BUTTON1)).await;
+    assert_eq!(s.seen(), [Seen::Release(1)]);
+    logind.lock(false);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    type_text(&input, "open");
+    s.typed("open").await;
+    input.close().await;
 }
 
 #[tokio::test(flavor = "local")]
@@ -327,29 +481,28 @@ async fn chords_hold_their_modifiers_and_media_keys_exist() {
             Seen::Key(0xff1b, 0),
         ]
     );
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
 async fn without_an_x_server_input_is_reported() {
-    let sink = X11Sink::new(Some(":4999".into()));
+    let sink = X11Sink::new(Some(":4999".into()), no_bus());
     let (deps, _store, _clock) = fake_deps();
     let timing = quick(10_000, 10_000, 100.0);
     let input = Input::new(Arc::new(sink), timing, deps.notices.clone());
     input.handle(&key(RemoteKey::Enter));
     until("the notice", || deps.notices.list().len() == 1).await;
     assert!(!deps.notices.list()[0].text.contains("Windows"));
-    input.close();
+    drop(input.close());
 }
 
 #[tokio::test(flavor = "local")]
 async fn the_x_servers_screen_saver_waits_while_the_screen_must_stay_on() {
     use x11rb::protocol::screensaver::ConnectionExt as _;
     let s = Screen::start();
-    let nowhere = || crate::linux::bus::Bus::At("unix:path=/nonexistent/bus".into());
     let power = Inhibitors {
-        session: nowhere(),
-        system: nowhere(),
+        session: no_bus(),
+        system: no_bus(),
         x11: Some(Some(s.display.clone())),
     };
     // One second until it starts.

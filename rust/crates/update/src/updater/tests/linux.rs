@@ -25,6 +25,24 @@ impl Pages {
     }
 }
 
+/// A program file that somebody replaces.
+#[derive(Default)]
+pub(super) struct FakeProgram {
+    newer: RefCell<Option<PathBuf>>,
+    started: RefCell<Vec<PathBuf>>,
+}
+
+impl crate::Program for FakeProgram {
+    fn replaced(&self) -> Option<PathBuf> {
+        self.newer.borrow().clone()
+    }
+
+    fn start(&self, file: &std::path::Path) -> std::io::Result<()> {
+        self.started.borrow_mut().push(file.to_owned());
+        Ok(())
+    }
+}
+
 const PAGE: &str = "https://github.com/tomtomat0/farscreen/releases/tag/v0.1.0-alpha.2";
 
 #[tokio::test(flavor = "local", start_paused = true)]
@@ -89,4 +107,41 @@ async fn later_checks_go_on_behind_a_found_version() {
     assert_eq!(s.status(), UpdateStatus::Idle);
     s.command(Command::AppInstallUpdate).await;
     assert!(s.pages.opened.borrow().is_empty());
+}
+
+/// apt or the user replaces the file of the running copy, which then still said "install it".
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn once_the_program_file_was_replaced_install_starts_the_new_one() {
+    let s = Setup::standard();
+    s.backend.next.set(Next::Update);
+    s.updater.check(false).await;
+    s.updater.watch_program(true);
+    wait(10).await;
+    assert_eq!(s.updater.info().restart, None);
+    assert!(!s.updater.finish_quit());
+
+    let file = PathBuf::from("/usr/bin/farscreen");
+    *s.program.newer.borrow_mut() = Some(file.clone());
+    wait(4).await;
+    let shown = s.base.state.snapshot().update.clone().unwrap();
+    assert_eq!(shown.restart, Some(true));
+    assert!(!s.updater.finish_quit(), "an ordinary quit starts nothing");
+    s.command(Command::AppInstallUpdate).await;
+    assert!(s.pages.opened.borrow().is_empty(), "nothing to download");
+    assert_eq!(s.quits.get(), 1);
+    s.updater.close();
+    assert!(s.updater.finish_quit());
+    assert_eq!(*s.program.started.borrow(), [file]);
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn nobody_looks_at_the_program_file_while_no_window_shows_it() {
+    let s = Setup::standard();
+    s.updater.watch_program(true);
+    s.updater.watch_program(false);
+    *s.program.newer.borrow_mut() = Some("/usr/bin/farscreen".into());
+    wait(3600).await;
+    assert_eq!(s.updater.info().restart, None);
+    s.updater.watch_program(false);
+    assert_eq!(s.updater.info().restart, Some(true));
 }

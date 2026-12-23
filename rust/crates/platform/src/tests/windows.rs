@@ -914,8 +914,8 @@ async fn the_service_registers_its_commands_provides_its_state_slice_and_routes_
         farscreen_model::CommandType::InputKey,
     ];
     assert!(bus.unhandled().iter().all(|t| !types.contains(t)));
-    e.platform.close();
-    e.platform.close();
+    drop(e.platform.close());
+    drop(e.platform.close());
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
@@ -997,7 +997,7 @@ async fn input_windows_refuses_is_reported_once() {
     let notices = deps.notices.list();
     assert_eq!(notices.len(), 1);
     assert!(notices[0].text.contains("administrator"));
-    input.close();
+    drop(input.close());
 }
 
 /// The service for tests that both systems share.

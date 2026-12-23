@@ -470,6 +470,9 @@ pub struct ServerInfo {
     pub local_key: String,
     /// The firewall appears to block other devices from reaching us.
     pub firewall_blocked: bool,
+    /// Linux: the name of a firewall that is switched on and does not tell us what it lets in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firewall_unread: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,4 +627,7 @@ pub struct UpdateInfo {
     pub checked_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Linux: another version was installed over this one and takes over after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<bool>,
 }

@@ -108,7 +108,7 @@ pub struct Parts {
     pub sources: Rc<dyn SourcesService>,
     pub platform: Rc<dyn PlatformService>,
     /// Ends the input thread, power requests and helper programs.
-    pub close_platform: Rc<dyn Fn()>,
+    pub close_platform: Rc<dyn Fn() -> Task<()>>,
     pub assets: Rc<dyn farscreen_server::Assets>,
     pub drivers: Box<dyn FnOnce(&DriverInputs) -> Drivers>,
     pub decode_probe: DecodeProbe,
@@ -158,7 +158,7 @@ pub struct App {
     pub engine: Rc<dyn EngineClient>,
     sources: Rc<dyn SourcesService>,
     platform: Rc<dyn PlatformService>,
-    close_platform: Rc<dyn Fn()>,
+    close_platform: Rc<dyn Fn() -> Task<()>>,
     panel_watch: Rc<WatchView>,
     drivers: Drivers,
     discovery: Rc<Discovery>,
@@ -171,6 +171,7 @@ pub struct App {
     to_core: mpsc::Sender<ToCore>,
     lock: RefCell<Option<LockFile>>,
     firewall_blocked: Cell<bool>,
+    firewall_unread: Cell<Option<&'static str>>,
     firewall_running: Cell<bool>,
     firewall_checked: Cell<Option<Instant>>,
     /// Commands are refused while the computer sleeps.
@@ -290,7 +291,8 @@ impl App {
                 let platform = platform.clone();
                 move |page: String| platform.open_url(&page)
             }),
-            #[cfg(windows)]
+            #[cfg(target_os = "linux")]
+            program: Rc::new(farscreen_update::OwnProgram),
             quit: Rc::new({
                 let to_core = to_core.clone();
                 move || {
@@ -326,6 +328,7 @@ impl App {
             to_core,
             lock: RefCell::new(lock),
             firewall_blocked: Cell::new(false),
+            firewall_unread: Cell::new(None),
             firewall_running: Cell::new(false),
             firewall_checked: Cell::new(None),
             standby: RefCell::default(),
@@ -628,7 +631,9 @@ impl App {
             let reachable = check.await;
             if let Some(app) = me.upgrade() {
                 app.firewall_running.set(false);
-                if app.firewall_blocked.replace(!reachable) == reachable {
+                let unread = app.platform.unread_firewall();
+                let news = app.firewall_unread.replace(unread) != unread;
+                if app.firewall_blocked.replace(!reachable) == reachable || news {
                     app.base.state.invalidate();
                 }
             }
@@ -644,6 +649,8 @@ impl App {
                 let port = app.http.port();
                 let blocked = app.firewall_blocked.get();
                 fill_server_info(&mut state.server, port, &addresses, blocked);
+                let unread = app.firewall_unread.get().filter(|_| port > 0);
+                state.server.firewall_unread = unread.map(Into::into);
             }
         });
         let me = self.me.clone();
@@ -829,7 +836,10 @@ impl App {
             AppEvent::PanelVisible(visible) => {
                 self.panel_watch.set_watching(visible);
                 #[cfg(target_os = "linux")]
-                self.news.notify_one();
+                {
+                    self.news.notify_one();
+                    self.updater.watch_program(visible);
+                }
                 let stale = self
                     .firewall_checked
                     .get()
@@ -862,7 +872,11 @@ impl App {
                 });
             }
             AppEvent::HotkeyRefused { id, reason } => self.hotkey_refused(id, reason),
-            AppEvent::SettingsOpened => self.look_at_tools(),
+            AppEvent::SettingsOpened => {
+                #[cfg(target_os = "linux")]
+                self.updater.watch_program(true);
+                self.look_at_tools();
+            }
         }
     }
 
@@ -1013,7 +1027,7 @@ impl App {
             }));
             let a = app.clone();
             steps.push(Step::new("platform", 500, async move {
-                (a.close_platform)();
+                (a.close_platform)().await;
                 Ok(())
             }));
             let a = app.clone();
@@ -1036,7 +1050,8 @@ impl App {
         cfg!(windows) && self.updater.info().status == UpdateStatus::Ready
     }
 
-    /// After the shutdown: starts the installer of a downloaded update. True when it did.
+    /// After the shutdown: starts the installer of a downloaded update, or on Linux the new program
+    /// after "Restart Farscreen". True when it did.
     pub fn finish_quit(&self) -> bool {
         self.updater.finish_quit()
     }

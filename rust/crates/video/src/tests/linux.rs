@@ -403,6 +403,40 @@ fn a_window_is_followed_until_it_is_closed() {
     assert!(matches!(again.err(), Some(VideoError::SourceGone)));
 }
 
+/// The thread that asks for a source also stops and pauses all pipelines.
+#[test]
+#[ignore = "needs an X server"]
+fn nobody_waits_for_a_server_that_another_program_has_for_itself() {
+    let window = TestWindow::open(100, 100, 400, 300);
+    let id = format!("window:{}", window.id);
+    let all = sources();
+    let screen = all.iter().find(|source| source.display.is_some()).unwrap();
+    assert_eq!(resolve(&screen.id), Some(screen.target));
+    assert_eq!(resolve(&id), Some(window.target()));
+
+    window.conn.grab_server().unwrap();
+    window.sync();
+    let since = Instant::now();
+    // It cannot tell that this one is not there.
+    for (id, target) in [
+        (screen.id.as_str(), Some(screen.target)),
+        (id.as_str(), Some(window.target())),
+        ("screen:0", None),
+    ] {
+        assert_eq!(resolve(id), target);
+    }
+    let took = since.elapsed();
+    window.conn.ungrab_server().unwrap();
+    window.sync();
+    assert!(took < Duration::from_millis(600), "{took:?}");
+
+    assert!(within(2000, || resolve("window:1").is_none()));
+    assert_eq!(resolve(&id), Some(window.target()));
+    window.conn.destroy_window(window.id).unwrap();
+    window.sync();
+    assert_eq!(resolve(&id), None);
+}
+
 #[test]
 #[ignore = "needs an X server"]
 fn a_still_window_costs_nothing_and_the_pointer_is_drawn() {

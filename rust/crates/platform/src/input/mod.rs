@@ -8,7 +8,7 @@ pub(crate) mod map;
 pub(crate) mod send;
 pub(crate) mod worker;
 
-use farscreen_core::{Lease, Notices, spawn_scoped};
+use farscreen_core::{Lease, Notices, Task, spawn_scoped};
 use farscreen_model::{Command, NoticeLevel};
 use map::{Action, PointerAccel, WheelAccumulator, discrete_action};
 use std::cell::{Cell, RefCell};
@@ -28,6 +28,10 @@ const BLOCKED_EVERY: Duration = Duration::from_secs(300);
 pub(crate) const BLOCKED: &str = "Windows ignored input from the remote for the window in front. Programs running as administrator do not accept remote input.";
 #[cfg(target_os = "linux")]
 pub(crate) const BLOCKED: &str = "This computer did not take input from the remote.";
+/// How long the end of the program waits for the input thread, which may have to put the keyboard
+/// back in order.
+#[cfg(target_os = "linux")]
+const THREAD_END: Duration = Duration::from_millis(450);
 /// Who delivers the steps, for the log.
 #[cfg(windows)]
 const SENDER: &str = "SendInput";
@@ -60,6 +64,9 @@ struct Running {
     mailbox: SyncSender<Msg>,
     /// Set when the sink is to be closed with the thread.
     off: Arc<AtomicBool>,
+    /// Closed when the thread has ended.
+    #[cfg(target_os = "linux")]
+    ended: tokio::sync::oneshot::Receiver<()>,
     _idle: Lease,
 }
 
@@ -138,13 +145,17 @@ impl Input {
     /// Ends the thread after letting go of held buttons, and closes the sink. The next input
     /// starts both again.
     pub fn stop(&self) {
-        self.end(true);
+        drop(self.end(true));
     }
 
-    fn end(&self, off: bool) {
+    /// Returns the thread that was told to end.
+    fn end(&self, off: bool) -> Option<Running> {
         let running = self.running.borrow_mut().take();
-        if let Some(running) = running {
+        if let Some(running) = &running {
             running.off.store(off, Ordering::Release);
+            if off {
+                self.sink.interrupt();
+            }
             // When the queue is full, dropping the sender ends the thread after it.
             let _ = running.mailbox.try_send(Msg::Stop);
         } else if off {
@@ -152,12 +163,26 @@ impl Input {
         }
         *self.accel.borrow_mut() = PointerAccel::default();
         *self.wheel.borrow_mut() = WheelAccumulator::default();
+        running
     }
 
-    /// For shutdown: stops and takes no more input.
-    pub fn close(&self) {
+    /// For shutdown: stops at once and takes no more input. The task waits until everything is as
+    /// it was, on X11 also the keyboard, which would otherwise stay changed after the program.
+    pub fn close(&self) -> Task<()> {
         self.closed.set(true);
-        self.stop();
+        let running = self.end(true);
+        #[cfg(target_os = "linux")]
+        if let Some(Running { mailbox, ended, .. }) = running {
+            drop(mailbox);
+            return Box::pin(async move {
+                if tokio::time::timeout(THREAD_END, ended).await.is_err() {
+                    tracing::warn!("the input thread did not end in time");
+                }
+            });
+        }
+        #[cfg(windows)]
+        drop(running);
+        Box::pin(std::future::ready(()))
     }
 
     /// Whether the input thread runs.
@@ -202,11 +227,17 @@ impl Input {
         let (mailbox, inbox) = sync_channel(QUEUE);
         let (sink, timing, blocked) = (self.sink.clone(), self.timing.thread, self.blocked.clone());
         let off = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let (ends, ended) = tokio::sync::oneshot::channel::<()>();
         let spawned = std::thread::Builder::new()
             .name("farscreen-input".into())
             .spawn({
                 let off = off.clone();
-                move || worker::run(inbox, sink, timing, blocked, &off)
+                move || {
+                    worker::run(inbox, sink, timing, blocked, &off);
+                    #[cfg(target_os = "linux")]
+                    drop(ends);
+                }
             });
         if let Err(e) = spawned {
             tracing::warn!("could not start the input thread: {e}");
@@ -225,7 +256,7 @@ impl Input {
                     };
                     if me.last.get() + idle <= Instant::now() {
                         tracing::debug!("input thread idle; ending it");
-                        me.end(false);
+                        drop(me.end(false));
                         return Ok(());
                     }
                 }
@@ -234,6 +265,8 @@ impl Input {
         *self.running.borrow_mut() = Some(Running {
             mailbox: mailbox.clone(),
             off,
+            #[cfg(target_os = "linux")]
+            ended,
             _idle: idle,
         });
         Some(mailbox)

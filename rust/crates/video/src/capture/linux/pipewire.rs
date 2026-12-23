@@ -4,7 +4,7 @@
 //! that stays on the graphics card may have a layout that only the card can read. Each one is
 //! copied: PipeWire has few buffers, and the desktop waits when they are held.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +14,8 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gstreamer_video::VideoFormat;
 use parking_lot::Mutex;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 
 use super::Picture;
@@ -173,6 +175,29 @@ impl Stream {
     /// The newest picture, if there is one that was not taken yet.
     pub fn take(&self) -> Option<gst::Sample> {
         self.sink.try_pull_sample(gst::ClockTime::ZERO)
+    }
+}
+
+/// Returns when PipeWire has ended or has closed this connection. `pipewiresrc` need not say so: the one
+/// of 1.0.5 goes on waiting for pictures. Needs a runtime of tokio.
+pub(super) async fn lost(remote: impl AsFd) {
+    let remote = remote.as_fd();
+    // SAFETY: the connection stays open while it is borrowed, and `watched` ends before that.
+    let watched = unsafe { AsyncFd::register_with_interest(remote, Interest::READABLE) };
+    let watched = match watched {
+        Ok(watched) => watched,
+        Err(err) => {
+            let err = std::io::Error::from(err);
+            tracing::warn!(%err, "the end of PipeWire will not be noticed");
+            return std::future::pending().await;
+        }
+    };
+    // Nothing is read here. That something came to read is news for the element only.
+    while let Ok(mut state) = watched.readable().await {
+        if state.ready().is_read_closed() {
+            return;
+        }
+        state.clear_ready();
     }
 }
 

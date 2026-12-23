@@ -54,19 +54,50 @@ pub(crate) fn root_in(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathB
         .or_else(|| Some(PathBuf::from(env("HOME")?).join(".cache")));
     // ffmpeg takes text, and reads a % in the names of segments as a place for their number.
     let usable = |p: &PathBuf| p.is_absolute() && p.to_str().is_some_and(|t| !t.contains('%'));
-    cache.filter(usable).map_or_else(
-        || std::env::temp_dir().join("farscreen-convert"),
-        |cache| cache.join("farscreen").join("convert"),
-    )
+    cache
+        .filter(usable)
+        .map_or_else(shared_root, |cache| cache.join("farscreen").join("convert"))
 }
 
-/// Makes a conversion folder, on Linux one that only its owner can look into.
-fn make_folder(dir: &Path) -> io::Result<()> {
+/// The place in `/tmp`. Everybody may write there, so it has a name of its own for every user, and
+/// [`is_private`] looks at it before each use.
+#[cfg(target_os = "linux")]
+fn shared_root() -> PathBuf {
+    let user = user().map(|user| user.to_string()).unwrap_or_default();
+    std::env::temp_dir().join(format!("farscreen-convert-{user}"))
+}
+
+/// The user this program runs as.
+#[cfg(target_os = "linux")]
+fn user() -> io::Result<u32> {
+    std::fs::metadata("/proc/self").map(|me| std::os::unix::fs::MetadataExt::uid(&me))
+}
+
+/// Whether this is a real folder of this user that nobody else can use. Somebody who can may put other
+/// files, or a link to elsewhere, in the place of what ffmpeg writes.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_private(folder: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let found = std::fs::symlink_metadata(folder)?;
+    Ok(found.is_dir() && found.uid() == user()? && found.mode() & 0o077 == 0)
+}
+
+/// Makes the folder of a conversion below `root`, on Linux for its owner only.
+fn make_folder(root: &Path, name: &str) -> io::Result<PathBuf> {
     let mut folder = std::fs::DirBuilder::new();
     folder.recursive(true);
     #[cfg(target_os = "linux")]
-    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-    folder.create(dir)
+    {
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.create(root)?;
+        if root == shared_root() && !is_private(root)? {
+            let text = format!("{} is not a folder of this user alone", root.display());
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
+        }
+    }
+    let dir = root.join(name);
+    folder.create(&dir)?;
+    Ok(dir)
 }
 
 /// The process id of a folder this code made, `<pid>-<random>`.
@@ -84,6 +115,10 @@ fn folder_pid(name: &str) -> Option<u32> {
 /// Removes folders that earlier runs left behind (crash, power loss). Folders of a process that
 /// still runs are kept: they may belong to a second Farscreen. Blocks on the file system.
 pub(crate) fn clean_stale_conversions(root: &Path, alive: &dyn Fn(u32) -> bool) -> usize {
+    #[cfg(target_os = "linux")]
+    if root == shared_root() && !is_private(root).unwrap_or(false) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
     };
@@ -204,8 +239,7 @@ impl HlsConversion {
     /// Makes the folder and starts ffmpeg.
     pub(crate) fn new(prefix: &str, options: HlsOptions) -> io::Result<Self> {
         let name = format!("{}-{}", std::process::id(), ids::random_id(9));
-        let dir = options.root.join(name);
-        make_folder(&dir)?;
+        let dir = make_folder(&options.root, &name)?;
         let http = options.http.clone();
         let inner = Rc::new(HlsInner {
             options,

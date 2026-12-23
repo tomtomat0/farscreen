@@ -27,30 +27,32 @@ named here. The rules in "Port rules" bind everybody who changes a crate that ha
 
 | Area | Linux |
 |---|---|
-| Screen capture, X11 | XCB through `x11rb`: RandR monitors and top-level windows, MIT-SHM images, XFixes pointer. Ids `screen:<hash of output and EDID>` and `window:<XID>` |
+| Screen capture, X11 | XCB through `x11rb`: RandR monitors and top-level windows, MIT-SHM images, XFixes pointer. Ids `screen:<hash of output and EDID>` and `window:<XID>`. `sources::resolve` waits 0.3 s for the server, which another program may hold for itself, and then answers from memory |
 | Screen capture, Wayland | xdg-desktop-portal ScreenCast (`ashpd`) and PipeWire (GStreamer's `pipewiresrc`). The desktop's own dialog picks, so there is no list of windows. See "Portal sources" |
 | Which one | Wayland when `XDG_SESSION_TYPE=wayland` or `WAYLAND_DISPLAY` is set, else X11. `FARSCREEN_CAPTURE=x11` or `portal` overrides |
 | H.264 | GStreamer. Order: `vah264enc`/`vah264lpenc`, `nvh264enc`, `vaapih264enc`, then `x264enc`, `openh264enc`. An encoder counts only after it has encoded a test picture. Bitrate changes and key frames on request while running |
 | AAC | GStreamer: `fdkaacenc`, `avenc_aac`, `voaacenc`, whichever is there; the encoder delay is taken off like on Windows |
 | JPEG | the crate `jpeg-encoder` |
-| Files played by us | ffmpeg only, through media's decoder (5.2, point 4). `codec::FileReader` answers `Unsupported` on Linux. The packages depend on ffmpeg |
-| Computer sound | PulseAudio's protocol (`libpulse-binding`), which PipeWire also speaks: the monitor of the default output, following changes of it |
+| Files played by us | ffmpeg only, through media's decoder (5.2, point 4). `codec::FileReader` reads only AIFF on Linux and answers `Unsupported` for everything else. The packages depend on ffmpeg. The setting "Convert files a device cannot play" does not switch this off, as nothing else decodes here |
+| Computer sound | PulseAudio's protocol (`libpulse-binding`), which PipeWire also speaks: the monitor of the default output, following changes of it. Dropping `SystemAudio` waits at most 400 ms for a server that hangs; its thread goes on unmuting, and the next one leaves the marker file alone until then |
+| Conversions | ffmpeg; order: nvenc, qsv, vaapi, amf, libx264, libopenh264, and one counts only after a test encode. The files are in `$XDG_CACHE_HOME/farscreen/convert` (else `~/.cache`), mode 0700, not in `/tmp`, which is often in memory |
+| Silence this computer | On PipeWire the mute switch of the output, as its monitor is taken before that. On PulseAudio, whose monitor follows the switch, an output of our own that leads nowhere (`farscreen_silent`) becomes the default. A marker file says which, so that the next start can undo it after a crash |
 | Clock | `CLOCK_MONOTONIC` for `Timestamp`, the same clock as `Instant` |
 | Tray | StatusNotifierItem over D-Bus (`ksni`). GNOME shows it only with an extension; without a tray host the panel opens as an ordinary window and closing it does not quit without saying so |
-| Windows and pages | GTK 3 and WebKitGTK 4.1. Loaded when the first window opens, ended some time after the last one is hidden |
-| Hotkeys | X11: `XGrabKey`. Wayland: the GlobalShortcuts portal where it exists |
-| Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once |
+| Windows and pages | GTK 3 and WebKitGTK 4.1. WebKitGTK is loaded when the first window opens, ended some time after the last one is hidden. Through GModule and not `dlopen`: that and GStreamer's loading of plugins would wait for each other for ever. Where it is missing, a GTK dialog names the package. Where the panel has a title bar, its page leaves out the pin and its own close button |
+| Hotkeys | X11: `XGrabKey`. Wayland: the GlobalShortcuts portal where it exists. A portal that comes later is asked then. `shell/desktop-shortcuts` keeps what the desktop took and what the user was told |
+| Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once. Refused while logind says that the screen is locked |
 | Keep awake | `org.freedesktop.ScreenSaver.Inhibit` and logind `Inhibit` |
 | Sign-in entry | `~/.config/autostart/app.farscreen.desktop` |
 | File dialog, links | FileChooser portal (GTK dialog as fallback), `xdg-open` |
-| Firewall hint | looks at ufw and firewalld without root, and says nothing when it cannot know |
+| Firewall hint | looks at ufw and firewalld without root. The rules of ufw can usually not be read; then the panel says that ufw is on and how to allow the port (`firewall_unread`), and never that devices can reach Farscreen |
 | Extra screen | Wayland: the portal's virtual monitor where the desktop offers it. X11: not available, says so |
 | Child processes | own process group and `PR_SET_PDEATHSIG` in place of a job object |
 | Secrets | AES-256-GCM as on Windows; the key in `<data>/secret.key`, mode 0600, made at first use |
-| Data | `$XDG_CONFIG_HOME/Farscreen` (as Electron would), directory mode 0700 |
-| Bluetooth | BlueZ over D-Bus, only as passive advertisement monitor. Where that is missing, Bluetooth counts as not available; an active scan is never started |
-| Updates | `latest-linux.yml` of a release names the packages. Farscreen tells that a new version is there and opens the release page; the package manager installs it |
-| Packages | `.deb`, `.rpm` and a `.tar.gz`, built by `scripts/release-linux.mjs`. App id `app.farscreen.desktop`, program `/usr/bin/farscreen` |
+| Data | `$XDG_CONFIG_HOME/Farscreen` (as Electron would), directory mode 0700. Never in `/tmp`: without a home the start ends with a message. Only conversions may go there, into a folder that belongs to this user alone |
+| Bluetooth | BlueZ over D-Bus, only as passive advertisement monitor. BlueZ offers that only with its experimental interfaces, which are off by default (`Experimental = true` in `/etc/bluetooth/main.conf`). Where it is missing, Bluetooth counts as not available; an active scan is never started |
+| Updates | `latest-linux.yml` of a release names the packages. Farscreen tells that a new version is there and opens the release page; the package manager installs it. The running copy sees that its program file was replaced (`UpdateInfo.restart`) and offers to restart; nothing restarts by itself |
+| Packages | `.deb`, `.rpm` and a `.tar.gz`, built by `scripts/release-linux.mjs`. App id `app.farscreen.desktop`, program `/usr/bin/farscreen`. A copy counts as installed when its file is called `farscreen`; Cargo's own is `Farscreen` |
 
 ### Portal sources
 
@@ -58,19 +60,56 @@ On Wayland `video::sources::sources()` returns, in this order, all as displays:
 
 | Id | Name | Meaning |
 |---|---|---|
-| `screen:portal` | "Shared screen or window" | what the user chose in the desktop's dialog last time (restore token), else the dialog |
+| `screen:portal` | "Shared screen or window" | what the user chose in the desktop's dialog last time (restore token), else the dialog. Always listed; without a portal, starting it says what to install |
 | `screen:portal-new` | "Choose another screen or window" | always the dialog; only listed once something was chosen before |
 | `screen:portal-virtual` | "Extra screen" | the portal's virtual monitor, `is_virtual`; only where the portal offers it |
 
 The dialog opens when a pipeline starts, never when sources are listed or thumbnails are made, and
-engine's 62 s capture limit already allows for it. One portal session per id is kept while a
+engine's 62 s capture limit already allows for it. Only a wish of the user may open it: whoever starts
+a portal source for the user calls `portal::may_ask` first. Any other start that would need the dialog,
+such as a recovery without a usable token, ends with `VideoError::NeedsDialog`. When the user cancels
+"Choose another" or does not answer while something is sent, the pipeline goes back to what it showed.
+One portal session per id is kept while a
 pipeline uses it and ten seconds longer, so that a recovery never asks again. A refusal is
 `VideoError::Refused`, and is not retried. The restore token is kept in the file that app sets with
 `farscreen_video::portal::set_token_file`.
+
+When PipeWire ends, `pipewiresrc` does not say so, so the capture watches the connection itself. The
+end is then `VideoError::Interrupted` and not `SourceGone`: nobody has stopped anything, so engine
+reports it as `Internal`, sessions try again, and the restore token opens the share without a dialog.
+
+### The process
+
+- **One copy.** The first one holds a lock and listens on a socket in `XDG_RUNTIME_DIR`. A second one
+  passes on the token of its launcher and ends. A copy that is about to end closes its socket first, and
+  a second one then waits up to 15 s for the lock and takes over. One that hangs is named in a message.
+- **Ends in order** on SIGTERM, SIGINT and SIGHUP. What was ignored at the start (`nohup`) stays ignored.
+  A second Ctrl+C ends it at once; a second SIGTERM does not.
+- **Memory.** glibc is held to 2 heaps, maps blocks from 1 MB on their own, and gives freed memory back
+  when nothing is sent. Private memory, measured: about 15 MB in the tray, 8 MB after sending, 25 MB after
+  the panel was open once, because GTK and WebKitGTK cannot be unloaded.
+- **Threads.** `PR_SET_PDEATHSIG` acts when the *thread* that started a child ends, so media starts them
+  all on `farscreen-children`, which lives as long as the program. `farscreen-desktop` speaks D-Bus.
+- **Messages without a page** are GTK dialogs (`farscreen_shell::show_message`) and lines on stderr.
+- **Files.** WebKitGTK's are in `<data>/shell`, in place of `webview2`. A settings file that cannot be read
+  is renamed to `.bad`, and the user is told. As root, Farscreen does not start with the data folder of
+  another user.
+- **X11 input** keeps a note of borrowed keycodes and held buttons in the root window property
+  `_FARSCREEN_INPUT`, so that the next start can undo what a crash left behind.
+- **Adapters.** The sockets of the search are opened again when an adapter has a new interface index, also
+  if its address is the same: the kernel has then dropped their groups.
+
+### Tests
+
+`crates/engine/tests/desktop.sh <command>` gives a private X server, D-Bus and PipeWire. CI runs the
+ignored tests through it ("cargo test on a desktop"), after the default ones. `peers/chrome.ts` drives a
+real Chrome in the end-to-end tests, and shell's `tests/wayland.rs` runs in a headless sway (1.7 or newer).
+CI builds on Ubuntu 22.04 for its glibc. The PipeWire 0.3 there cannot play the desktop's part
+(`pipewiresink` hands out no pictures), so CI leaves out the tests of the portal, and two of sound.
 
 ### Errors
 
 `VideoError`, `CodecError`, `AudioError`, `RtcError` and `ShellError` keep their variants. Where the
 Windows variant carries a `windows::core::Error`, Linux has `System { what: &'static str, detail:
 String }` (`cfg(target_os = "linux")`), and `Device(String)` in `AudioError`.
-`VideoError::Refused` exists on Linux only.
+`VideoError::Refused`, `NeedsDialog`, `Missing` and `Interrupted` exist on Linux only.

@@ -55,7 +55,7 @@ fn world() -> World {
         engine: engine.clone(),
         sources: FakeSources::new(capture_sources()),
         platform: platform.clone(),
-        close_platform: Rc::new(|| {}),
+        close_platform: Rc::new(|| Box::pin(std::future::ready(()))),
         assets: Rc::new(farscreen_server::StaticAssets::new(&[])),
         drivers: Box::new({
             let (cast, registry_cell) = (cast.clone(), registry_cell.clone());

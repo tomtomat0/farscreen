@@ -68,7 +68,8 @@ pub fn set_token_file(path: impl Into<PathBuf>) {
 }
 
 /// The user has just chosen to send this, so the desktop may open its dialog for the next start.
-/// Every other start, as after a failure, only goes on with what was shared before: it ends with
+/// Every other start, as after [`VideoError::Interrupted`], only goes on with what was shared before: it
+/// ends with
 /// [`VideoError::NeedsDialog`] where the desktop would have to ask, and with
 /// [`VideoError::SourceGone`] where the user has stopped sharing in the desktop meanwhile.
 pub fn may_ask(choice: Choice) {

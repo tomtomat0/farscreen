@@ -175,6 +175,26 @@ async fn a_damaged_file_is_kept_aside_and_defaults_are_used() {
     assert_eq!(open(&file).settings().quality, QualityPreset::Balanced);
 }
 
+/// Such a file is there after one start as root. The next save would replace it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn a_file_that_cannot_be_read_is_kept_too() {
+    let folder = TempFolder::new();
+    let file = folder.path().join("farscreen.json");
+    // Nobody can read this one, not even whoever runs the tests as root.
+    fs::create_dir(&file).unwrap();
+    let store = JsonStore::open(folder.path(), "PC");
+    let bad = folder.path().join("farscreen.json.bad");
+    assert_eq!(store.set_aside(), Some(&*bad));
+    assert!(bad.is_dir() && !file.exists());
+    store
+        .update_settings(patch(json!({"remoteInputEnabled": true})))
+        .unwrap();
+    store.flush().await.unwrap();
+    assert!(file.is_file() && bad.is_dir());
+    assert_eq!(JsonStore::open(folder.path(), "PC").set_aside(), None);
+}
+
 #[tokio::test(flavor = "local")]
 async fn valid_json_of_the_wrong_shape_does_not_crash() {
     let temp = TempFolder::new();

@@ -132,6 +132,9 @@ pub(crate) struct Shared {
     pub panel_active: AtomicBool,
     /// Window handles by `WindowKind`, 0 when there is none.
     pub windows: [AtomicIsize; 2],
+    /// Where a second copy asks.
+    #[cfg(target_os = "linux")]
+    pub listening: Option<Arc<crate::instance::Listening>>,
 }
 
 impl Shared {
@@ -207,6 +210,14 @@ impl Shared {
 pub struct ShellHandle(pub(crate) Arc<Shared>);
 
 impl ShellHandle {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn listening(listening: Option<Arc<crate::instance::Listening>>) -> Self {
+        Self(Arc::new(Shared {
+            listening,
+            ..Shared::default()
+        }))
+    }
+
     /// The app state changed. The shell asks [`crate::ShellHandler::snapshot`] for it when it is
     /// ready, so a burst of changes costs one snapshot.
     pub fn state_changed(&self) {
@@ -247,6 +258,15 @@ impl ShellHandle {
 
     pub fn quit(&self) {
         self.0.push(Request::Quit);
+    }
+
+    /// The program is about to end, which can take seconds. From here on a copy that is started is
+    /// not told that this one shows its panel. It waits for the end and takes over.
+    #[cfg(target_os = "linux")]
+    pub fn leave(&self) {
+        if let Some(listening) = &self.0.listening {
+            listening.leave();
+        }
     }
 
     /// Replaces all global hotkeys, so two of them can also swap their keys. The ids are the app's

@@ -48,6 +48,8 @@
   Object.defineProperty(window, '__farscreen', {
     value: data => {
       if (data.t === 'names') names = data.v
+      // The window has a title bar with a close button, so app.css leaves out the page's own.
+      else if (data.t === 'titled') document.documentElement.classList.toggle('titled', data.v)
       else for (const listener of [...listeners]) listener({ data })
     },
   })

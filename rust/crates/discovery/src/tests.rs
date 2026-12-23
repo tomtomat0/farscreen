@@ -801,6 +801,52 @@ async fn finds_receivers_with_mdns_and_ssdp_on_loopback_sockets_only() {
     ssdp_task.abort();
 }
 
+/// A USB adapter that is plugged in again within a few seconds has its old name and address, so the
+/// list of addresses never changes. The sockets know the old one, which is gone.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn an_adapter_that_came_back_with_its_address_gets_new_sockets() {
+    use crate::sockets::adapter_number_for_tests as number;
+    let options = DiscoveryOptions {
+        sockets: SocketOptions {
+            enabled: true,
+            listen_any: false,
+            mdns: SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 4888),
+            ssdp: SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 4889),
+        },
+        ..quick_options()
+    };
+    number(2);
+    let t = setup_with(Vec::new(), options, None, FakeNet::new());
+    t.discovery.start();
+    // The ports of our own are new with every socket.
+    let ports = async || {
+        let (reply, opened) = tokio::sync::oneshot::channel();
+        t.discovery.inject(Msg::Sockets(reply));
+        let opened = opened.await.unwrap();
+        opened.iter().map(|(at, _)| at.port()).collect::<Vec<_>>()
+    };
+    let first = ports().await;
+    assert_eq!(first.len(), 4);
+    drop(t.discovery.rescan());
+    assert_eq!(ports().await, first, "nothing happened to the adapter");
+
+    // Looking for devices again, which also happens after standby, notices at once.
+    number(3);
+    drop(t.discovery.rescan());
+    let second = ports().await;
+    assert_ne!(second, first);
+
+    // And without anybody asking.
+    number(4);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ports().await == second {
+        assert!(Instant::now() < deadline, "still the old sockets");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    t.discovery.stop().await;
+}
+
 // ---- Bluetooth --------------------------------------------------------------------------------------
 
 use crate::bluetooth::fake::FakeBluetooth;

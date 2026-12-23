@@ -18,6 +18,8 @@ pub(crate) trait Sink: Send + Sync {
     fn blocked(&self) -> &'static str {
         super::BLOCKED
     }
+    /// The input thread is about to be stopped, so a long text ends here. Called on the core thread.
+    fn interrupt(&self) {}
     /// The input thread ends, because nothing came for a while or because of `close`.
     fn rest(&self) {}
     /// Remote input was switched off or the program ends. Called on the input thread, or on the
@@ -75,7 +77,7 @@ pub(crate) fn run(
         held: [false; 3],
     };
     // The system keeps a pressed button down until it hears otherwise, also after a panic here.
-    let served = std::panic::catch_unwind(AssertUnwindSafe(|| serve(&mut w, &inbox, timing)));
+    let served = std::panic::catch_unwind(AssertUnwindSafe(|| serve(&mut w, &inbox, timing, off)));
     if served.is_err() {
         tracing::error!("the input thread broke; letting go of held buttons");
     }
@@ -87,7 +89,7 @@ pub(crate) fn run(
 }
 
 /// Sends what comes in until `Stop` or until the sender is gone.
-fn serve(w: &mut Worker, inbox: &Receiver<Msg>, timing: ThreadTiming) {
+fn serve(w: &mut Worker, inbox: &Receiver<Msg>, timing: ThreadTiming, off: &AtomicBool) {
     let mut flush_at: Option<Instant> = None;
     let mut last = Instant::now();
     loop {
@@ -100,6 +102,8 @@ fn serve(w: &mut Worker, inbox: &Receiver<Msg>, timing: ThreadTiming) {
             None => Duration::from_secs(3600),
         };
         match inbox.recv_timeout(wait) {
+            // Typing takes a while on X11. What waits behind it must not come out after the end.
+            Ok(Msg::Act(_)) if cfg!(target_os = "linux") && off.load(Ordering::Acquire) => break,
             Ok(Msg::Act(action)) => {
                 last = Instant::now();
                 match action {

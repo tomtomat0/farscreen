@@ -91,8 +91,9 @@ pub(crate) fn gone(name: &str) -> VideoError {
     VideoError::NoEncoder(if known("x264enc") || known("openh264enc") {
         format!("{name} is gone")
     } else {
-        "GStreamer has no H.264 encoder that works here. Its \"ugly\" plugins, which contain x264, \
-         have to be installed"
+        // Fedora's own "ugly" plugins come without x264.
+        "GStreamer has no H.264 encoder that works here. Install one: gstreamer1-plugin-openh264 on \
+         Fedora, gstreamer1.0-plugins-ugly on Debian and Ubuntu"
             .into()
     })
 }

@@ -26,6 +26,10 @@ pub trait PlatformService {
     /// Only `input.*`. Carried out in order on the input thread.
     fn input(&self, command: &Command);
     fn check_inbound_reachable(&self, port: u16) -> Task<bool>;
+    /// The name of a firewall that is switched on and did not tell the last check what it lets in.
+    fn unread_firewall(&self) -> Option<&'static str> {
+        None
+    }
     /// Keeps the computer awake, and with `display` also the screen.
     fn keep_awake(&self, display: bool) -> Lease;
     /// Whether we start at sign-in. `None`: switched off in the Task Manager.

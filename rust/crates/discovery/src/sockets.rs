@@ -15,9 +15,19 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 #[cfg(target_os = "linux")]
+pub(crate) use linux::adapter_index;
+#[cfg(target_os = "linux")]
 use linux::{bind_address, bind_shared, goes_on};
 #[cfg(windows)]
+pub(crate) use windows::adapter_index;
+#[cfg(windows)]
 use windows::{bind_address, bind_shared, goes_on};
+
+/// For tests: from now on every adapter seems to have this number.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn adapter_number_for_tests(index: u32) {
+    linux::ADAPTER.set(Some(index));
+}
 
 /// Where discovery listens and sends.
 #[derive(Debug, Clone, PartialEq, Eq)]

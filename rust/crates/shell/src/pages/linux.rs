@@ -167,6 +167,7 @@ impl Inner {
             match self.create_view(&page) {
                 Ok(view) => drop(page.view.replace(Some(view))),
                 Err(e) => {
+                    self.explain_no_window(&e);
                     self.problem(e);
                     self.close_page(page.kind);
                 }

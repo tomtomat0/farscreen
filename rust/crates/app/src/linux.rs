@@ -21,6 +21,11 @@ const HOST_NAME: &str = "/proc/sys/kernel/hostname";
 const OTHER_COPY: &str = "Another copy of Farscreen is still running. Quit it, then open \
                           Farscreen again.";
 
+/// The copy that has the instance neither shows its panel nor ends.
+pub const NO_ANSWER: &str = "Farscreen is already running, but it does not answer. End it, for \
+                             example in the system monitor of your desktop, then open Farscreen \
+                             again.";
+
 /// What sessions say when the shell is told that the program has to end: at the end of the session
 /// of the user, and also when somebody ends only Farscreen with a signal.
 pub const SESSION_ENDS: &str = "Farscreen was closed.";
@@ -31,9 +36,45 @@ pub const LOGIN_ITEM_FAILED: &str =
 /// The windows get their app id from the shell, and there is nothing else to name.
 pub fn set_app_id() {}
 
-/// Where the data folder of every profile is.
+/// Where the data folder of every profile is. Without a home, [`no_place`] ends the start.
 pub fn data_home() -> PathBuf {
-    farscreen_platform::config_home().unwrap_or_else(std::env::temp_dir)
+    farscreen_platform::config_home().unwrap_or_default()
+}
+
+/// What to tell a user without a folder for the settings. `/tmp` would not do: other users could make
+/// the folder there first, and the keys of the paired devices are in it.
+pub fn no_place(
+    release: bool,
+    data_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<&'static str> {
+    // Only a development copy listens to `--data-dir`.
+    let named = !release && data_dir.is_some();
+    (!named && home.is_none()).then_some(
+        "Farscreen has no place for its settings: this user has no home folder. Set HOME to a \
+         folder that belongs to you, then open Farscreen again.",
+    )
+}
+
+/// Farscreen was started as root in the home of somebody else.
+pub const FOREIGN: &str = "Farscreen was started as the administrator, but its settings belong to \
+                           another user, who could not use them afterwards. Start it without sudo.";
+
+/// Whether root would write into the folder of another user, as with `sudo -E`. What root writes there
+/// only root can read, so all settings would be gone at the next ordinary start.
+pub fn is_foreign(data_dir: &Path, user: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // It may not be there yet.
+    let mut there = data_dir.ancestors().filter_map(|f| f.metadata().ok());
+    user == 0 && there.next().is_some_and(|folder| folder.uid() != 0)
+}
+
+/// Tells that the settings could not be used and where they are now.
+pub fn set_aside(file: &Path) -> String {
+    format!(
+        "Farscreen could not read its settings and starts with new ones. The old file is kept as {}.",
+        file.display()
+    )
 }
 
 /// The name of this computer as the kernel has it, without a domain.
@@ -215,6 +256,30 @@ mod tests {
         let home = "/home/u/.local/bin/farscreen";
         assert_eq!(folder(home), Some("/home/u/.local/bin".into()));
         assert_eq!(folder("/home/u/farscreen/target/release/Farscreen"), None);
+    }
+
+    #[test]
+    fn root_does_not_write_into_the_folder_of_somebody_else() {
+        let ours = farscreen_core::testing::TempFolder::new();
+        let new = ours.path().join("not/there/yet");
+        // SAFETY: always succeeds.
+        let user = unsafe { libc::geteuid() };
+        assert_eq!(is_foreign(&new, 0), user != 0);
+        assert!(!is_foreign(&new, 1000));
+        assert!(!is_foreign(Path::new("/none/there"), 0));
+        if user == 0 {
+            std::os::unix::fs::chown(ours.path(), Some(1000), None).unwrap();
+            assert!(is_foreign(&new, 0));
+        }
+    }
+
+    #[test]
+    fn a_user_without_a_home_is_told() {
+        let some = Some(Path::new("/home/u/.config"));
+        assert_eq!(no_place(true, None, some), None);
+        assert_eq!(no_place(false, some, None), None);
+        assert!(no_place(false, None, None).is_some());
+        assert!(no_place(true, some, None).is_some());
     }
 
     #[test]

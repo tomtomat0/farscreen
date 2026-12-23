@@ -68,8 +68,9 @@ const FAILED: &str = "This window or screen could not be captured.";
 #[cfg(windows)]
 const NO_ENCODER: &str = "This computer cannot encode video.";
 #[cfg(target_os = "linux")]
-const NO_ENCODER: &str = "This computer cannot encode video. GStreamer's \"ugly\" plugins, which \
-                          contain the encoder x264, have to be installed.";
+const NO_ENCODER: &str = "This computer cannot encode video. Install an H.264 encoder for GStreamer: \
+                          gstreamer1-plugin-openh264 on Fedora, gstreamer1.0-plugins-ugly on Debian \
+                          and Ubuntu.";
 #[cfg(target_os = "linux")]
 const DECLINED: &str = "Sharing the screen was declined in your desktop's dialog. Choose a device \
                         to be asked again.";
@@ -77,6 +78,9 @@ const DECLINED: &str = "Sharing the screen was declined in your desktop's dialog
 #[cfg(target_os = "linux")]
 const NEEDS_DIALOG: &str = "Your desktop would have to ask you again what to share. Choose a device \
                             to be asked.";
+
+#[cfg(target_os = "linux")]
+const INTERRUPTED: &str = "The connection to the picture of your desktop was interrupted.";
 
 #[cfg(target_os = "linux")]
 fn missing(what: &str) -> FarscreenError {
@@ -107,9 +111,9 @@ pub(crate) fn not_there(id: &str) -> FarscreenError {
     }
 }
 
-/// Why something stopped that was shared through the desktop's dialog. Never `Internal`, which
-/// sessions would try again: that could open the dialog unasked, or share again what the user has
-/// just stopped.
+/// Why something stopped that was shared through the desktop's dialog. `Internal`, which sessions try
+/// again, only where neither the user nor the desktop had a say in it: anything else would share
+/// again what the user has just stopped, or end with a text that hides the reason.
 #[cfg(target_os = "linux")]
 pub(crate) fn share_ended(failure: Option<&VideoError>) -> FarscreenError {
     let text = match failure {
@@ -119,6 +123,9 @@ pub(crate) fn share_ended(failure: Option<&VideoError>) -> FarscreenError {
             | VideoError::Missing(_)
             | VideoError::CaptureUnsupported),
         ) => return video_error(error.clone()),
+        Some(error @ VideoError::Interrupted(_)) => {
+            return internal(INTERRUPTED).with_source(error.clone());
+        }
         Some(error) => {
             let text = "Your desktop did not share the screen. Try again.";
             return FarscreenError::new(ErrorCode::Unsupported, text).with_source(error.clone());
@@ -365,7 +372,22 @@ mod tests {
         );
     }
 
-    /// Sessions try `Internal` again. After the desktop's dialog nothing may be tried again.
+    /// Fedora has x264 only in RPM Fusion, but a package with OpenH264 of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_encoder_names_what_helps_on_each_distribution() {
+        let error = video_error(VideoError::NoEncoder("none".into()));
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        for part in [
+            "gstreamer1-plugin-openh264 on Fedora",
+            "gstreamer1.0-plugins-ugly on Debian and Ubuntu",
+        ] {
+            assert!(error.message.contains(part), "{}", error.message);
+        }
+    }
+
+    /// Sessions try `Internal` again. After the desktop's dialog nothing may be tried again, but what
+    /// only broke may.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_end_of_a_share_says_why_and_is_not_tried_again() {
@@ -381,6 +403,11 @@ mod tests {
                 "ask you again",
             ),
             (None, ErrorCode::SourceGone, "stopped sharing"),
+            (
+                Some(VideoError::Interrupted("PipeWire has closed it".into())),
+                ErrorCode::Internal,
+                "interrupted",
+            ),
             (Some(failed), ErrorCode::Unsupported, "Try again"),
             (
                 Some(VideoError::Missing("GStreamer's plugin for PipeWire")),

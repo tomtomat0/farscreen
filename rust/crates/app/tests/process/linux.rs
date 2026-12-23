@@ -172,6 +172,54 @@ fn sleep_waking_up_and_the_end_of_the_session_come_from_logind() {
     assert!(!desktop.listens(&app.instance));
 }
 
+/// What a second start of `app` says and returns. No display, so nothing waits for a click.
+fn start_again(desktop: &Desktop, app: &Farscreen, data: &Path) -> (Option<i32>, String) {
+    let mut again = Command::new(EXE);
+    again.args(["--show-panel", "--instance", &app.instance]);
+    again.arg("--data-dir").arg(data);
+    desktop.environment(&mut again);
+    again.env_remove("DISPLAY").stdin(Stdio::null());
+    let output = again.output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), said)
+}
+
+/// The next copy takes over from one that takes a while to end, and does not leave the user without.
+#[test]
+fn a_copy_started_while_the_old_one_ends_takes_over() {
+    let Some(desktop) = Desktop::start() else {
+        return;
+    };
+    let data = TempFolder::new();
+    let mut app = with_shell(&desktop, data.path(), 4901, &["--hidden"]);
+    app.send(json!({ "control": "block", "ms": 2000 }));
+    std::thread::sleep(Duration::from_millis(300));
+    signal(&app.child, libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(100));
+    let mut next = Farscreen::start_with(data.path(), 4901, &["--hidden"], |c| {
+        desktop.environment(c);
+    });
+    assert_eq!(app.exit(QUIT_LIMIT), Some(0));
+    next.report("ready", START_LIMIT);
+    assert!(desktop.listens(&next.instance));
+    next.quit();
+}
+
+#[test]
+fn a_copy_that_hangs_is_named() {
+    let Some(desktop) = Desktop::start() else {
+        return;
+    };
+    let data = TempFolder::new();
+    let mut app = with_shell(&desktop, data.path(), 4902, &["--hidden"]);
+    signal(&app.child, libc::SIGSTOP);
+    let (code, said) = start_again(&desktop, &app, data.path());
+    signal(&app.child, libc::SIGCONT);
+    assert_eq!(code, Some(1));
+    assert!(said.contains("does not answer"), "{said}");
+    app.quit();
+}
+
 /// The way most desktops and systemd end a program. A second signal, which follows at the end of a
 /// session, does not cut the shutdown off.
 #[test]
@@ -241,8 +289,16 @@ fn the_panel_opens_without_a_tray_but_not_at_sign_in() {
     again.args(["--show-panel", "--instance", &at_sign_in.instance]);
     again.arg("--data-dir").arg(data.path());
     desktop.environment(&mut again);
+    // What the launcher of an entry with StartupNotify gives it.
+    again.env("DESKTOP_STARTUP_ID", "farscreen-test_TIME1");
+    let starts = desktop.starts();
     assert_eq!(again.status().unwrap().code(), Some(0));
     wait_until("the panel", || shown(&at_sign_in));
+    let mut said = String::new();
+    wait_until("the end of the start", || {
+        said.push_str(&starts.text());
+        said.contains("remove:") && said.contains("farscreen-test_TIME1")
+    });
     at_sign_in.quit();
 }
 
@@ -274,5 +330,69 @@ fn escape_closes_the_panel_again_and_again() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+    app.quit();
+}
+
+/// A package puts a new file in the place of the running one. The copy that runs says so, and hands
+/// over to the new one when the user asks for it.
+#[test]
+fn a_new_program_file_is_noticed_and_started() {
+    let Some(desktop) = Desktop::start() else {
+        return;
+    };
+    let folder = TempFolder::new();
+    let exe = folder.path().join("farscreen");
+    std::fs::copy(EXE, &exe).unwrap();
+    let data = TempFolder::new();
+    not_first_run(data.path());
+    let mut app = Farscreen::start_file(&exe, data.path(), 4903, &["--hidden"], |c| {
+        desktop.environment(c);
+    });
+    let old = app.report("ready", START_LIMIT)["pid"].clone();
+    app.until("listening", START_LIMIT, |s| s["server"]["port"] == 4903);
+    app.send(json!({ "control": "showPanel" }));
+    app.watch(Duration::from_secs(1));
+    assert!(app.state["update"].get("restart").is_none());
+
+    // As dpkg and rpm do it.
+    let next = folder.path().join("farscreen.new");
+    std::fs::copy(EXE, &next).unwrap();
+    std::fs::rename(&next, &exe).unwrap();
+    app.until("noticed", Duration::from_secs(10), |s| {
+        s["update"]["restart"] == true
+    });
+    app.send(json!({ "type": "app.installUpdate" }));
+    // The new copy writes to the same pipe.
+    let new = app.report("ready", START_LIMIT)["pid"].clone();
+    assert_ne!(old, new);
+    assert_eq!(app.exit(QUIT_LIMIT), Some(0));
+    let new = u32::try_from(new.as_u64().unwrap()).unwrap();
+    wait_until("the panel of the new copy", || desktop.panel(new).is_some());
+    app.send(json!({ "control": "quit" }));
+    wait_until("the end of the new copy", || {
+        !desktop.listens(&app.instance)
+    });
+}
+
+/// WebKitGTK is loaded with the first window, so a missing one shows only then.
+#[test]
+fn without_the_web_engine_a_message_says_what_to_install() {
+    let Some(desktop) = Desktop::start() else {
+        return;
+    };
+    let folder = TempFolder::new();
+    std::fs::write(folder.path().join("libwebkit2gtk-4.1.so.0"), "").unwrap();
+    let data = TempFolder::new();
+    not_first_run(data.path());
+    let mut app = Farscreen::start_with(data.path(), 4904, &["--hidden"], |c| {
+        desktop.environment(c);
+        c.env("LD_LIBRARY_PATH", folder.path());
+    });
+    app.report("ready", START_LIMIT);
+    app.until("listening", START_LIMIT, |s| s["server"]["port"] == 4904);
+    app.send(json!({ "control": "showPanel" }));
+    let pid = app.child.id();
+    wait_until("the message", || desktop.shows_window(pid));
+    assert!(desktop.panel(pid).is_none());
     app.quit();
 }

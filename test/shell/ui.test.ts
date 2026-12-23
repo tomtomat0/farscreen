@@ -192,6 +192,8 @@ test('reachability is not claimed while the server is not running', () => {
   assert.equal(showReachable({ port: 0, firewallBlocked: false }), false)
   assert.equal(showReachable({ port: 4747, firewallBlocked: true }), false)
   assert.equal(showReachable({ port: 4747, firewallBlocked: false }), true)
+  // Most firewalls there cannot be read, so nothing is promised.
+  assert.equal(showReachable({ port: 4747, firewallBlocked: false }, 'linux'), false)
 })
 
 test('Linux: what the pages say about the system is true there, and Windows keeps its own words', () => {
@@ -228,6 +230,7 @@ test('Linux: the firewall commands open the port in use, and only a real port', 
     'sudo ufw allow 4751/tcp', 'sudo firewall-cmd --permanent --add-port=4751/tcp && sudo firewall-cmd --reload',
   ])
   for (const port of [0, -1, 65536, 4747.5, NaN]) assert.deepEqual(firewallCommands(port), [])
+  assert.deepEqual(firewallCommands(4751, 'ufw').map(c => c.command), ['sudo ufw allow 4751/tcp'])
 })
 
 test('Linux: an update is announced, never said to install itself', () => {
@@ -235,6 +238,7 @@ test('Linux: an update is announced, never said to install itself', () => {
     assert.doesNotMatch(linuxUpdateHelp({ status, version: '0.3.0' }, true), /[Dd]ownloading|when you quit|Restart|installer/)
   }
   assert.match(linuxUpdateHelp({ status: 'ready', version: '0.3.0' }, false), /^Farscreen 0\.3\.0 is available/)
+  assert.match(linuxUpdateHelp({ status: 'ready', version: '0.3.0', restart: true }, false), /is installed\. Restart Farscreen/)
   assert.match(linuxUpdateHelp({ status: 'idle', checkedAt: 1e12 }, false), /up to date/)
   assert.equal(linuxUpdateHelp({ status: 'error', error: 'No connection.' }, false), 'No connection.')
   assert.equal(releasePage('0.3.0-alpha.1'), 'https://github.com/tomtomat0/farscreen/releases/tag/v0.3.0-alpha.1')
