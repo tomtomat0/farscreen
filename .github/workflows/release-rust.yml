@@ -77,6 +77,7 @@ jobs:
         run: npm run typecheck
 
       - name: TypeScript tests
+        timeout-minutes: 10
         run: npm test
 
       # The pages of the panel and the phone remote, which the Rust release build embeds.
@@ -196,6 +197,7 @@ jobs:
         run: npm run build
 
       - name: TypeScript tests
+        timeout-minutes: 10
         run: npm test
 
       - name: Rust toolchain

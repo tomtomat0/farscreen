@@ -1,4 +1,4 @@
-import { test } from 'node:test'
+import { afterEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { createServer } from 'node:net'
@@ -15,7 +15,7 @@ import { parseTransport } from '../../src/main/receivers/raop/session.ts'
 import { nullLogger } from '../../src/main/core/log.ts'
 import { FarscreenError } from '../../src/shared/model.ts'
 import type { RaopSession } from '../../src/main/core/wiring.ts'
-import { alacVerbatimDecode, startMockReceiver } from './mock-receiver.ts'
+import { alacVerbatimDecode, startMockReceiver as startMock } from './mock-receiver.ts'
 import type { MockReceiver } from './mock-receiver.ts'
 
 const sha = (b: Uint8Array): string => createHash('sha256').update(b).digest('hex')
@@ -36,6 +36,18 @@ const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const client = createRaopClientWith({
   ...DEFAULT_INTERNALS, log: nullLogger, syncIntervalMs: 250, keepAliveMs: 300, rsaPublicKey: rsa.publicKey, bindAddress: '127.0.0.1',
 })
+
+// A test that fails skips its own cleanup, and open sockets would keep this file running for ever.
+const mocks: MockReceiver[] = []
+const startMockReceiver = async (...options: Parameters<typeof startMock>): Promise<MockReceiver> => {
+  const m = await startMock(...options)
+  mocks.push(m)
+  return m
+}
+afterEach(async () => {
+  for (const m of mocks.splice(0)) await m.close()
+})
+
 const target = (m: MockReceiver, txt: Record<string, string> = CLEAR_TXT, password?: string) =>
   ({ host: '127.0.0.1', port: m.port, name: 'Kitchen', txt, password })
 
@@ -285,7 +297,10 @@ test('streams ALAC in real time with sync, timing, resend, volume, flush, keep-a
   assert.equal(firstAfter.ts, flush.rtptime)
   assert.ok(m.st.syncs.some(x => x.first && x.headTs === flush.rtptime))
   const written2 = await feed(s, 300)
-  assert.ok(matchInOrder(m.st.audio.slice(before).map(p => p.pcm), written2) > 10)
+  // A packet written earlier may still leave before the flush takes effect, never after it.
+  const flushedAt = m.st.audio.indexOf(firstAfter)
+  matchInOrder(m.st.audio.slice(before, flushedAt).map(p => p.pcm), written)
+  assert.ok(matchInOrder(m.st.audio.slice(flushedAt).map(p => p.pcm), written2) > 10)
 
   await until(() => methods().filter(x => x === 'OPTIONS').length >= 3)
   assert.deepEqual(m.st.errors, [])

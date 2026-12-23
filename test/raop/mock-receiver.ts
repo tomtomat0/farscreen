@@ -364,6 +364,7 @@ export async function startMockReceiver(opts: MockOptions = {}) {
       for (const s of sockets) s.destroy()
     },
     async close(): Promise<void> {
+      if (closed) return
       closed = true
       for (const s of sockets) s.destroy()
       await new Promise(r => server.close(r))
