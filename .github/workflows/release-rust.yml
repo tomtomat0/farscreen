@@ -112,7 +112,7 @@ jobs:
 
       - name: cargo test
         working-directory: rust
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Release build
         working-directory: rust
@@ -177,8 +177,9 @@ jobs:
       - name: Build packages, and what the tests run against
         run: |
           sudo apt-get update
+          # libunwind-dev by name: the machine comes with LLVM's libunwind-14-dev, which is in its way.
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config \
+            build-essential cmake pkg-config libunwind-dev \
             libgtk-3-dev libwebkit2gtk-4.1-dev libpulse-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
@@ -226,7 +227,7 @@ jobs:
       # X server would begin anew, and number its monitors anew, whenever no test is connected.
       - name: cargo test
         working-directory: rust
-        run: xvfb-run -a -s '-screen 0 1280x720x24 -noreset' dbus-run-session -- cargo test --workspace --locked
+        run: xvfb-run -a -s '-screen 0 1280x720x24 -noreset' dbus-run-session -- cargo test --workspace --locked --no-fail-fast
 
       # The tests that are ignored by default, because they need a screen, a sound server, ffmpeg, node
       # or Chrome: the whole program with every kind of receiver is among them. desktop.sh makes an X
@@ -256,7 +257,7 @@ jobs:
 
       - name: Release script tests
         run: |
-          shellcheck install.sh rust/installer/linux/*.sh
+          shellcheck install.sh rust/installer/linux/*.sh rust/installer/tests/distro.sh
           node --test rust/installer/tests
 
       - name: Third-party notices are up to date
@@ -312,9 +313,58 @@ jobs:
           path: out/release-linux/*
           if-no-files-found: warn
 
-  # Only this job may write to the repository. It starts when both systems have passed.
+  # The finished packages on other distributions, with the command of the README: every dependency has
+  # to exist there under the name the package gives it, and the panel has to open.
+  distributions:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu:22.04
+          - ubuntu:26.04
+          - debian:12
+          - debian:13
+          - fedora:latest
+          - opensuse/tumbleweed
+          - archlinux
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-linux
+          path: out/release-linux
+
+      - name: Install, start, open the panel, remove
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem"
+          chmod 644 "$RUNNER_TEMP/cert.pem"
+          python3 rust/installer/tests/stand-in.py out/release-linux "$RUNNER_TEMP/cert.pem" "$RUNNER_TEMP/key.pem" 8443 &
+          mkdir -p "$RUNNER_TEMP/result"
+          docker run --rm --network host \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/cert.pem:/cert.pem:ro" -v "$RUNNER_TEMP/result:/result" \
+            -e FARSCREEN_REPO_URL=https://localhost:8443 -e CURL_CA_BUNDLE=/cert.pem \
+            '${{ matrix.image }}' sh /src/rust/installer/tests/distro.sh /src /result
+
+      - name: Name for the result
+        if: always()
+        id: name
+        run: echo "name=$(echo '${{ matrix.image }}' | tr ':/' '--')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: distribution-${{ steps.name.outputs.name }}
+          path: ${{ runner.temp }}/result/*
+          if-no-files-found: warn
+
+  # Only this job may write to the repository. It starts when everything before it has passed.
   publish:
-    needs: [windows, linux]
+    needs: [windows, linux, distributions]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:

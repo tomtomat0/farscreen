@@ -1436,11 +1436,11 @@ async fn legacy_stop_while_play_is_unanswered_stops_the_item_the_receiver_then_s
     conn.stop().await.expect("stop");
     let outcome = loading.await.expect("joined");
     assert_eq!(outcome.err().map(|e| e.code), Some(ErrorCode::Cancelled));
+    // The receiver logs a request before it acts on it, so its state follows a moment later.
     until("POST /stop after the late /play answer", || {
-        mock.log_has("POST /stop")
+        mock.log_has("POST /stop") && mock.state().phase == Phase::Idle
     })
     .await;
-    assert_eq!(mock.state().phase, Phase::Idle);
     assert_eq!(w.last().map(|s| s.state), Some(PlaybackState::Idle));
     conn.close().await;
 }
@@ -1464,11 +1464,11 @@ async fn legacy_the_load_deadline_passing_while_play_is_unanswered_stops_the_ite
         ErrorCode::Unreachable,
     )
     .await;
+    // The receiver logs a request before it acts on it, so its state follows a moment later.
     until("POST /stop after the late /play answer", || {
-        mock.log_has("POST /stop")
+        mock.log_has("POST /stop") && mock.state().phase == Phase::Idle
     })
     .await;
-    assert_eq!(mock.state().phase, Phase::Idle);
     conn.close().await;
 }
 
