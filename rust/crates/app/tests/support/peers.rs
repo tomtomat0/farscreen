@@ -142,9 +142,10 @@ impl Peer {
         Self(Talking::start(&mut command))
     }
 
-    /// What it says once it can be reached.
+    /// What it says once it can be reached. The first start of a browser takes long on a busy
+    /// machine, and after its own limit of 15 s for the page, a peer says itself what is missing.
     pub fn listening(&mut self) -> Value {
-        self.0.event("listening", Duration::from_secs(15))
+        self.0.event("listening", Duration::from_secs(60))
     }
 
     pub fn event(&mut self, kind: &str, limit: Duration) -> Value {
