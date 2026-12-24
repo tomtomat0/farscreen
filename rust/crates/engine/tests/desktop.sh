@@ -69,6 +69,8 @@ export DISPLAY
 sound pipewire
 until_ready test -S "$FARSCREEN_TEST_DESKTOP/pipewire-0"
 sound wireplumber
+# Asking and starting both make this folder, and the server gives up when the other one was faster.
+mkdir -m 700 "$FARSCREEN_TEST_DESKTOP/pulse"
 sound pipewire-pulse
 until_ready pactl info
 pactl load-module module-null-sink sink_name=farscreen-test >/dev/null
