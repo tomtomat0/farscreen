@@ -454,6 +454,8 @@ export interface AppState {
   bluetooth?: BluetoothState
   /** The tray panel stays open when it loses focus. */
   panelPinned?: boolean
+  /** Linux: the shortcuts that do not work with the keys in the settings, as the desktop did not give them. */
+  idleShortcuts?: (keyof Settings)[]
   /** Updates from GitHub releases. Absent in older states and test fixtures. */
   update?: UpdateInfo
 }

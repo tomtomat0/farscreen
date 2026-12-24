@@ -146,8 +146,9 @@ function Shortcut({ setting, name, help }: { setting: 'panelShortcut' | 'stopSho
   }
   const value = state.settings[setting]
   const shown = value ? shortcutLabel(value, state.platform) : ''
+  const idle = value && state.idleShortcuts?.includes(setting) ? 'These keys do not work now. Choose them again to try once more.' : null
   return (
-    <Row name={name} help={<span role="status">{problem ?? help}</span>} helpId={id}>
+    <Row name={name} help={<span role="status">{problem ?? idle ?? help}</span>} helpId={id}>
       <div class="field-row">
         <button
           type="button" aria-describedby={id} class={recording ? 'button recording' : 'button'} aria-label={`${name}: ${shown || 'none'}. Press to change`}
