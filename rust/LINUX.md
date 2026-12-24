@@ -30,7 +30,7 @@ named here. The rules in "Port rules" bind everybody who changes a crate that ha
 | Screen capture, X11 | XCB through `x11rb`: RandR monitors and top-level windows, MIT-SHM images, XFixes pointer. Ids `screen:<hash of output and EDID>` and `window:<XID>`. `sources::resolve` waits 0.3 s for the server, which another program may hold for itself, and then answers from memory |
 | Screen capture, Wayland | xdg-desktop-portal ScreenCast (`ashpd`) and PipeWire (GStreamer's `pipewiresrc`). The desktop's own dialog picks, so there is no list of windows. See "Portal sources" |
 | Which one | Wayland when `XDG_SESSION_TYPE=wayland` or `WAYLAND_DISPLAY` is set, else X11. `FARSCREEN_CAPTURE=x11` or `portal` overrides |
-| H.264 | GStreamer. Order: `vah264enc`/`vah264lpenc`, `nvh264enc`, `vaapih264enc`, then `x264enc`, `openh264enc`. An encoder counts only after it has encoded a test picture. Bitrate changes and key frames on request while running |
+| H.264 | GStreamer. Order: `vah264enc`/`vah264lpenc`, `nvh264enc`, `vaapih264enc`, then `x264enc`, `openh264enc`. An encoder counts only after it has encoded a test picture. One of a card that never comes back from that is not tried again; one in software is, as soon as its test has ended, because then the whole computer stood still. Bitrate changes and key frames on request while running |
 | AAC | GStreamer: `fdkaacenc`, `avenc_aac`, `voaacenc`, whichever is there; the encoder delay is taken off like on Windows |
 | JPEG | the crate `jpeg-encoder` |
 | Files played by us | ffmpeg only, through media's decoder (5.2, point 4). `codec::FileReader` reads only AIFF on Linux and answers `Unsupported` for everything else. The packages depend on ffmpeg. The setting "Convert files a device cannot play" does not switch this off, as nothing else decodes here |
@@ -40,8 +40,8 @@ named here. The rules in "Port rules" bind everybody who changes a crate that ha
 | Clock | `CLOCK_MONOTONIC` for `Timestamp`, the same clock as `Instant` |
 | Tray | StatusNotifierItem over D-Bus (`ksni`). GNOME shows it only with an extension; without a tray host the panel opens as an ordinary window and closing it does not quit without saying so. It has pictures of its own (`tray-linux-*.ico`), for light and dark panels |
 | Windows and pages | GTK 3 and WebKitGTK 4.1. WebKitGTK is loaded when the first window opens, ended some time after the last one is hidden. Through GModule and not `dlopen`: that and GStreamer's loading of plugins would wait for each other for ever. Where it is missing, a GTK dialog names the package. Where the panel has a title bar, its page leaves out the pin and its own close button |
-| Hotkeys | X11: `XGrabKey`. Wayland: the GlobalShortcuts portal where it exists. A portal that comes later is asked then. `shell/desktop-shortcuts` keeps what the desktop took and what the user was told. See "Shortcuts on Wayland" |
-| Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once. Refused while logind says that the screen is locked. GNOME drops characters that the keyboard layout has no key for and types another one for those that need Shift with AltGr, so there both are left out and named on the phone and in the panel (`input/linux/layout.rs`). GNOME says which layout is active only after the user has switched, and only while IBus runs; until then, after a layout was removed and added again while Farscreen runs, and where each window has its own, a character that another layout would turn into something else is left out too, and one that another layout lacks is typed and named. GNOME and KDE apply Caps Lock to what they type for us, so letters are turned around while its light in `/sys/class/leds` is on, unless the option `grp_led:caps` lets that light show the layout. KDE does so only for characters of the active layout, and KWin 6.6.0 to 6.6.5 for none; before 6.6.0 it leaves out what that layout lacks (`input/linux/kwin.rs`) |
+| Hotkeys | X11: `XGrabKey` for the key that has the letter in the layout that the user has switched to. Wayland: the GlobalShortcuts portal where it exists. A portal that comes later is asked then. `shell/desktop-shortcuts` keeps what the desktop took and what the user was told. See "Shortcuts on Wayland" |
+| Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once. Refused while logind says that the screen is locked. GNOME drops characters that the keyboard layout has no key for and types another one for those that need Shift with AltGr, so there both are left out and named on the phone and in the panel (`input/linux/layout.rs`). GNOME says which layout is active only after the user has switched, and only while IBus runs; until then, after a layout was removed and added again or "one layout per window" was switched off while Farscreen runs, and where each window has its own, a character that another layout would turn into something else is left out too, and one that another layout lacks is typed and named. GNOME and KDE apply Caps Lock to what they type for us, so letters are turned around while its light in `/sys/class/leds` is on, unless the option `grp_led:caps` lets that light show the layout. KDE does so only for characters of the active layout, which its settings and its D-Bus list tell together (without a `kxkbrc`, the list and the `XKB_DEFAULT_*` of the session), and KWin 6.6.0 to 6.6.5 for none; before 6.6.0 it leaves out what that layout lacks (`input/linux/kwin.rs`) |
 | Keep awake | `org.freedesktop.ScreenSaver.Inhibit` and logind `Inhibit`. The panel says once that the screen may go off where no service keeps it on (wlroots) |
 | Sign-in entry | `~/.config/autostart/app.farscreen.desktop` |
 | File dialog, links | FileChooser portal (GTK dialog as fallback), `xdg-open` |
@@ -72,15 +72,25 @@ for one start, and not beyond the end of a share or of the last session that wai
 a change or does not answer while something is sent, the pipeline goes back to what it showed, but only while the
 desktop still shares it (`CaptureTarget::Shared`): going back never opens a share, whatever is allowed. When the
 desktop ends that share while the dialog is open, sending ends at once and the dialog closes. The event
-`Shows` tells what is shown after each dialog. Until then sessions, pages and settings name the source
-from before, what is paused stays paused, and a change of the sound waits. After a refusal all that stays, so that
-the next start sends nothing else. What is paused never shows the screen as it is now (every system): a
-change of the sound waits for the end of the pause, and a receiver that comes back gets its still stream
-again or a new one that starts black. The new one also where a dialog was open, which closes with the old. Where
-others get the same stream live, the paused receiver itself stands still and loads nothing until it goes on.
-One that refuses to pause goes on live, and the command says so.
-After a yes the old picture goes within half a second, also when no new one
-comes.
+`Shows` tells what is shown after each dialog. Until then sessions and pages name the source from before, what is
+paused stays paused, and a change of the sound waits. Only `selectedSource` in `farscreen.json` names the wish
+already: a start after Farscreen was ended meanwhile asks for it again, and after a refusal the source from before
+is stored again, so that the next start sends nothing else.
+
+Sound alone is no share. A browser page gets nothing while the dialog is open and is named as connecting with the
+wish, while a receiver that fetches a stream keeps the sound. After a refusal the sound goes on for both
+(`back_to_sound` in sessions).
+
+What is paused never shows the screen as it is now (every system): a change of the sound waits for the end of the
+pause, and a receiver that comes back gets its still stream again or a new one that starts black. The new one also
+where a dialog was open, which closes with the old. Where others get the same stream live, the paused receiver itself
+stands still and loads nothing until it goes on. One that refuses to pause goes on live, and the command says so.
+Choosing once more what is sent already ends no pause, also when "something new" is then called `screen:portal`. If
+that takes back a wish whose dialog is open, the picture turns black. So does that of a receiver that is paused only
+while the dialog is open, also after a refusal: the capture that waits for the dialog has no picture to keep, only the
+encoder repeats one. Not so where others fetch the same stream.
+After a yes the old picture goes within half a second, also when no new one comes. A receiver that was paused beside
+others during the dialog then loads a stream of its own, which is black.
 "Choose another" counts once: when its last session has ended, `screen:portal` is selected again.
 One portal session per id is kept while a
 pipeline uses it and ten seconds longer, so that a recovery never asks again. A pipeline that waits for a
@@ -103,6 +113,15 @@ When PipeWire ends, `pipewiresrc` does not say so, so the capture watches the co
 end is then `VideoError::Interrupted` and not `SourceGone`: nobody has stopped anything, so engine
 reports it as `Internal`, sessions try again, and the restore token opens the share without a dialog.
 
+A buffer of `pipewiresrc` is only let go on the thread that brings it (`Held` in `capture/linux/pipewire.rs`). On any
+other thread the plugin can lock itself for ever, seen with the extra screen of GNOME, which sends empty buffers. So
+the pictures do not get into the appsink. Buffers go back when the next one comes, and where the desktop would have
+none left for that, the picture is copied at once.
+
+As a net under it, the capture asks every 5 s whether the plugin still gets the lock that it needs for everything.
+That works on a still screen too, from which no picture comes for hours. Without an answer for 10 s the share is
+closed, also as `Interrupted`: nobody gets it any more, its threads stay behind, and the next start opens another.
+
 ### Shortcuts on Wayland
 
 A desktop remembers a shortcut by its id. GNOME and Plasma both answer a known id at once with the keys they
@@ -121,9 +140,22 @@ and one more bind without a dialog drops the id that is not needed. Plasma names
 the desktop; `org.kde.kglobalaccel` tells them as Qt's numbers. GNOME puts them into a translated sentence,
 and what cannot be read out of it is looked up in dconf. Keys that cannot be read count as others.
 KWin never calls Shift with a digit or Plus, as it looks for the character without Shift, so these are
-refused on Plasma without asking. A dialog of GNOME can be answered after Farscreen has quit; the next start
+refused on Plasma without asking. So are letters and digits that no layout of the user has without Shift: the
+digits of a French keyboard, and letters where there is only a Russian layout. A dialog of GNOME can be answered after Farscreen has quit; the next start
 takes what it finds in dconf with the wanted keys. The state lists the shortcuts that do not work
 (`idleShortcuts`), and Settings says so beside their keys.
+
+Plasma's dialog ends with Farscreen, and the settings have the new keys by then. So the notes say which keys
+were asked for in place of others (`asked`), and the next start goes back to the old ones. GNOME and Plasma
+give the same keys to both shortcuts and call one of them. The one that has them already keeps them, and the
+other one is refused.
+
+The desktops, X11 and Windows look for the letter and not for its place, so Settings record the letter that
+the layout gives (`characterOf` in `src/ui/logic.ts`). Where that is no Latin one, the place on an American
+keyboard counts, as on X11 and GNOME. Digits go by their place, as French keyboards have them behind Shift.
+On a Turkish keyboard, Shift with the key of the dotless ı gives a plain I. The page cannot tell it from the
+other I, so the shortcut then works with the key of the i.
+Keys of the numeric pad are others for all of the Linux desktops, so there they are refused.
 
 An id that the desktop does not know opens a dialog, also at a start, for example after the user removed all
 shortcuts in the desktop's settings. So Farscreen first looks at what the desktop knows: Plasma lists it in
@@ -154,7 +186,13 @@ say it otherwise on Wayland, so `shell/src/display/startup.rs` sends the one req
 - **Ends in order** on SIGTERM, SIGINT and SIGHUP. What was ignored at the start (`nohup`) stays ignored.
   A second Ctrl+C ends it at once; a second SIGTERM does not.
 - **When the display dies** it ends in order too. On Wayland GDK then calls `_exit`, but writes a line first, and
-  our writer of GLib's log does not return from that before the shutdown is done (`ShellHandler::cut_off`).
+  our writer of GLib's log does not return from that before the shutdown is done (`ShellOptions::finish`).
+  GTK and GDK also wait inside their own functions, for the token that brings a window to the front for
+  example, and there some wait for ever once the connection has ended. The main loop does not turn again then.
+  So the thread `farscreen-lookout` watches the connections and the signals as well
+  (`shell/src/display/lookout.rs`). When one of them says that the program has to end and the main loop has not
+  begun with that after 2 s, or is not done 5 s after it began, the thread ends the program in order without
+  it. A main loop that only stands still is no reason.
 - **Memory.** glibc is held to 2 heaps, maps blocks from 1 MB on their own, and gives freed memory back
   when nothing is sent. Private memory, measured: about 15 MB in the tray, 8 MB after sending, 25 MB after
   the panel was open once, because GTK and WebKitGTK cannot be unloaded.

@@ -18,7 +18,7 @@ use gstreamer_video as gst_video;
 use parking_lot::MutexGuard;
 
 use super::super::outputs::tests::{SOCKET, compositor};
-use super::super::pipewire::tests::{DAMAGED, MARKED};
+use super::super::pipewire::tests::{DAMAGED, Hanging, LET_GO, MARKED};
 use super::*;
 use crate::capture::{Capture, CaptureTarget};
 use crate::device::{Device, adapter_of};
@@ -1043,6 +1043,81 @@ fn a_first_picture_from_long_ago_does_not_hold_up_the_others() {
     }));
 }
 
+/// Otherwise `pipewiresrc` can hang for good, see `Held` in `pipewire.rs`.
+#[test]
+#[ignore = "needs PipeWire"]
+fn buffers_go_back_on_the_thread_that_brings_them() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    LET_GO.lock().clear();
+    // One that is held for longer because it is damaged, and then others.
+    let marking = Marking::begin();
+    let capture = open(Choice::Last);
+    assert!(within(8000, || {
+        source.show(64, 48, RED);
+        std::thread::sleep(Duration::from_millis(300));
+        capture.latest().is_some()
+    }));
+    drop(marking);
+    let _wanted = capture.subscribe(None, 100);
+    for color in [GREEN, RED, GREEN] {
+        assert!(is_followed(&source, &capture, Size::new(64, 48), color));
+    }
+    let threads = LET_GO.lock().clone();
+    assert!(threads.len() > 3, "{threads:?}");
+    let right = |name: &String| name.starts_with("pipewiresrc");
+    assert!(threads.iter().all(right), "{threads:?}");
+}
+
+#[test]
+#[ignore = "needs PipeWire"]
+fn a_share_that_hangs_is_given_up_and_a_still_one_not() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    let other = Producer::new(&desktop, "still");
+    desktop.answers(Answer::Yes(desktop.node("still"), "one"));
+    let still = open(Choice::Virtual);
+    assert!(is_followed(&other, &still, Size::new(64, 48), RED));
+    desktop.answers(Answer::Yes(desktop.node("screen"), "two"));
+    let capture = open(Choice::Last);
+    assert!(is_followed(&source, &capture, Size::new(64, 48), RED));
+    desktop.hears("select 4 token - persist 2 cursor 2");
+    desktop.hears("start");
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+
+    let hanging = Hanging::begin();
+    source.show(64, 48, GREEN);
+    let since = Instant::now();
+    let limit = (ASK + Duration::from_secs(u64::from(ANSWER) + 2)).as_millis() as u64;
+    assert!(within(limit, || capture.is_closed()), "it goes on");
+    assert!(since.elapsed() > Duration::from_secs(u64::from(ANSWER)));
+    let failure = capture.failure();
+    assert!(
+        matches!(failure, Some(VideoError::Interrupted(_))),
+        "{failure:?}"
+    );
+    // Whoever starts now does not get it, also while it is still being taken down,
+    let capture = open_again(Choice::Last);
+    desktop.hears("select 3 token two persist 2 cursor 2");
+    desktop.hears("start");
+    desktop.hears("session closed");
+    assert!(is_followed(&source, &capture, Size::new(64, 48), GREEN));
+    // nor later, when it was left behind.
+    drop(capture);
+    let_go(Choice::Last);
+    desktop.hears("session closed");
+    let capture = open_again(Choice::Last);
+    desktop.hears("select 3 token two persist 2 cursor 2");
+    desktop.hears("start");
+    assert!(is_followed(&source, &capture, Size::new(64, 48), RED));
+    // The other one had no picture in all that time.
+    assert!(!still.is_closed());
+    assert!(is_followed(&other, &still, Size::new(64, 48), GREEN));
+    drop(hanging);
+}
+
 /// On a screen on which nothing moves, the portal for wlroots may send one picture only, and that one
 /// marked as damaged.
 #[test]
@@ -1450,7 +1525,10 @@ fn shared(log: &Log) -> usize {
 fn the_picture_before_does_not_stay_once_something_else_was_chosen() {
     let desktop = Desktop::with_pipewire();
     let source = Producer::new(&desktop, "screen");
-    let _silent = Producer::new(&desktop, "silent");
+    let silent = Producer::new(&desktop, "silent");
+    // Nobody listens yet, so nobody gets this one. Without any, the sink of newer PipeWire versions (1.6)
+    // does not answer those that come later, and cannot be stopped.
+    silent.show(64, 48, RED);
     for (pacing, paused) in [
         (Pacing::Live, false),
         (Pacing::Constant, false),

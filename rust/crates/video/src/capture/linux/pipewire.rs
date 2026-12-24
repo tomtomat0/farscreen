@@ -4,6 +4,7 @@
 //! that stays on the graphics card may have a layout that only the card can read. Each one is
 //! copied: PipeWire has few buffers, and the desktop waits when they are held.
 
+use std::ops::ControlFlow;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,12 +12,13 @@ use std::time::{Duration, Instant};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_app::gst_base;
 use gstreamer_video as gst_video;
 use gstreamer_video::VideoFormat;
 use parking_lot::Mutex;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use super::Picture;
 use super::outputs::transform_at;
@@ -52,13 +54,78 @@ pub(super) fn check_installed() -> Result<()> {
 /// Pictures of one node, from when it is opened until it is dropped.
 pub(super) struct Stream {
     pipeline: gst::Pipeline,
-    sink: gst_app::AppSink,
+    source: gst_base::BaseSrc,
+    newest: Arc<Mutex<Option<gst::Sample>>>,
     end: Arc<Mutex<Option<String>>>,
     turn: Arc<Mutex<Turn>>,
-    /// The connection to PipeWire. The element works on a copy of it.
-    _remote: OwnedFd,
+    /// Whether [`Stream::ask`] may still call the element. Held while it does.
+    open: Arc<Mutex<bool>>,
     /// Dropped last.
     _runtime: Runtime,
+}
+
+/// What lives as long as the pipeline does, which may be longer than its [`Stream`]: one that hangs cannot be
+/// stopped and stays behind.
+struct Held {
+    /// Every buffer that came, until nobody else has it any more. So the last reference is always dropped on
+    /// the thread that brings the pictures.
+    ///
+    /// On any other thread this ends in a deadlock now and then. For a buffer that comes back, `pipewiresrc`
+    /// locks its pool and then its loop. An empty buffer it throws away by itself, holding the loop, and
+    /// locks the pool for that (seen from 1.4.7 to 1.6.11). GNOME sends one whenever it has nothing to draw on
+    /// an extra screen.
+    buffers: Vec<gst::Buffer>,
+    /// The buffers of the desktop behind those that came, as addresses.
+    known: Vec<usize>,
+    /// What the pictures look like. With anything new, the desktop makes new buffers.
+    caps: Option<gst::Caps>,
+    /// The connection to PipeWire. The element works on a copy of it, but knows its connections by the number
+    /// of this one. Free too early, that number could lead the next stream to a connection that hangs.
+    _remote: OwnedFd,
+}
+
+impl Held {
+    /// To be called on the thread that brings the pictures. Returns what may go to others: the buffer, or a copy
+    /// of it.
+    fn keep(&mut self, buffer: gst::Buffer, caps: &gst::Caps) -> gst::Buffer {
+        self.buffers.retain_mut(|held| held.get_mut().is_none());
+        if self.caps.as_ref() != Some(caps) {
+            self.caps = Some(caps.clone());
+            self.known.clear();
+        }
+        let origin = buffer.meta::<gst::ParentBufferMeta>();
+        let origin = origin.map(|meta| meta.parent().as_ptr() as usize);
+        self.known
+            .extend(origin.filter(|at| !self.known.contains(at)));
+        // They go back when the next one comes. The desktop needs one for that, and may have only a few. This is
+        // so for the first picture, and hardly ever later. One that is damaged may be finished later, and
+        // what is on the card must be seen to be there.
+        let is_last = origin.is_some() && self.buffers.len() + 1 >= self.known.len();
+        let on_card = buffer.n_memory() > 0 && buffer.peek_memory(0).is_type(ON_CARD);
+        let damaged = buffer.flags().contains(gst::BufferFlags::CORRUPTED);
+        if is_last
+            && !on_card
+            && !damaged
+            && let Some(copy) = copy_of(&buffer)
+        {
+            return copy;
+        }
+        self.buffers.push(buffer.clone());
+        buffer
+    }
+}
+
+/// With memory of its own.
+fn copy_of(buffer: &gst::BufferRef) -> Option<gst::Buffer> {
+    let mut copy = buffer.copy_deep().ok()?;
+    // It would still keep the desktop's buffer.
+    copy.get_mut()?.foreach_meta_mut(|mut meta| {
+        ControlFlow::Continue(match meta.downcast_ref::<gst::ParentBufferMeta>() {
+            Some(_) => gst::buffer::BufferMetaForeachAction::Remove,
+            None => gst::buffer::BufferMetaForeachAction::Keep,
+        })
+    });
+    Some(copy)
 }
 
 impl Stream {
@@ -73,6 +140,7 @@ impl Stream {
         const WHAT: &str = "receive the screen";
         let runtime = Runtime::enter()?;
         let source = gst::ElementFactory::make(SOURCE).build().context(WHAT)?;
+        let source: gst_base::BaseSrc = source.downcast().ok().context(WHAT)?;
         for name in ["fd", "path", "stream-properties"] {
             if source.find_property(name).is_none() {
                 return Err(VideoError::System {
@@ -84,7 +152,7 @@ impl Stream {
         source.set_property("fd", remote.as_raw_fd());
         // Marked as old, but the number of a node is all that the portal tells.
         source.set_property("path", node.to_string());
-        set(&source, "client-name", "Farscreen");
+        set(source.upcast_ref(), "client-name", "Farscreen");
         // When the shared window is closed, PipeWire would look for something else to show, which
         // could be a camera.
         let stay = gst::Structure::builder("properties")
@@ -116,25 +184,18 @@ impl Stream {
         let news = Arc::clone(&wake);
         let (over, news_of_end) = (Arc::clone(&end), Arc::clone(&wake));
         let callbacks = gst_app::AppSinkCallbacks::builder()
-            // The picture stays in the sink until it is wanted, and a newer one takes its place.
-            .new_sample(move |_| {
-                news.notify_one();
-                Ok(gst::FlowSuccess::Ok)
-            })
             .eos(move |_| ended("the stream has ended".into(), &over, &news_of_end));
+        // It says which formats are wanted. The pictures do not get into it, see below.
         let sink = gst_app::AppSink::builder()
             .caps(&caps)
             .sync(false)
             .async_(false)
-            .enable_last_sample(false)
-            .max_buffers(1)
-            .drop(true)
             .callbacks(callbacks.build())
             .build();
 
         let pipeline = gst::Pipeline::new();
         pipeline
-            .add_many([&source, sink.upcast_ref()])
+            .add_many([source.upcast_ref(), sink.upcast_ref::<gst::Element>()])
             .context(WHAT)?;
         source.link(&sink).context(WHAT)?;
         // From this beginning on, times are those of CLOCK_MONOTONIC. Without a clock nothing waits for
@@ -147,17 +208,36 @@ impl Stream {
         tests::damage(&sink);
         let turn = Arc::new(Mutex::new(Turn::default()));
         let turned = Arc::clone(&turn);
-        if let Some(pad) = sink.static_pad("sink") {
-            pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-                if let Some(event) = info.event()
-                    && let gst::EventView::Tag(event) = event.view()
-                    && let Some(way) = event.tag().get::<gst::tags::ImageOrientation>()
-                {
-                    *turned.lock() = Turn::of(way.get());
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
+        let pad = sink.static_pad("sink").context(WHAT)?;
+        pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+            if let Some(event) = info.event()
+                && let gst::EventView::Tag(event) = event.view()
+                && let Some(way) = event.tag().get::<gst::tags::ImageOrientation>()
+            {
+                *turned.lock() = Turn::of(way.get());
+            }
+            gst::PadProbeReturn::Ok
+        });
+        let newest = Arc::new(Mutex::new(None));
+        let arrived = Arc::clone(&newest);
+        let held = Mutex::new(Held {
+            buffers: Vec::new(),
+            known: Vec::new(),
+            caps: None,
+            _remote: remote,
+        });
+        // The picture waits here until it is wanted, and a newer one takes its place.
+        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let (Some(buffer), Some(caps)) = (info.take_buffer(), pad.current_caps()) {
+                let old = arrived.lock().take();
+                drop(old);
+                let buffer = held.lock().keep(buffer, &caps);
+                let sample = gst::Sample::builder().buffer(&buffer).caps(&caps);
+                *arrived.lock() = Some(sample.build());
+                news.notify_one();
+            }
+            gst::PadProbeReturn::Handled
+        });
         let over = Arc::clone(&end);
         if let Some(bus) = pipeline.bus() {
             // Errors arrive at once, and nothing piles up on the bus.
@@ -175,10 +255,11 @@ impl Stream {
         // From here on, dropping it ends the stream.
         let stream = Self {
             pipeline,
-            sink,
+            source,
+            newest,
             end,
             turn,
-            _remote: remote,
+            open: Arc::new(Mutex::new(true)),
             _runtime: runtime,
         };
         if let Err(err) = stream.pipeline.set_state(gst::State::Playing) {
@@ -203,7 +284,33 @@ impl Stream {
 
     /// The newest picture, if there is one that was not taken yet.
     pub fn take(&self) -> Option<gst::Sample> {
-        self.sink.try_pull_sample(gst::ClockTime::ZERO)
+        self.newest.lock().take()
+    }
+
+    /// Answers as soon as the element has got the lock of its loop, which it needs for everything. When its
+    /// threads hang, one of them has that lock for ever and there is no answer. A screen on which nothing
+    /// moves looks the same otherwise, as no pictures come from it for hours.
+    ///
+    /// Asked for on a thread of its own, which stays behind without an answer.
+    pub fn ask(&self) -> oneshot::Receiver<()> {
+        let (tell, answer) = oneshot::channel();
+        let (source, open) = (self.source.clone(), Arc::clone(&self.open));
+        let asking = std::thread::Builder::new().name("farscreen-ask".into());
+        let asking = asking.spawn(move || {
+            let open = open.lock();
+            if *open && let Some(go_on) = source.class().as_ref().unlock_stop {
+                // SAFETY: the element is what this function of its class is for, and it is not stopped as
+                // long as `open` is held. It ends a standstill for a flush. There is none, so nothing but the
+                // lock is asked for.
+                unsafe { go_on(source.as_ptr()) };
+            }
+            drop(open);
+            let _ = tell.send(());
+        });
+        if let Err(err) = asking {
+            tracing::warn!(%err, "cannot see whether the stream of the screen still works");
+        }
+        answer
     }
 }
 
@@ -232,6 +339,11 @@ pub(super) async fn lost(remote: impl AsFd) {
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        // A question that is still on its way would tell the element to go on. One without an answer holds this
+        // for ever.
+        if let Some(mut open) = self.open.try_lock_for(CLOSE) {
+            *open = false;
+        }
         shut(&self.pipeline, "a stream of the screen", CLOSE);
     }
 }
@@ -654,14 +766,76 @@ pub(super) mod tests {
     pub(super) fn damage(sink: &gst_app::AppSink) {
         let pad = sink.static_pad("sink").unwrap();
         pad.add_probe(gst::PadProbeType::BUFFER, |_, info| {
-            if is_damaging()
-                && let Some(buffer) = info.buffer_mut()
-            {
-                buffer.make_mut().set_flags(gst::BufferFlags::CORRUPTED);
-                MARKED.fetch_add(1, Ordering::AcqRel);
+            if let Some(buffer) = info.buffer_mut() {
+                let buffer = buffer.make_mut();
+                if is_damaging() {
+                    buffer.set_flags(gst::BufferFlags::CORRUPTED);
+                    MARKED.fetch_add(1, Ordering::AcqRel);
+                }
+                gst::ParentBufferMeta::add(buffer, &gst::Buffer::from_slice(Witness));
             }
             gst::PadProbeReturn::Ok
         });
+    }
+
+    /// Goes with a buffer and sees which thread lets go of it.
+    struct Witness;
+
+    /// The names of those threads.
+    pub static LET_GO: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl AsRef<[u8]> for Witness {
+        fn as_ref(&self) -> &[u8] {
+            &[]
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            let name = std::fs::read_to_string("/proc/thread-self/comm").unwrap();
+            LET_GO.lock().push(name);
+        }
+    }
+
+    /// Makes the next `pipewiresrc` that gets a picture hang while it holds the lock of its loop, as in the
+    /// deadlock that [`Held`] is about, until this is dropped.
+    pub struct Hanging {
+        end: Option<std::sync::mpsc::Sender<()>>,
+        spy: Option<gst::log::DebugLogFunction>,
+    }
+
+    impl Hanging {
+        pub fn begin() -> Self {
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let ended = Mutex::new(Some(ended));
+            let category = gst::DebugCategory::get(SOURCE).unwrap();
+            // It writes this line where it holds the lock.
+            let spy = gst::log::add_log_function(move |from, _, _, _, _, _, message| {
+                let is_it = from.name() == SOURCE
+                    && (message.get()).is_some_and(|text| text.starts_with("got new buffer"));
+                // Taken out first, so that the others can go on.
+                let first = if is_it { ended.lock().take() } else { None };
+                if let Some(ended) = first {
+                    let _ = ended.recv();
+                }
+            });
+            category.set_threshold(gst::DebugLevel::Log);
+            Self {
+                end: Some(end),
+                spy: Some(spy),
+            }
+        }
+    }
+
+    impl Drop for Hanging {
+        fn drop(&mut self) {
+            gst::DebugCategory::get(SOURCE).unwrap().reset_threshold();
+            // The spy must return first, as newer GStreamer versions (1.28) wait here until it has.
+            self.end.take();
+            if let Some(spy) = self.spy.take() {
+                gst::log::remove_log_function(spy);
+            }
+        }
     }
 
     fn layout(offset: usize, stride: usize, crop: Rect) -> Layout {
@@ -913,5 +1087,40 @@ pub(super) mod tests {
         let mut wanted = vec![0; 16];
         (wanted[3], wanted[12]) = (7, 7);
         assert_eq!(look(&mut held), Some(wanted));
+    }
+
+    /// They go back only when another one comes, for which the desktop needs one.
+    #[test]
+    fn the_desktop_always_has_a_buffer_left() {
+        let _runtime = Runtime::enter().unwrap();
+        let caps = gst::Caps::new_empty_simple("video/x-raw");
+        for size in 1..5 {
+            let mut held = Held {
+                buffers: Vec::new(),
+                known: Vec::new(),
+                caps: None,
+                _remote: std::fs::File::open("/dev/null").unwrap().into(),
+            };
+            let mut pool: Vec<_> = (0..size).map(|i| gst::Buffer::from_slice([i])).collect();
+            let mut in_use = Vec::new();
+            let mut copies = 0;
+            for turn in 0..40 {
+                let free = (pool.iter_mut()).position(|buffer| buffer.get_mut().is_some());
+                let origin = pool.remove(free.expect("none is left"));
+                let mut buffer = gst::Buffer::from_slice([7, turn]);
+                gst::ParentBufferMeta::add(buffer.get_mut().unwrap(), &origin);
+                pool.push(origin);
+                let given = held.keep(buffer, &caps);
+                assert_eq!(given.map_readable().unwrap().as_slice(), [7, turn]);
+                let is_copy = given.meta::<gst::ParentBufferMeta>().is_none();
+                copies += usize::from(is_copy && turn >= 10);
+                // One is waiting and another one is being read.
+                in_use.push(given);
+                if in_use.len() > 1 {
+                    in_use.remove(0);
+                }
+            }
+            assert_eq!(copies == 0, size > 2, "{copies} copies with {size} buffers");
+        }
     }
 }

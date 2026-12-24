@@ -4,6 +4,7 @@ use super::bus::{Calls, Options, PORTAL_PATH, answer, calls, emit_closed, reques
 use super::*;
 use crate::input::linux::caps::CapsLock;
 use crate::input::linux::chars::char_key;
+use crate::input::linux::kwin;
 use crate::input::linux::portal::{PortalSink, PortalTiming};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -104,10 +105,16 @@ impl Gnome {
         self.tell("mru-sources", order).await;
     }
 
+    /// Whether each window has a layout of its own.
+    async fn per_window(&self, on: bool) {
+        self.lock().per_window = on;
+        self.tell("per-window", on).await;
+    }
+
     /// Both parts of the portal say it.
-    async fn tell(&self, key: &str, value: Sources) {
+    async fn tell(&self, key: &str, value: impl Into<Value<'static>>) {
         let settings = "org.freedesktop.portal.Settings";
-        let body = ("org.gnome.desktop.input-sources", key, Value::from(value));
+        let body = ("org.gnome.desktop.input-sources", key, value.into());
         for _ in 0..2 {
             let name = "SettingChanged";
             let told = self
@@ -382,7 +389,10 @@ impl Setup {
         let (session, system) = (self.bus.bus(), self.bus.bus());
         let caps_lock = CapsLock {
             lights: self.lights(),
-            kde: vec![self.kxkbrc()],
+            kde: kwin::Settings {
+                files: vec![self.kxkbrc()],
+                ..kwin::Settings::default()
+            },
         };
         let (token, caps_lock) = (Some(self.token()), Some(caps_lock));
         let sink = PortalSink::new(session, system, token, self.gnome, caps_lock, timing);
@@ -716,7 +726,7 @@ async fn on_kde_letters_arrive_as_they_are_whether_the_layout_has_them_or_not() 
         &'static str,
         &'static str,
     );
-    let cases: [Case; 9] = [
+    let cases: [Case; 11] = [
         (
             &[US],
             0,
@@ -740,13 +750,18 @@ async fn on_kde_letters_arrive_as_they_are_whether_the_layout_has_them_or_not() 
         (&[US], 0, "6.6.4", "LayoutList=us", "Hello äß Éa", ""),
         (&[DE], 0, "5.27.12", "LayoutList=de", "Grün Öl", ""),
         (&[US, DE], 1, "6.3.6", "LayoutList=us,de", "ö日Öa", ""),
+        // No file, as before the first change of the settings.
+        (&[DE], 0, "6.6.7", "", "Schöne Käse, Zoë é ß", "ß"),
+        (&[US, DE], 1, "6.6.7", "", "Äöa 日", ""),
         // Nobody knows the variant.
         (&[DE], 0, "6.6.7", "LayoutList=fr", "Aa1 äß", "äß"),
     ];
     for (layouts, active, version, file, text, lost) in cases {
         let s = Setup::new(Some(0)).await;
         s.caps_lock(true);
-        std::fs::write(s.kxkbrc(), format!("[Layout]\n{file}\n")).unwrap();
+        if !file.is_empty() {
+            std::fs::write(s.kxkbrc(), format!("[Layout]\n{file}\n")).unwrap();
+        }
         let plasma = || Plasma {
             layouts,
             active,
@@ -966,6 +981,30 @@ async fn a_layout_that_was_removed_and_added_again_is_not_taken_for_the_active_o
     gnome.set(&["pl", "us", "de"]).await;
     gnome.set(&["pl", "us"]).await;
     assert!(expect("x^", &["78", "5e"]).await.is_empty());
+    drop(input.close());
+}
+
+/// The layout of the window with the focus stays active then. GNOME has written down the one that was switched
+/// to last, in another window.
+#[tokio::test(flavor = "local")]
+async fn after_one_layout_per_window_nobody_knows_the_active_one() {
+    let mut s = Setup::new(Some(0)).await;
+    let gnome = s.gnome(&["us+intl", "pl"]).await;
+    let (input, deps) = s.input();
+    // Until the layouts are watched.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    gnome.per_window(true).await;
+    gnome.switch("pl", true).await;
+    gnome.per_window(false).await;
+    type_and_expect(&s, &input, "x^ł", &["78", "1b3"]).await;
+    until("the notices", || deps.notices.list().len() == 2).await;
+    let said = deps.notices.list();
+    assert!(said.iter().all(|n| n.text.contains("helps): ")), "{said:?}");
+    gnome.switch("us+intl", true).await;
+    type_and_expect(&s, &input, "xé", &["78", "e9"]).await;
+    gnome.switch("pl", true).await;
+    type_and_expect(&s, &input, "x^ł", &["78", "5e", "1b3"]).await;
+    assert_eq!(deps.notices.list().len(), 2);
     drop(input.close());
 }
 

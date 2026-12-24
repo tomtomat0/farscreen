@@ -173,7 +173,7 @@ pub fn run() -> i32 {
         return 0;
     }
 
-    let log = Rc::new(log);
+    let log = Arc::new(log);
     let code = run_threads(profile, lock, starts, log.clone());
     drop(log);
     code
@@ -181,7 +181,7 @@ pub fn run() -> i32 {
 
 /// Starts the core thread, then the shell on this one, and waits for both to end.
 #[cfg_attr(windows, allow(unused_variables))]
-fn run_threads(profile: Profile, lock: LockFile, starts: Starts, log: Rc<Option<Log>>) -> i32 {
+fn run_threads(profile: Profile, lock: LockFile, starts: Starts, log: Arc<Option<Log>>) -> i32 {
     let (to_core, inbox) = mpsc::channel(INBOX);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let shell_cell = Arc::new(OnceLock::new());
@@ -235,20 +235,21 @@ fn run_threads(profile: Profile, lock: LockFile, starts: Starts, log: Rc<Option<
             shell: shell_cell.clone(),
             #[cfg(target_os = "linux")]
             asleep: std::cell::Cell::new(false),
-            // What follows below, for when the shell does not return.
-            #[cfg(target_os = "linux")]
-            finish: {
-                let (to_core, watchdog) = (to_core.clone(), watchdog.clone());
-                Box::new(move || {
-                    quit_core(&to_core, &watchdog);
-                    let _ = core_ended.recv();
-                    if let Some(log) = &*log {
-                        log.flush();
-                    }
-                    system::end_process(0);
-                })
-            },
         };
+        // What follows below, for when the shell does not return.
+        #[cfg(target_os = "linux")]
+        {
+            let (to_core, watchdog) = (to_core.clone(), watchdog.clone());
+            let core_ended = parking_lot::Mutex::new(core_ended);
+            options.finish = Arc::new(move || {
+                quit_core(&to_core, &watchdog);
+                let _ = core_ended.lock().recv();
+                if let Some(log) = &*log {
+                    log.flush();
+                }
+                system::end_process(0);
+            });
+        }
         match Shell::new(options, desktop) {
             Ok(shell) => {
                 let handle = shell.handle();

@@ -88,6 +88,11 @@ impl Desktop {
             .env_remove("XDG_SESSION_TYPE");
     }
 
+    /// The X server answers nobody any more.
+    pub fn stop_display(&self) {
+        signal(&self.server.as_ref().expect("it runs").0, libc::SIGSTOP);
+    }
+
     /// The X server ends, as when it crashes or the user is signed out by force.
     pub fn end_display(&mut self) {
         self.server = None;
@@ -221,6 +226,11 @@ impl Compositor {
             .env("DBUS_SYSTEM_BUS_ADDRESS", nowhere)
             .env("PULSE_SERVER", "unix:/nonexistent")
             .env_remove("DISPLAY");
+    }
+
+    /// It answers nobody any more.
+    pub fn stop(&self) {
+        signal(&self.server.as_ref().expect("it runs").0, libc::SIGSTOP);
     }
 
     /// It crashes.

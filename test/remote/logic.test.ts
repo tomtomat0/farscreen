@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import { InputBatcher, TrackpadGestures } from '../../src/web/remote/gestures.ts'
 import type { InputCommand, Timers } from '../../src/web/remote/gestures.ts'
 import {
-  describeReceiver, dialogHint, displayLabel, effectiveSource, fitFor, formatTime, hasPicture, modifierLabel, moveCommand, nextRepeat, pictureUrl,
-  positionAt, previewIds, sortReceivers, sourcePhrase, splitText,
+  describeReceiver, dialogHint, displayLabel, effectiveSource, fitFor, formatTime, hasPicture, isSending, modifierLabel, moveCommand, nextRepeat, pictureUrl,
+  positionAt, previewIds, sendingTitle, sortReceivers, sourcePhrase, splitText,
 } from '../../src/web/remote/logic.ts'
 import { isKey, keyStore, normalizeCode, phoneName, readHashKey } from '../../src/web/remote/pairing.ts'
 import type { StorageLike } from '../../src/web/remote/pairing.ts'
@@ -147,6 +147,28 @@ test('sources that the computer asks about: named, without a picture until sent,
   assert.deepEqual(previewIds(state), ['screen:portal'])
   assert.deepEqual(state.sources.map(s => hasPicture(state, s)), [true, false, false])
   assert.ok(sampleState().sources.every(s => hasPicture(sampleState(), s)))
+})
+
+test('what may still wait for the dialog of the computer is not called sent', () => {
+  const state = waylandState()
+  const session = {
+    id: 's', receiverId: 'cast:living', source: { kind: 'display' as const, sourceId: 'screen:portal-virtual' }, state: 'connecting' as const,
+    transport: null, latency: null, startedAt: 1, volume: null, muted: false,
+  }
+  const title = (...sessions: (typeof state.sessions)[number][]): string => {
+    state.sessions = sessions
+    assert.equal(isSending(state), sendingTitle(state) === 'Sending now')
+    return sendingTitle(state)
+  }
+  assert.equal(title(session), 'Connecting')
+  // The page of the receiver was loaded again meanwhile.
+  assert.equal(title({ ...session, state: 'reconnecting' }), 'Connecting')
+  assert.equal(title({ ...session, state: 'active' }), 'Sending now')
+  assert.equal(title(session, { ...session, state: 'active' }), 'Sending now')
+  assert.equal(title({ ...session, state: 'paused' }), 'Paused')
+  // Nobody is asked about these.
+  assert.equal(title({ ...session, source: { kind: 'audio' } }), 'Sending now')
+  assert.equal(title({ ...session, source: { kind: 'display', sourceId: 'screen:1' }, state: 'reconnecting' }), 'Sending now')
 })
 
 test('the key between Ctrl and Alt has the name it has on the computer', () => {

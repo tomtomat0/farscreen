@@ -146,9 +146,9 @@ pub(crate) trait Host {
     fn changed(&self);
     /// What `session` captured is gone, or could not even be started: then it was not `running`.
     fn source_ended(&self, session: &Rc<Session>, source: SourceSpec, reason: &str, running: bool);
-    /// This session shows something else than the user wished for with `wish`. `declined`: because the
+    /// `session` shows something else than the user wished for with `wish`. `declined`: because the
     /// desktop's dialog was closed without that choice, or nobody answered it.
-    fn shows_instead(&self, wish: &SourceSpec, declined: bool);
+    fn shows_instead(&self, session: &Session, wish: &SourceSpec, declined: bool);
     /// The connection of `session` was lost while the desktop asked about its wish, and with it the dialog.
     /// Now it starts again.
     fn asks_again(&self, session: &Rc<Session>);
@@ -224,6 +224,10 @@ impl Delivery {
         matches!(self.kind, Kind::Stream { paused_by_receiver, .. } if !paused_by_receiver)
     }
 
+    fn has_old_picture(&self) -> bool {
+        matches!(self.kind, Kind::Stream { old_picture, .. } if old_picture)
+    }
+
     /// The receiver has nothing to play until it loads the stream again.
     fn must_load(&self) -> bool {
         self.may_load() && matches!(self.kind, Kind::Stream { cut_off: true, .. })
@@ -256,6 +260,8 @@ enum Kind {
         fetched: bool,
         /// The stream has ended the connection of the receiver since it was loaded.
         cut_off: bool,
+        /// The receiver stands still at a picture of another source than the stream has now.
+        old_picture: bool,
     },
     Url {
         request: LoadRequest,
@@ -354,8 +360,8 @@ impl Timers {
 
 struct State {
     desired: SourceSpec,
-    /// What the desktop shared last for this receiver, while `desired` was not shown yet. The receiver
-    /// still gets it as long as there is a delivery.
+    /// What the desktop shared last for this receiver, or the sound alone that it got, while `desired` was
+    /// not shown yet. The receiver still gets it as long as there is a delivery.
     before: Option<SourceSpec>,
     /// The delivery was switched to `desired`, and the desktop may still ask about that.
     asked: bool,
@@ -715,6 +721,21 @@ impl Session {
         self.st.borrow().asked
     }
 
+    /// It is paused and has the picture of `source` already, only by another name. It keeps both: under the
+    /// new name there would be another pipeline without that picture. Not where others share the stream, which
+    /// change it for all.
+    pub fn keeps(&self, source: &SourceSpec) -> bool {
+        let st = self.st.borrow();
+        let own = (st.delivery.as_ref()).is_some_and(|d| match d.kind {
+            Kind::Stream {
+                paused_by_receiver, ..
+            } => !paused_by_receiver,
+            _ => true,
+        });
+        let paused = st.paused && own && st.wish_shown && !st.resuming;
+        paused && !st.desired.is_same(source) && is_again(&st.desired, source)
+    }
+
     /// Sound alone is the same for every screen. Calls it by the name of the one that is shown elsewhere.
     pub fn rename_sound(&self, wish: &SourceSpec, shown: &SourceSpec) {
         let mut st = self.st.borrow_mut();
@@ -819,7 +840,8 @@ impl Session {
     // ---- wishes ---------------------------------------------------------------------------------
 
     /// Show `source`, connecting first if needed. A source shows up unpaused, but not before the desktop has
-    /// agreed to it: until then, and if somebody declines, what is paused is still what it was.
+    /// agreed to it: until then, and if somebody declines, what is paused is still what it was. So is what is
+    /// sent already and only chosen again.
     pub fn show(&self, source: SourceSpec) {
         {
             let mut st = self.st.borrow_mut();
@@ -828,10 +850,13 @@ impl Session {
             }
             let shown = (st.wish_shown && st.delivery.is_some()).then(|| st.desired.clone());
             let asks = |s: &SourceSpec| s.portal().is_some();
+            let before = st.before.take().or(shown);
+            let again = before.as_ref().is_some_and(|s| is_again(s, &source));
             // Everything else shows up at once.
-            st.before = (st.before.take().or(shown)).filter(|s| asks(s) && asks(&source));
-            st.unpause = st.paused && st.before.is_some();
-            st.paused = st.unpause;
+            let returns = |s: &SourceSpec| asks(s) || *s == SourceSpec::Audio;
+            st.before = before.filter(|s| returns(s) && asks(&source));
+            st.unpause = st.paused && !again && st.before.is_some();
+            st.paused &= again || st.unpause;
             st.wish_shown &= st.desired.is_same(&source);
             // Of a file, that says nothing about a screen.
             st.only_sound &= asks(&st.desired);
@@ -1271,6 +1296,10 @@ impl Session {
             desired,
             SourceSpec::Display { .. } | SourceSpec::Window { .. }
         );
+        if error.code == ErrorCode::SourceGone && self.back_to_sound() {
+            // Whoever waits for the wish hears when the sound is there again.
+            return;
+        }
         if error.code == ErrorCode::SourceGone && desktop {
             // The manager captures it again when it is still listed, or ends the sessions.
             tracing::info!(
@@ -1285,6 +1314,26 @@ impl Session {
             self.handle_failure(&error);
         }
         self.settle(Err(error));
+    }
+
+    /// The desktop shares nothing for the wish, but there was sound alone before it, which needs nobody's
+    /// answer. Returns whether that goes on. A pipeline that shows something goes back by itself, but the one
+    /// with the sound may be gone.
+    fn back_to_sound(&self) -> bool {
+        let wish = {
+            let mut st = self.st.borrow_mut();
+            let Some(before) = st.before.take_if(|s| *s == SourceSpec::Audio) else {
+                return false;
+            };
+            st.unpause = false;
+            st.resuming = false;
+            std::mem::replace(&mut st.desired, before)
+        };
+        self.apply();
+        if let Some(host) = self.host() {
+            host.shows_instead(self, &wish, true);
+        }
+        true
     }
 
     fn handle_failure(self: &Rc<Self>, error: &FarscreenError) {
@@ -1600,14 +1649,27 @@ impl Session {
         if followed {
             st.asked = false;
         }
+        let mut reload = false;
         if followed && wanted.as_ref() == Some(&shown.source_id) {
-            st.before = None;
+            let before = st.before.take();
             st.wish_shown = true;
             if std::mem::take(&mut st.unpause) && shown.instead_of.is_none() {
                 st.paused = false;
                 let reply = None;
                 let kind = ControlKind::Pause(false);
                 st.controls.push_back(Control { kind, reply });
+            }
+            // The pictures change in the stream, but not on a receiver that stands still.
+            if st.paused
+                && before.is_some_and(|s| !is_again(&s, &st.desired))
+                && let Kind::Stream {
+                    paused_by_receiver: true,
+                    old_picture,
+                    ..
+                } = &mut d.kind
+            {
+                *old_picture = true;
+                reload = true;
             }
         } else if followed && wanted == planned {
             instead = Some(std::mem::replace(&mut st.desired, now));
@@ -1621,8 +1683,13 @@ impl Session {
         }
         drop(state);
         match (instead, self.host()) {
-            (Some(wish), Some(host)) => host.shows_instead(&wish, shown.instead_of.is_some()),
+            (Some(wish), Some(host)) => {
+                host.shows_instead(self, &wish, shown.instead_of.is_some());
+            }
             _ => self.changed(),
+        }
+        if reload {
+            self.apply();
         }
         self.refresh();
     }
@@ -2360,6 +2427,18 @@ impl Session {
             self.notice(NoticeLevel::Error, format!("{}: {broken}", self.name()));
             drop(self.close());
         }
+    }
+}
+
+/// Whether `next` is only another choice of what `now` says that is sent, about which the desktop has nothing
+/// to ask. What was new then is what was chosen last by now.
+fn is_again(now: &SourceSpec, next: &SourceSpec) -> bool {
+    use PortalSource::{Chosen, New, Virtual};
+    match next.portal() {
+        Some(New) => false,
+        Some(Chosen) => matches!(now.portal(), Some(New | Chosen)),
+        Some(Virtual) => now.portal() == Some(Virtual),
+        None => (now, next) == (&SourceSpec::Audio, &SourceSpec::Audio),
     }
 }
 

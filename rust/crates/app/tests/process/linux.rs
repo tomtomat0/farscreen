@@ -2,7 +2,7 @@
 //! the real shell run on an X server of the test's own.
 
 use super::support::linux::{Compositor, Desktop, Login, is_private, signal, wait_until};
-use super::support::{EXE, Farscreen, QUIT_LIMIT, START_LIMIT, log, not_first_run};
+use super::support::{EXE, FOCUS, Farscreen, QUIT_LIMIT, START_LIMIT, log, not_first_run};
 use farscreen_core::testing::TempFolder;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -288,6 +288,61 @@ fn the_end_of_the_compositor_ends_the_program_in_order() {
         let log = log(data.path());
         assert!(log.contains("the display is gone"), "{log}");
     }
+}
+
+/// To bring a window to the front, GDK asks the compositor for a token and waits for it, also once the
+/// connection has ended. The main loop does not turn again then, and no signal reaches it.
+#[test]
+fn a_window_that_waits_for_the_compositor_does_not_hold_up_the_end() {
+    for crashes in [true, false] {
+        let Some(mut compositor) = Compositor::start() else {
+            return;
+        };
+        let data = TempFolder::new();
+        not_first_run(data.path());
+        let mut app = Farscreen::start_with(data.path(), 4906, &["--show-panel", FOCUS], |c| {
+            compositor.environment(c);
+        });
+        app.report("ready", START_LIMIT);
+        app.until("listening", START_LIMIT, listens);
+        let pid = app.child.id();
+        wait_until("GTK", || compositor.connections(pid).len() > 1);
+        app.watch(Duration::from_secs(1));
+        compositor.stop();
+        let mut again = Command::new(EXE);
+        again.args(["--show-panel", "--instance", &app.instance]);
+        again.arg("--data-dir").arg(data.path());
+        compositor.environment(&mut again);
+        // The panel may have opened only now, and then nobody answers this one.
+        let mut again = again.spawn().unwrap();
+        app.watch(Duration::from_millis(500));
+        let _ = again.kill();
+        let _ = again.wait();
+        if crashes {
+            compositor.end();
+        } else {
+            signal(&app.child, libc::SIGTERM);
+        }
+        ended_in_order(&mut app, data.path());
+        let log = log(data.path());
+        assert!(log.contains("the windows do not answer"), "{log}");
+    }
+}
+
+/// The same on X11, where nearly every call waits for the server.
+#[test]
+fn a_signal_ends_the_program_while_the_x_server_does_not_answer() {
+    let Some(desktop) = Desktop::start() else {
+        return;
+    };
+    let data = TempFolder::new();
+    let mut app = with_shell(&desktop, data.path(), 4907, &["--show-panel"]);
+    wait_until("the panel", || desktop.panel(app.child.id()).is_some());
+    desktop.stop_display();
+    app.send(json!({ "control": "showPanel" }));
+    app.watch(Duration::from_millis(500));
+    signal(&app.child, libc::SIGTERM);
+    ended_in_order(&mut app, data.path());
 }
 
 /// A panic on the core thread ends the program, tray included, instead of leaving an icon whose

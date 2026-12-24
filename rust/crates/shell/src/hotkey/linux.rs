@@ -2,12 +2,16 @@
 
 use std::cell::{Cell, RefCell};
 
+use gtk::gdk;
 use x11rb::{
     connection::Connection,
     errors::ReplyError,
     protocol::{
         ErrorKind, Event,
-        xproto::{ConnectionExt, GrabMode, KeyPressEvent, Keycode, Keysym, ModMask, Window},
+        xkb::{self, ConnectionExt as _},
+        xproto::{
+            ConnectionExt, GrabMode, KeyPressEvent, Keycode, Keysym, Mapping, ModMask, Window,
+        },
     },
     rust_connection::RustConnection,
 };
@@ -15,6 +19,9 @@ use x11rb::{
 use super::{ALT, CONTROL, F1, Hotkey, NUMPAD0, SHIFT, SUPER, named_key, parse};
 use crate::error::ShellError;
 
+/// Why the second one does not work where both shortcuts have the same keys.
+pub(crate) const SAME_KEYS: &str = "the other shortcut has the same keys";
+const PICK_OTHERS: &str = "pick a different shortcut in Settings";
 const NUM_LOCK: Keysym = 0xff7f;
 const ALT_L: Keysym = 0xffe9;
 const SUPER_L: Keysym = 0xffeb;
@@ -30,6 +37,8 @@ pub(crate) struct Grabs {
     held: RefCell<Vec<Held>>,
     /// The ids of those that were refused the last time.
     refused: RefCell<Vec<u16>>,
+    /// The X server was asked to tell when the user switches between keyboard layouts.
+    follows: Cell<bool>,
     /// Key and time of the last release, see `pressed`.
     released: Cell<(Keycode, u32)>,
 }
@@ -77,6 +86,9 @@ impl Grabs {
         root: Window,
         hotkeys: Vec<(u16, Hotkey)>,
     ) -> GrabNews {
+        if !hotkeys.is_empty() && !self.follows.replace(true) && follow_layout(x).is_err() {
+            tracing::info!("the X server does not tell about keyboard layouts");
+        }
         let plan = Self::plan(x, &hotkeys);
         self.wanted.replace(hotkeys);
         self.carry_out(x, root, plan)
@@ -91,7 +103,11 @@ impl Grabs {
         if keys.iter().copied().eq(self.asked.borrow().iter()) {
             return GrabNews::default();
         }
-        self.carry_out(x, root, plan)
+        // Whoever switches between two layouts would hear of the same refusal each time.
+        let known = self.refused.borrow().clone();
+        let mut news = self.carry_out(x, root, plan);
+        news.refused.retain(|(id, _)| !known.contains(id));
+        news
     }
 
     /// Which keys the hotkeys are at the moment.
@@ -130,6 +146,11 @@ impl Grabs {
         for (id, place) in plan {
             let taken = place.and_then(|held| {
                 self.asked.borrow_mut().push(held);
+                // The X server gives the same keys twice to one program, and only one would work.
+                let is_same = |h: &Held| (h.code, h.modifiers) == (held.code, held.modifiers);
+                if self.held.borrow().iter().any(is_same) {
+                    return Err(ShellError::system(SAME_KEYS, PICK_OTHERS));
+                }
                 grab(x, root, &held).map(|()| held)
             });
             match taken {
@@ -189,10 +210,35 @@ fn grab(x: &RustConnection, root: Window, held: &Held) -> Result<(), ShellError>
     Err(match error {
         ReplyError::X11Error(e) if e.error_kind == ErrorKind::Access => ShellError::system(
             "another program or the desktop already uses it",
-            "pick a different shortcut in Settings",
+            PICK_OTHERS,
         ),
         other => ShellError::system("the X server refused it", other),
     })
+}
+
+/// Asks for the news of `is_layout_news`. After that the X server may leave out those of its core.
+fn follow_layout(x: &RustConnection) -> Result<(), ReplyError> {
+    x.xkb_use_extension(1, 0)?.reply()?;
+    let group = xkb::StatePart::GROUP_STATE;
+    let details = xkb::SelectEventsAux::new().state_notify(xkb::SelectEventsAuxStateNotify {
+        affect_state: group,
+        state_details: group,
+    });
+    let whole = xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY;
+    let symbols = xkb::MapPart::KEY_SYMS | xkb::MapPart::MODIFIER_MAP;
+    let none = xkb::EventType::default();
+    let keyboard = xkb::ID::USE_CORE_KBD.into();
+    x.xkb_select_events(keyboard, none, whole, symbols, symbols, &details)?
+        .check()
+}
+
+/// The user has another keyboard layout, or switches between those that there are.
+pub(crate) fn is_layout_news(event: &Event) -> bool {
+    match event {
+        Event::MappingNotify(e) => e.request != Mapping::POINTER,
+        Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) | Event::XkbStateNotify(_) => true,
+        _ => false,
+    }
 }
 
 /// Which keys the layout has where, and which bits the modifiers are.
@@ -200,6 +246,8 @@ struct Keyboard {
     first: Keycode,
     per_code: usize,
     symbols: Vec<Keysym>,
+    /// Those of each key in the layout that the user has switched to.
+    active: Vec<Vec<Keysym>>,
     alt: u16,
     meta: u16,
     num_lock: u16,
@@ -216,6 +264,7 @@ impl Keyboard {
             first,
             per_code: symbols.keysyms_per_keycode.into(),
             symbols: symbols.keysyms,
+            active: active_symbols(x).unwrap_or_default(),
             alt: 0,
             meta: 0,
             num_lock: 0,
@@ -241,14 +290,21 @@ impl Keyboard {
             .map(|(i, _)| self.first + i as Keycode)
     }
 
-    /// The key with this symbol; a key that has it without Shift comes first.
+    /// The key with this symbol; one of the layout that the user has now comes first, then a key that has
+    /// it without Shift.
     fn code(&self, key: u32) -> Option<Keycode> {
         let wanted = symbols(key);
-        let keys = || self.symbols.chunks(self.per_code.max(1)).enumerate();
-        let plain = keys().find(|(_, s)| s.first().is_some_and(|s| wanted.contains(s)));
-        let found = plain.or_else(|| keys().find(|(_, s)| s.iter().any(|s| wanted.contains(s))));
+        let find = |keys: Vec<&[Keysym]>| {
+            let is_plain = |s: &&[Keysym]| s.first().is_some_and(|s| wanted.contains(s));
+            let has_it = |s: &&[Keysym]| s.iter().any(|s| wanted.contains(s));
+            let plain = keys.iter().position(is_plain);
+            plain.or_else(|| keys.iter().position(has_it))
+        };
+        let active = self.active.iter().map(Vec::as_slice).collect();
+        let found =
+            find(active).or_else(|| find(self.symbols.chunks(self.per_code.max(1)).collect()));
         found
-            .map(|(i, _)| self.first + i as Keycode)
+            .map(|i| self.first + i as Keycode)
             .or_else(|| latin_place(key))
     }
 
@@ -259,6 +315,45 @@ impl Keyboard {
             | has(ALT, self.alt)
             | has(SUPER, self.meta)
     }
+}
+
+/// The symbols of each key in the layout that the user has switched to. Of the core, only those of the
+/// first two are at a known place.
+fn active_symbols(x: &RustConnection) -> Result<Vec<Vec<Keysym>>, ReplyError> {
+    let keyboard = xkb::ID::USE_CORE_KBD.into();
+    let (none, symbols) = (xkb::MapPart::default(), xkb::MapPart::KEY_SYMS);
+    let (first, last) = (x.setup().min_keycode, x.setup().max_keycode);
+    let count = last - first + 1;
+    let state = x.xkb_get_state(keyboard)?;
+    let map = x.xkb_get_map(
+        keyboard,
+        none,
+        symbols,
+        0,
+        0,
+        first,
+        count,
+        0,
+        0,
+        0,
+        0,
+        xkb::VMod::default(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )?;
+    let group = usize::from(u8::from(state.reply()?.group));
+    let keys = map.reply()?.map.syms_rtrn.unwrap_or_default();
+    let symbols = |key: xkb::KeySymMap| {
+        // A key that is the same in all layouts has only one.
+        let groups = usize::from(key.group_info & 0xf).max(1);
+        let mut layouts = key.syms.chunks(usize::from(key.width).max(1));
+        layouts.nth(group % groups).unwrap_or_default().to_vec()
+    };
+    Ok(keys.into_iter().map(symbols).collect())
 }
 
 /// Where a letter is on an American keyboard, for layouts without Latin letters.
@@ -495,6 +590,19 @@ pub(crate) fn is_shifted_character(hotkey: &Hotkey) -> bool {
     hotkey.modifiers & SHIFT != 0 && matches!(hotkey.key, 0x30..=0x39 | 0xbb)
 }
 
+/// A letter or digit that no layout of the user has without Shift: French keyboards have `&` in place of the
+/// 1, and Russian ones no Latin letters. Only for the thread of GTK, which knows the keyboard on Wayland, too.
+/// False before the first window, as nobody has chosen a shortcut then.
+pub(crate) fn needs_shift(hotkey: &Hotkey) -> bool {
+    let keymap = || gdk::Keymap::for_display(&gdk::Display::default()?);
+    matches!(hotkey.key, 0x30..=0x39 | 0x41..=0x5a)
+        && gtk::is_initialized_main_thread()
+        && keymap().is_some_and(|keymap| {
+            let places = keymap.entries_for_keyval(symbols(hotkey.key)[0]);
+            places.iter().all(|place| place.level() != 0)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,6 +699,7 @@ mod tests {
             first: 10,
             per_code: 2,
             symbols: vec![0x26, 0x31, 0x61, 0x41, 0x6c1, 0x6e1],
+            active: Vec::new(),
             alt: 8,
             meta: 64,
             num_lock: 16,

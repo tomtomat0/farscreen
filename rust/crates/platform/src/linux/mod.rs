@@ -13,6 +13,7 @@ pub(crate) mod screens;
 
 use crate::input::InputTiming;
 use crate::input::linux::caps::{self, CapsLock};
+use crate::input::linux::kwin;
 use crate::input::linux::portal::{PortalSink, PortalTiming};
 use crate::input::linux::x11::X11Sink;
 use crate::input::worker::Sink;
@@ -59,9 +60,9 @@ pub(crate) fn real_seams(app: &AppInfo) -> Seams {
             (is("GNOME") || is("KDE")).then(|| CapsLock {
                 lights: caps::LIGHTS.into(),
                 kde: if is("KDE") {
-                    keyboard_files()
+                    kwin::Settings::new(keyboard_files())
                 } else {
-                    Vec::new()
+                    kwin::Settings::default()
                 },
             }),
             PortalTiming::default(),

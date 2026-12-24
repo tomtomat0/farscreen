@@ -1,7 +1,7 @@
 //! Caps Lock at the computer. A Wayland desktop applies it to the keys that it presses for a remote, so
 //! letters arrive with their case turned around. `kwin.rs` has what KDE leaves out.
 
-use super::kwin::light_tells_layout;
+use super::kwin::{Settings, light_tells_layout};
 use std::path::{Path, PathBuf};
 
 /// Where the kernel lists the lights of all keyboards. Desktops keep those of Caps Lock right, and
@@ -13,9 +13,8 @@ pub(crate) const NOT_TYPED: &str = "Not typed, because Caps Lock is on at this c
 #[derive(Debug, Clone)]
 pub(crate) struct CapsLock {
     pub lights: PathBuf,
-    /// The files in which KDE keeps the settings of the keyboard, the first of which counts. GNOME tells
-    /// its settings itself.
-    pub kde: Vec<PathBuf>,
+    /// The settings of the keyboard in KDE. GNOME tells its own itself.
+    pub kde: Settings,
 }
 
 impl CapsLock {

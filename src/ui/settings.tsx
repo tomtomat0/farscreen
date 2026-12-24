@@ -3,7 +3,7 @@ import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useId, useRef, useState } from 'preact/hooks'
 import { portalSource } from '../shared/model.ts'
 import type { Settings, UpdateInfo } from '../shared/model.ts'
-import { HeldKeys, lastChecked, linuxUpdateHelp, releasePage, REPO_URL, shortcutFrom, shortcutLabel, showReachable } from './logic.ts'
+import { HeldKeys, lastChecked, linuxUpdateHelp, releasePage, REPO_URL, shortcutClash, shortcutFrom, shortcutLabel, showReachable } from './logic.ts'
 import { CopyText, FirewallCommands, FirewallUnread, HelpLink, Icon, IconButton, Mark, receiverIcon, Slider, Switch, useApp } from './parts.tsx'
 import type { IconName } from './parts.tsx'
 import { Notices } from './panel.tsx'
@@ -163,8 +163,9 @@ function Shortcut({ setting, name, help }: { setting: 'panelShortcut' | 'stopSho
             held.current.down(e)
             const result = shortcutFrom(held.current.with(e), state.platform)
             if (!result) return
-            if ('problem' in result) {
-              setProblem(result.problem)
+            const problem = 'problem' in result ? result.problem : shortcutClash(result.accelerator, setting, state.settings)
+            if ('problem' in result || problem) {
+              setProblem(problem)
               return
             }
             record(false)

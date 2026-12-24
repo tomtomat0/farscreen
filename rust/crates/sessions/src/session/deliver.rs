@@ -12,7 +12,7 @@ use farscreen_core::{
 };
 use farscreen_model::{
     ErrorCode, FarscreenError, LatencyClass, MediaKind, PlaybackState, PlaybackStatus,
-    PortalSource, Receiver, SourceSpec, TransportKind,
+    PortalSource, Receiver, SessionState, SourceSpec, TransportKind,
 };
 use std::net::IpAddr;
 use std::rc::Rc;
@@ -139,15 +139,19 @@ impl Session {
             if media.is_none() {
                 self.st.borrow_mut().media = None;
             }
-            let same = {
+            let (same, old_picture) = {
                 let st = self.st.borrow();
                 let d = st.delivery.as_ref();
+                // It gets a stream of its own, which starts black. Not when it goes on anyway.
+                let old = st.starts_paused() && d.is_some_and(Delivery::has_old_picture);
                 let same = d
                     .and_then(|d| d.kind.plan())
                     .is_some_and(|p| p.key == plan.key);
                 let reload = d.is_some_and(Delivery::must_load);
-                (same && media.is_none() && d.is_some_and(|d| d.media.is_none()))
-                    .then_some((reload, d.map_or(0, |d| d.id)))
+                let same =
+                    (same && !old && media.is_none() && d.is_some_and(|d| d.media.is_none()))
+                        .then_some((reload, d.map_or(0, |d| d.id)));
+                (same, old)
             };
             if let Some((reload, id)) = same {
                 if reload {
@@ -155,10 +159,11 @@ impl Session {
                 }
                 return Ok(());
             }
-            if self.switch_in_place(receiver, &plan, media).await? {
+            if !old_picture && self.switch_in_place(receiver, &plan, media).await? {
                 return Ok(());
             }
             if media.is_none()
+                && !old_picture
                 && let Some((reload, id)) = self.stays_still(&plan)
             {
                 if reload {
@@ -181,6 +186,7 @@ impl Session {
                     self.receiver_id
                 );
             }
+            self.waits_for_picture(&plan);
             let realtime = match plan.format {
                 LiveFormat::WebRtc => {
                     self.open_rtc(&*conn, plan.clone(), media).await?;
@@ -226,6 +232,18 @@ impl Session {
                 _ => receiver.capabilities.live_latency,
             });
             return Ok(());
+        }
+    }
+
+    /// The sound alone has ended, and the desktop may ask before there is a picture: nothing is sent until then.
+    fn waits_for_picture(&self, plan: &LivePlan) {
+        let waits = {
+            let st = self.st.borrow();
+            let shown = matches!(st.state, SessionState::Active | SessionState::Paused);
+            shown && plan.portal().is_some() && st.before == Some(SourceSpec::Audio)
+        };
+        if waits {
+            self.set(SessionState::Connecting, None);
         }
     }
 
@@ -364,6 +382,7 @@ impl Session {
                 paused_by_receiver: false,
                 fetched: false,
                 cut_off: false,
+                old_picture: false,
             },
             forward: vec![events],
             rtc_wait: None,
@@ -930,6 +949,7 @@ impl Session {
                     Kind::Stream {
                         lease,
                         paused_by_receiver,
+                        old_picture,
                         ..
                     } => {
                         if paused && (*paused_by_receiver || !lease.sole()) && conn.is_some() {
@@ -939,7 +959,7 @@ impl Session {
                             Act::PauseReceiver(first.then_some(d.id))
                         } else if !paused && *paused_by_receiver {
                             // Its buffer is outdated by now, so start over at the live edge.
-                            *paused_by_receiver = false;
+                            (*paused_by_receiver, *old_picture) = (false, false);
                             Act::Reload(d.id)
                         } else {
                             Act::Lease

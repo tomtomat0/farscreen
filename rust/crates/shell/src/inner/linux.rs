@@ -16,14 +16,14 @@ use std::{
 use gtk::{gdk, glib, prelude::*};
 use serde_json::json;
 use tokio::sync::oneshot;
-use x11rb::protocol::{Event as XEvent, xproto::Mapping};
+use x11rb::protocol::Event as XEvent;
 
 use super::{Inner, PANEL_MARGIN, PANEL_SIZE, REOPEN_GUARD, TIMER_LINGER};
 use crate::{
     desktop::{self, Desktop, Event, Look, Note},
-    display::{self, Link, Source},
+    display::{self, Finish, Link, Lookout, Source},
     error::{Result, ShellError},
-    hotkey::{GrabNews, Grabs, Hotkey, accelerator},
+    hotkey::{GrabNews, Grabs, Hotkey, accelerator, is_layout_news, needs_shift},
     icon::{Picture, tray_image},
     instance::{Listening, listener},
     menu::{Action, tray_menu},
@@ -68,6 +68,8 @@ pub(crate) struct System {
     main_loop: glib::MainLoop,
     timers: RefCell<HashMap<usize, glib::SourceId>>,
     listening: Option<Arc<Listening>>,
+    finish: Finish,
+    lookout: RefCell<Option<Lookout>>,
     link: Link,
     grabs: Grabs,
     /// Until the shell ends.
@@ -107,6 +109,8 @@ impl System {
             main_loop: glib::MainLoop::new(None, false),
             timers: RefCell::default(),
             listening: listener(&options.instance_name),
+            finish: options.finish.clone(),
+            lookout: RefCell::default(),
             link: Link::connect()?,
             grabs: Grabs::default(),
             desktop: RefCell::default(),
@@ -132,9 +136,7 @@ impl System {
     pub fn waker(&self) -> impl Fn() -> bool + Send + 'static {
         || {
             glib::source::idle_add_full(glib::Priority::DEFAULT, || {
-                if let Some(shell) = current().filter(|s| !s.quitting.get()) {
-                    shell.run_requests();
-                }
+                with_shell(|s| s.run_requests());
                 glib::ControlFlow::Break
             });
             true
@@ -147,6 +149,12 @@ impl System {
 
     pub fn listening(&self) -> Option<Arc<Listening>> {
         self.listening.clone()
+    }
+
+    pub fn begin_the_end(&self) {
+        if let Some(lookout) = &*self.lookout.borrow() {
+            lookout.has_begun();
+        }
     }
 
     pub fn main_loop(&self) -> glib::MainLoop {
@@ -171,6 +179,13 @@ impl Inner {
             sources.push(display::watch_fd(fd, || with_shell(|s| s.asked_by_copy())));
         }
         self.system.sources.replace(sources);
+        match Lookout::start(self.system.finish.clone()) {
+            Ok(lookout) => {
+                lookout.watch(self.system.link.fd());
+                self.system.lookout.replace(Some(lookout));
+            }
+            Err(e) => tracing::warn!(%e, "nobody looks out for a display that ends"),
+        }
         let started = Desktop::start(desktop::Settings {
             shell: self.handle.clone(),
             icon: self
@@ -233,6 +248,9 @@ impl Inner {
             return Ok(());
         }
         display::start_gtk()?;
+        if let (Some(lookout), Some(fd)) = (&*self.system.lookout.borrow(), display::gdk_fd()) {
+            lookout.watch(fd);
+        }
         self.system.gtk_dark.set(theme::gtk_is_dark());
         self.theme.set(self.system.theme(self.theme.get().choice));
         gtk::Window::set_default_icon_list(&self.window_icons());
@@ -290,7 +308,7 @@ impl Inner {
     pub fn cut_off(&self) {
         tracing::warn!("the display is gone, and GTK ends");
         self.end_session();
-        self.handler.cut_off();
+        (self.system.finish)();
     }
 
     fn x_event(&self, event: &XEvent) {
@@ -298,7 +316,7 @@ impl Inner {
             return;
         };
         match event {
-            XEvent::MappingNotify(e) if e.request != Mapping::POINTER => {
+            event if is_layout_news(event) => {
                 let news = self.system.grabs.layout_changed(x, *root);
                 for (id, error) in self.grabbed(news) {
                     self.handler.event(ShellEvent::HotkeyRefused { id, error });
@@ -340,6 +358,9 @@ impl Inner {
     // -- the desktop ------------------------------------------------------------------------------
 
     pub(super) fn desktop_event(self: &Rc<Self>, event: Event) {
+        if self.ending.get() {
+            return; // the end came with the same requests, see `with_shell`
+        }
         match event {
             Event::TrayShown(shown) => self.tray_known(shown),
             Event::TrayClicked { at, token } => {
@@ -501,7 +522,9 @@ impl Inner {
             }
             Link::Wayland(_) => {
                 if let Some(desktop) = &*self.system.desktop.borrow() {
-                    desktop.set_hotkeys(hotkeys, chosen);
+                    let shifted = hotkeys.iter().filter(|(_, key)| needs_shift(key));
+                    let shifted = shifted.map(|(id, _)| *id).collect();
+                    desktop.set_hotkeys(hotkeys, chosen, shifted);
                 }
                 Vec::new()
             }
@@ -773,9 +796,11 @@ impl Inner {
     }
 }
 
-/// For callbacks of the system; nothing happens once the shell has begun to end.
+/// For callbacks of the system; nothing happens once the shell has begun to end. The main loop still goes
+/// through what was ready at that moment. A window that opens or comes to the front then waits for a
+/// compositor that ends as well.
 fn with_shell(act: impl FnOnce(&Rc<Inner>)) {
-    if let Some(shell) = current().filter(|s| !s.quitting.get()) {
+    if let Some(shell) = current().filter(|s| !s.ending.get() && !s.quitting.get()) {
         act(&shell);
     }
 }

@@ -43,8 +43,11 @@ fn keys(text: &[&str]) -> Keys {
 }
 
 fn wish(text: &[&str], chosen: &[u16]) -> Wish {
-    let (keys, chosen) = (keys(text), chosen.to_vec());
-    Wish { keys, chosen }
+    Wish {
+        keys: keys(text),
+        chosen: chosen.to_vec(),
+        shifted: Vec::new(),
+    }
 }
 
 #[test]
@@ -1572,7 +1575,12 @@ async fn a_dialog_that_outlives_its_portal_takes_no_shortcut_away() {
             s.portal = s.mock.start(&s.bus).await;
             let heard = s.hears().await;
             assert!(is_refused(&heard[..1], &[1], "stopped asking"), "{heard:?}");
-            assert_eq!(heard[1..], [works(2, H)]);
+            if s.mock.0.lock().unwrap().back == "gnome" {
+                assert_eq!(heard[1..], [works(2, H)]);
+            } else {
+                assert!(heard[1].ends_with("goes on working"), "{heard:?}");
+                assert_eq!(heard[2..], [works(2, H), keeps(1, F)]);
+            }
             // The dialog is still there, so its session must be.
             assert_eq!(s.mock.0.lock().unwrap().open.len(), 2);
             s.decide(None);
@@ -1939,6 +1947,93 @@ async fn a_dialog_that_is_answered_after_the_end_counts_at_the_next_start() {
     assert_eq!(s.hears().await, [works(2, H), works(1, F)]);
     assert_eq!((s.dialogs(), s.bound(), s.off()), (1, vec![1, 2], vec![]));
     assert_eq!(s.press(ONE).await, ["press 1"]);
+}
+
+/// Plasma forgets a shortcut that the next start does not ask for, and only the notes tell which it was.
+#[tokio::test(flavor = "current_thread")]
+async fn a_change_that_the_end_cut_off_leaves_the_old_keys_on_plasma() {
+    let Some(mut s) = Scene::start("cut-change", kde(ONE, TWO), BOTH, &[F, H]).await else {
+        return;
+    };
+    assert_eq!(s.hears().await, [works(1, F), works(2, H)]);
+    assert!(s.choose(&[P, H], &[1], Some(User::Waits)).await.is_empty());
+    s.restart(&[P, H]).await;
+    let heard = s.hears().await;
+    assert!(
+        is_refused(&heard[..1], &[1], "goes on working"),
+        "{heard:?}"
+    );
+    assert_eq!(heard[1..], [works(2, H), keeps(1, F)]);
+    assert_eq!((s.dialogs(), s.bound(), s.off()), (1, vec![1, 2], vec![]));
+    assert_eq!(s.press(ONE).await, ["press 1"]);
+    // Only once: these keys can be in the settings for another reason later.
+    s.restart(&[P, H]).await;
+    assert_eq!(s.hears().await, ["?1".to_owned(), works(2, H)]);
+}
+
+/// The first one takes its keys back when its change is refused, and the user gave them away meanwhile.
+#[tokio::test(flavor = "current_thread")]
+async fn two_shortcuts_never_have_the_same_keys_without_a_word() {
+    for known in [gnome(ONE, TWO), kde(ONE, TWO)] {
+        let test = format!("same-{}", known.back);
+        let Some(mut s) = Scene::start(&test, known, BOTH, &[F, H]).await else {
+            return;
+        };
+        assert_eq!(s.hears().await, [works(1, F), works(2, H)]);
+        assert!(s.choose(&[J, H], &[1], Some(User::Waits)).await.is_empty());
+        s.choose(&[J, F], &[2], None).await;
+        s.decide(Some(User::Cancels(2)));
+        let heard = s.hears().await;
+        assert_eq!(heard[1], keeps(1, F));
+        assert!(is_refused(&heard[2..3], &[2], SAME_KEYS), "{heard:?}");
+        assert!(heard[2].ends_with("goes on working"), "{heard:?}");
+        assert_eq!(heard[3..], [works(1, F), keeps(2, H)]);
+        assert_eq!((s.dialogs(), s.bound(), s.off()), (1, vec![1, 2], vec![]));
+
+        // An earlier version has let the desktop take both.
+        {
+            let mut known = s.mock.0.lock().unwrap();
+            known.keys = HashMap::from([("1".into(), ONE.into()), ("2".into(), ONE.into())]);
+        }
+        std::fs::write(&s.file, "taken\n1 CTRL+SHIFT+f\n2 CTRL+SHIFT+f\n").unwrap();
+        s.restart(&[F, F]).await;
+        let heard = s.hears().await;
+        assert!(is_refused(&heard[..1], &[2], SAME_KEYS), "{heard:?}");
+        assert_eq!(heard[1..], [works(1, F)]);
+        assert_eq!((s.bound(), s.off()), (vec![1], vec![2]));
+        assert_eq!(
+            s.choose(&[F, H], &[2], None).await,
+            [works(1, F), works(2, H)]
+        );
+        // Or the user gives them away in the desktop.
+        let heard = s.set(2, ONE).await;
+        assert!(is_refused(&heard, &[2], SAME_KEYS), "{heard:?}");
+        assert_eq!(s.off(), [2]);
+        assert_eq!(s.set(1, "Ctrl+Shift+k").await, [works(1, K), works(2, F)]);
+    }
+}
+
+/// French keyboards make `&` with the key that has the 1, and KWin looks for that.
+#[tokio::test(flavor = "current_thread")]
+async fn a_digit_that_needs_shift_is_refused_on_plasma_only() {
+    for known in [gnome(ONE, TWO), kde(ONE, TWO)] {
+        let back = known.back;
+        let Some(s) = Scene::start(&format!("shifted-{back}"), known, BOTH, &[F, H]).await else {
+            return;
+        };
+        s.hears().await;
+        let mut digit = wish(&["Ctrl+Alt+1", H], &[1]);
+        digit.shifted = vec![1];
+        s.wants.send(digit).unwrap();
+        let heard = s.hears().await;
+        if back == "gnome" {
+            assert_eq!(heard, [works(2, H), works(1, "Ctrl+Alt+1")]);
+            continue;
+        }
+        assert!(is_refused(&heard[..1], &[1], NOT_ON_LAYOUT), "{heard:?}");
+        assert_eq!(heard[1..], [works(2, H), keeps(1, F)]);
+        assert_eq!(s.dialogs(), 0);
+    }
 }
 
 /// GNOME then has the shortcut under the name in the old dialog.

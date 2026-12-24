@@ -346,6 +346,29 @@ export interface KeyPress {
   metaKey: boolean
   /** Held besides those; WebKitGTK does not name it in the events of other keys. */
   altGraph?: boolean
+  /** On Windows its own number of the key. */
+  keyCode?: number
+  /** Where a character needs Alt Gr, Windows names that and not the Ctrl and Alt that were held. */
+  getModifierState?(key: string): boolean
+}
+
+/** The letter or digit that the system knows a key by, which is what it looks for at the next press. */
+function characterOf({ key, code, keyCode = 0 }: KeyPress, platform: AppState['platform']): string | undefined {
+  const [, letter, digit] = /^(?:Key([A-Z])|Digit(\d))$/.exec(code) ?? []
+  if (platform !== 'linux') {
+    // The number goes with the letter that is printed on the key, whatever Shift, Alt Gr or a dead key make of it.
+    if ((keyCode >= 48 && keyCode <= 57) || (keyCode >= 65 && keyCode <= 90)) return String.fromCharCode(keyCode)
+    // Not known, or kept back by an input method.
+    return keyCode === 0 || keyCode === 229 ? letter ?? digit : undefined
+  }
+  // Y and Z change places between layouts, and so do others.
+  if (/^[a-z\d]$/i.test(key)) return key.toUpperCase()
+  // The Turkish key of the i, with Shift or Caps Lock.
+  if (key === 'İ') return 'I'
+  // Shift turns "5" into "%", and French keyboards need Shift for "5".
+  if (digit) return digit
+  // Desktops go by the place where the layout has no Latin letters, such as Greek and Russian ones.
+  return /^\p{L}$/u.test(key) && !/\p{Script=Latin}/u.test(key) ? letter : undefined
 }
 
 /**
@@ -355,10 +378,12 @@ export interface KeyPress {
 export function shortcutFrom(e: KeyPress, platform: AppState['platform'] = 'win32'): { accelerator: string } | { problem: string } | null {
   if (HELD_KEYS.has(e.key)) return null
   // A shortcut must not have fewer keys than were pressed. Windows takes Ctrl and Alt for Alt Gr.
-  if (e.altGraph && !(e.ctrlKey && e.altKey)) return { problem: 'Alt Gr cannot be part of a shortcut.' }
-  // Letters and digits by position, so Shift or Alt Gr do not turn "5" into "%".
-  const physical = /^(?:Key([A-Z])|Digit(\d))$/.exec(e.code)
-  const key = physical ? (physical[1] ?? physical[2]) : /^F([1-9]|1\d|2[0-4])$/.test(e.key) ? e.key : KEY_NAMES[e.key]
+  if (e.altGraph && (platform === 'linux' || !(e.ctrlKey && e.altKey))) return { problem: 'Alt Gr cannot be part of a shortcut.' }
+  // They are keys of their own. Only Windows takes Home and the like for those of the main block.
+  if (e.code.startsWith('Numpad') && (platform === 'linux' || e.key.length === 1)) {
+    return { problem: 'Keys of the numeric pad cannot be part of a shortcut.' }
+  }
+  const key = characterOf(e, platform) ?? (/^F([1-9]|1\d|2[0-4])$/.test(e.key) ? e.key : KEY_NAMES[e.key])
   if (!key) {
     const name = [...e.key].length === 1 ? `The key ${e.key}` : 'This key'
     return { problem: `${name} cannot be part of a shortcut. Use a letter, a digit or a key such as F9 or Home.` }
@@ -369,6 +394,13 @@ export function shortcutFrom(e: KeyPress, platform: AppState['platform'] = 'win3
   }
   const parts = [e.ctrlKey && 'CommandOrControl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Super', key]
   return { accelerator: parts.filter(Boolean).join('+') }
+}
+
+/** What the other shortcut already does with these keys, for the user. */
+export function shortcutClash(accelerator: string, setting: 'panelShortcut' | 'stopShortcut', settings: AppState['settings']): string | null {
+  const other = setting === 'panelShortcut' ? 'stopShortcut' : 'panelShortcut'
+  if (accelerator !== settings[other]) return null
+  return `These keys already ${other === 'panelShortcut' ? 'open Farscreen' : 'stop sending'}.`
 }
 
 /**
@@ -395,8 +427,9 @@ export class HeldKeys {
   /** The key press with everything that was held. */
   with(e: KeyPress): KeyPress {
     const held = new Set(this.held.values())
-    const { key, code, ctrlKey, altKey, shiftKey } = e
-    return { key, code, ctrlKey, altKey, shiftKey, metaKey: e.metaKey || held.has('metaKey'), altGraph: e.altGraph || held.has('altGraph') }
+    const { key, code, keyCode, ctrlKey, altKey, shiftKey } = e
+    const altGraph = e.altGraph || held.has('altGraph') || e.getModifierState?.('AltGraph')
+    return { key, code, keyCode, ctrlKey, altKey, shiftKey, metaKey: e.metaKey || held.has('metaKey'), altGraph }
   }
 }
 

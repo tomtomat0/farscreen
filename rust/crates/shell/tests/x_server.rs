@@ -8,6 +8,7 @@ use farscreen_shell::Hotkey;
 use x11rb::{
     connection::Connection,
     protocol::{
+        xkb::{self, ConnectionExt as _},
         xproto::{ConnectionExt, GrabMode, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, ModMask},
         xtest::ConnectionExt as _,
     },
@@ -69,7 +70,22 @@ impl Other {
 
     /// Another keyboard layout has something else on this key.
     fn remap(&self, code: u8, keysym: u32) {
-        let asked = self.x.change_keyboard_mapping(1, code, 1, &[keysym]);
+        self.remap_all(code, &[keysym]);
+    }
+
+    /// Two symbols for each of its layouts.
+    fn remap_all(&self, code: u8, keysyms: &[u32]) {
+        let each = keysyms.len() as u8;
+        let asked = self.x.change_keyboard_mapping(1, code, each, keysyms);
+        asked.unwrap().check().unwrap();
+    }
+
+    fn switch_layout(&self, to: xkb::Group) {
+        self.x.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let (keyboard, none) = (xkb::ID::USE_CORE_KBD.into(), ModMask::default());
+        let asked = self
+            .x
+            .xkb_latch_lock_state(keyboard, none, none, true, to, none, false, 0);
         asked.unwrap().check().unwrap();
     }
 }
@@ -132,6 +148,46 @@ fn hotkeys_are_replaced_refused_and_told() {
     assert_eq!(running.settle(), ["1 works with F10"]);
     other.press(&[F10]);
     assert_eq!(running.next(), "Hotkey(1)");
+
+    // Y and Z of an American and a German keyboard, between which the user switches. The other shortcut
+    // was refused before, which is no news then.
+    let (y, z, both) = (29, 52, [0x79, 0x59, 0x7a, 0x5a]);
+    other.remap_all(y, &both);
+    other.remap_all(z, &[0x7a, 0x5a, 0x79, 0x59]);
+    let y_or_z = (1, key("Ctrl+Alt+Z"));
+    running.shell.set_hotkeys(vec![y_or_z]);
+    running.settle();
+    assert!(other.grab(F10));
+    running.shell.set_hotkeys(vec![y_or_z, (2, b)]);
+    assert_eq!(running.settle(), ["refused 2"]);
+    let press = |code| {
+        other.press(&[CONTROL, ALT, code]);
+        running.settle()
+    };
+    assert_eq!((press(z), press(y)), (vec!["Hotkey(1)".into()], vec![]));
+    other.switch_layout(xkb::Group::M2);
+    assert!(running.settle().is_empty());
+    assert_eq!((press(z), press(y)), (vec![], vec!["Hotkey(1)".into()]));
+    other.switch_layout(xkb::Group::M1);
+    assert!(running.settle().is_empty());
+    assert_eq!((press(z), press(y)), (vec!["Hotkey(1)".into()], vec![]));
+    // A choice of the user is answered again, and that it works after all is still told.
+    running.shell.set_hotkeys(vec![y_or_z, (2, b)]);
+    assert_eq!(running.settle(), ["refused 2"]);
+    other.give_back(F10);
+    other.switch_layout(xkb::Group::M2);
+    assert_eq!(running.settle(), ["2 works with F10"]);
+    other.switch_layout(xkb::Group::M1);
+    assert!(running.settle().is_empty());
+
+    // Of two with the same keys only one can work.
+    running.shell.set_hotkeys(vec![(1, a), (2, a)]);
+    assert_eq!(running.settle(), ["refused 2"]);
+    other.press(&all);
+    assert_eq!(running.next(), "Hotkey(1)");
+    running.shell.set_hotkeys(vec![(1, b), (2, a)]);
+    let keys = "CommandOrControl+Alt+Shift+K";
+    assert_eq!(running.settle(), [format!("2 works with {keys}")]);
     running.shell.quit();
     running.ended();
     assert!(other.grab(K));

@@ -26,6 +26,10 @@ pub const START_LIMIT: Duration = Duration::from_secs(20);
 /// The watchdog ends the process after 12 s; an orderly end takes far less.
 pub const QUIT_LIMIT: Duration = Duration::from_secs(5);
 
+/// Among the arguments of a copy: its windows may take the focus, as those of the user's own copy do. Only
+/// for a display that belongs to the test.
+pub const FOCUS: &str = "--focus";
+
 /// A running copy, killed by its handle if a test fails.
 pub struct Farscreen {
     pub child: Child,
@@ -62,7 +66,7 @@ impl Farscreen {
         let instance = format!("farscreen-test-{}-{port}", std::process::id());
         let mut command = Command::new(exe);
         command
-            .args(["--stdio", "--no-focus", "--port", &port.to_string()])
+            .args(["--stdio", "--port", &port.to_string()])
             .arg("--data-dir")
             .arg(data)
             .args(["--instance", &instance])
@@ -70,6 +74,9 @@ impl Farscreen {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        if !extra.contains(&FOCUS) {
+            command.arg("--no-focus");
+        }
         prepare(&mut command);
         let mut child = command.spawn().expect("Farscreen.exe starts");
         let stdout = child.stdout.take().expect("stdout is piped");

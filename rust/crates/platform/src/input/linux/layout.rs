@@ -66,9 +66,11 @@ enum Outcome {
 }
 
 /// Watches the list of layouts. GNOME writes down which one was used last only when the user switches. One
-/// that was removed and added again since still comes first there then, while another one is active.
+/// that was removed and added again since still comes first there then, while another one is active. The same
+/// after each window had its own layout: the one of the window with the focus stays.
 pub(crate) struct Watch {
-    /// Layouts from that list that were removed since GNOME wrote it.
+    /// Layouts from that list that were removed since GNOME wrote it, or all of them when it no longer
+    /// tells the active one.
     removed: Arc<Mutex<Vec<Source>>>,
     /// Ends the watching when it is dropped.
     _end: oneshot::Sender<()>,
@@ -133,6 +135,7 @@ async fn watch(bus: &Bus, removed: &Mutex<Vec<Source>>) -> zbus::Result<()> {
         };
         match key.as_str() {
             "sources" => note(&used, &sources(Some(&value))),
+            "per-window" => note(&used, &[]),
             "mru-sources" => {
                 used = sources(Some(&value));
                 removed

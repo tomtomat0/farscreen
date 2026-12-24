@@ -178,9 +178,15 @@ impl Desktop {
         let _ = self.notes.send(note);
     }
 
-    /// The user has just chosen those with the ids in `chosen`.
-    pub fn set_hotkeys(&self, keys: Vec<(u16, Hotkey)>, chosen: Vec<u16>) {
-        let _ = self.hotkeys.send(shortcuts::Wish { keys, chosen });
+    /// The user has just chosen those with the ids in `chosen`. The keyboard does not have the
+    /// letter or digit of those in `shifted` without Shift.
+    pub fn set_hotkeys(&self, keys: Vec<(u16, Hotkey)>, chosen: Vec<u16>, shifted: Vec<u16>) {
+        let wish = shortcuts::Wish {
+            keys,
+            chosen,
+            shifted,
+        };
+        let _ = self.hotkeys.send(wish);
     }
 
     /// Takes the tray icon away.

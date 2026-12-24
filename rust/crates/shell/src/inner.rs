@@ -107,7 +107,10 @@ impl Inner {
     fn end_session(&self) {
         if !self.session_over.replace(true) {
             #[cfg(target_os = "linux")]
-            self.handle.leave();
+            {
+                self.handle.leave();
+                self.system.begin_the_end();
+            }
             self.handler.end_session();
             self.quit();
         }

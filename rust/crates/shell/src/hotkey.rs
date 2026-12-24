@@ -11,7 +11,8 @@ mod windows;
 
 #[cfg(target_os = "linux")]
 pub(crate) use self::linux::{
-    GrabNews, Grabs, accelerator, is_shifted_character, portal_trigger, read_qt, read_trigger,
+    GrabNews, Grabs, SAME_KEYS, accelerator, is_layout_news, is_shifted_character, needs_shift,
+    portal_trigger, read_qt, read_trigger,
 };
 #[cfg(windows)]
 pub(crate) use self::windows::Registered;

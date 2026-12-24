@@ -7,7 +7,7 @@ import type { CaptureSource, Receiver, Session, SourceSpec } from '../../shared/
 import type { RemoteState } from '../../shared/web.ts'
 import {
   canConnect, describeReceiver, dialogHint, displayLabel, effectiveSource, fitFor, hasPicture, isSelected, isSending, pictureUrl, plural,
-  previewIds, sessionFor, sortReceivers, sourcePhrase, specOf,
+  previewIds, sendingTitle, sessionFor, sortReceivers, sourcePhrase, specOf,
 } from './logic.ts'
 import { Button, Icon, IconButton, Picture, Slider, receiverIcon, useBox, useRemote } from './parts.tsx'
 import type { IconName } from './parts.tsx'
@@ -55,7 +55,7 @@ function SendingCard(p: { state: RemoteState }): JSX.Element | null {
       <div class="sending-text">
         <span class="live-dot" aria-hidden="true" />
         <p>
-          <strong>{sending ? 'Sending now' : 'Paused'}</strong>
+          <strong>{sendingTitle(state)}</strong>
           <span>{phrase} to {plural(state.sessions.length, 'screen', 'screens')}</span>
         </p>
       </div>

@@ -6,7 +6,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use parking_lot::Mutex;
 
-use super::EncoderInfo;
+use super::{EncoderInfo, forget};
 use crate::device::AdapterId;
 use crate::encoder;
 use crate::error::{Result, VideoError, catch};
@@ -15,7 +15,8 @@ use crate::error::{Result, VideoError, catch};
 /// takes about a second.
 const PATIENCE: Duration = Duration::from_secs(3);
 
-/// Encoders that never came back from their test. Trying again would only hang one more thread.
+/// Encoders that did not come back from their test. Trying again would only hang one more thread. Those in
+/// software are taken out again when they do come back: then it was the computer that stood still.
 static STUCK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Encoders of one kind have the same settings. In the order in which they are tried.
@@ -131,35 +132,63 @@ fn works(info: &EncoderInfo) -> bool {
     let tested = info.clone();
     // Somewhat longer than the test waits by itself.
     let limit = PATIENCE + Duration::from_secs(1);
-    passes(&info.name, limit, move || {
-        encoder::try_out(&tested, PATIENCE)
-    })
+    passes(info, limit, move || encoder::try_out(&tested, PATIENCE))
 }
 
 /// Runs a test on a thread of its own: a broken driver may never return.
-fn passes(name: &str, limit: Duration, test: impl FnOnce() -> Result<()> + Send + 'static) -> bool {
+fn passes(
+    info: &EncoderInfo,
+    limit: Duration,
+    test: impl FnOnce() -> Result<()> + Send + 'static,
+) -> bool {
+    let name = &info.name;
     if STUCK.lock().iter().any(|stuck| stuck == name) {
         return false;
     }
     let (sender, result) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    let software = (!info.is_hardware()).then(|| name.clone());
     let thread = std::thread::Builder::new()
         .name("farscreen-probe".into())
         .spawn(move || {
             let _ = sender.send(catch("the test of an encoder", test).and_then(|result| result));
+            if let Some(name) = software {
+                let mut stuck = STUCK.lock();
+                let before = stuck.len();
+                stuck.retain(|stuck| *stuck != name);
+                if stuck.len() < before {
+                    tracing::info!(
+                        encoder = name,
+                        "this encoder came back and may be used again"
+                    );
+                    forget();
+                }
+            }
         });
     if let Err(err) = thread {
         tracing::warn!(%err, "cannot test an encoder");
         return false;
     }
-    match result.recv_timeout(limit) {
-        Ok(Ok(())) => true,
-        Ok(Err(err)) => {
+    let result = result.recv_timeout(limit).ok().or_else(|| {
+        let mut stuck = STUCK.lock();
+        // It may have come back just now.
+        let result = result.try_recv().ok();
+        if result.is_none() {
+            stuck.push(name.clone());
+        }
+        result
+    });
+    match result {
+        Some(Ok(())) => true,
+        Some(Err(err)) => {
             tracing::info!(encoder = name, %err, "this encoder does not work here");
+            // The next start tests it again, as software only gets slow with the whole computer.
+            if !info.is_hardware() && matches!(err, VideoError::EncoderStalled(_)) {
+                forget();
+            }
             false
         }
-        Err(_) => {
+        None => {
             tracing::error!(encoder = name, "this encoder hangs and is not used");
-            STUCK.lock().push(name.to_owned());
             false
         }
     }
@@ -167,7 +196,9 @@ fn passes(name: &str, limit: Duration, test: impl FnOnce() -> Result<()> + Send 
 
 #[cfg(test)]
 mod tests {
+    use super::super::KNOWN;
     use super::*;
+    use crate::clock::Timestamp;
     use crate::media::Runtime;
 
     /// What the tests take for an encoder of a graphics card, so that what the pipeline does with
@@ -210,19 +241,64 @@ mod tests {
         }));
     }
 
+    fn named(name: &str, is_hardware: bool) -> EncoderInfo {
+        EncoderInfo {
+            name: name.into(),
+            adapter: is_hardware.then_some(AdapterId { low: 0, high: 1 }),
+        }
+    }
+
     #[test]
     fn an_encoder_that_hangs_is_tried_once() {
         let limit = Duration::from_millis(50);
-        assert!(passes("good", limit, || Ok(())));
-        assert!(!passes("crashing", limit, || panic!("injected panic")));
+        assert!(passes(&named("good", true), limit, || Ok(())));
+        assert!(!passes(&named("crashing", true), limit, || panic!(
+            "injected panic"
+        )));
+        let hanging = named("hanging", true);
         let since = std::time::Instant::now();
-        let hang = || {
+        let (back, came_back) = std::sync::mpsc::channel();
+        let hang = move || {
             std::thread::sleep(Duration::from_secs(2));
+            back.send(()).unwrap();
             Ok(())
         };
-        assert!(!passes("hanging", limit, hang));
+        assert!(!passes(&hanging, limit, hang));
         assert!(since.elapsed() < Duration::from_secs(1));
-        // Not even asked.
-        assert!(!passes("hanging", limit, || unreachable!()));
+        // Not even asked, also later.
+        assert!(!passes(&hanging, limit, || unreachable!()));
+        came_back.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!passes(&hanging, limit, || unreachable!()));
+    }
+
+    #[test]
+    fn one_in_software_is_tried_again_when_the_computer_works_again() {
+        let limit = Duration::from_millis(50);
+        let soon = named("slow", false);
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let hang = move || {
+            let _ = wait.recv();
+            Err(VideoError::EncoderStalled("slow".into()))
+        };
+        assert!(!passes(&soon, limit, hang));
+        assert!(!passes(&soon, limit, || unreachable!()));
+        let since = Timestamp::now();
+        drop(go_on);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while STUCK.lock().contains(&soon.name) {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let relisted = |since| KNOWN.lock().wanted.is_some_and(|wanted| wanted >= since);
+        assert!(relisted(since));
+        assert!(passes(&soon, limit, || Ok(())));
+        // One that gives up by itself.
+        let since = Timestamp::now();
+        let stalled = || Err(VideoError::EncoderStalled("slow".into()));
+        assert!(!passes(&soon, limit, stalled));
+        assert!(relisted(since));
+        assert!(passes(&soon, limit, || Ok(())));
     }
 }

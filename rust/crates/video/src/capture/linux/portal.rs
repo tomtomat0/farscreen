@@ -73,6 +73,11 @@ const UNASKED: Duration = Duration::from_secs(4);
 const RETRIES: u32 = 4;
 const RETRY: Duration = Duration::from_millis(500);
 
+/// How long a stream that has answered is left alone before it is asked again whether it still works.
+const ASK: Duration = Duration::from_secs(5);
+/// How long the answer may take, in seconds. It comes at once unless the computer is very busy.
+const ANSWER: u32 = 10;
+
 /// Without PipeWire the desktop closes the session, or the stream ends. So long the connection may take
 /// to show that this was the reason, and not the user.
 const TELL_APART: Duration = Duration::from_millis(250);
@@ -435,12 +440,14 @@ async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
         cast.board.listeners.wake();
         tracing::info!(?choice, node, "the desktop shares the screen");
         let end = show(cast, &stream, place, &mut talk.closed, lost).await;
-        if matches!(end, Err(VideoError::SourceGone)) {
-            // Before anybody can hear of it and start again.
-            stopped(choice).store(true, Ordering::Release);
-            nothing_chosen();
+        if let Err(err @ (VideoError::SourceGone | VideoError::Interrupted(_))) = &end {
+            if matches!(err, VideoError::SourceGone) {
+                // Before anybody can hear of it and start again.
+                stopped(choice).store(true, Ordering::Release);
+                nothing_chosen();
+            }
             // Taking down the stream needs a moment, in which nobody may come back to it.
-            cast.board.close(None);
+            cast.board.close(Some(err.clone()));
         }
         end
     };
@@ -527,6 +534,7 @@ async fn show(
     // An empty picture that came meanwhile, and until when it is held back.
     let mut empty: Option<(Picture, Instant)> = None;
     let mut late = Some(Instant::now() + LATE);
+    let mut hangs = pin!(hangs(stream));
     loop {
         if size.is_none() && late.is_some_and(|late| Instant::now() > late) {
             late = None;
@@ -615,12 +623,35 @@ async fn show(
             biased;
             () = &mut lost => return Err(interrupted()),
             () = &mut *closed => return Err(why_gone(lost).await),
+            () = &mut hangs => {
+                tracing::error!("GStreamer's plugin for PipeWire hangs, so this share is given up");
+                return Err(VideoError::Interrupted("GStreamer's plugin for PipeWire hangs".into()));
+            }
             () = cast.wake.notified() => {
                 // A new rate counts from the last picture on.
                 let step = *cast.board.step.lock();
                 due = due.min(Timestamp::now() + step);
             }
             () = tokio::time::sleep(next.unwrap_or_default()), if next.is_some() => {}
+        }
+    }
+}
+
+/// Returns when the stream does not work any more although nobody has ended it.
+async fn hangs(stream: &Stream) {
+    loop {
+        tokio::time::sleep(ASK).await;
+        let mut answer = stream.ask();
+        let mut waited = 0;
+        // Second by second: after a standstill of the whole program the time alone would say "too long".
+        while tokio::time::timeout(Duration::from_secs(1), &mut answer)
+            .await
+            .is_err()
+        {
+            waited += 1;
+            if waited == ANSWER {
+                return;
+            }
         }
     }
 }

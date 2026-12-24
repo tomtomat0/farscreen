@@ -11,7 +11,7 @@ import { DEFAULT_SETTINGS, portalSource } from '../../src/shared/model.ts'
 import type { AppState, CaptureSource, MediaItem, PlaybackStatus, Receiver, Session } from '../../src/shared/model.ts'
 import {
   addressParts, bluetoothNote, describeReceiver, describeSession, effectiveSource, extendedDisplayNote, extendedDisplayWarning, firewallCommands,
-  fitFor, formatSize, formatTime, groupReceivers, HeldKeys, linuxUpdateHelp, missingNote, playOnDrop, portalNote, positionAt, releasePage, remoteInputHelp, shortcutFrom, shortcutLabel, showReachable, sourcePhrase, specOf,
+  fitFor, formatSize, formatTime, groupReceivers, HeldKeys, linuxUpdateHelp, missingNote, playOnDrop, portalNote, positionAt, releasePage, remoteInputHelp, shortcutClash, shortcutFrom, shortcutLabel, showReachable, sourcePhrase, specOf,
   targetPhrase,
 } from '../../src/ui/logic.ts'
 import type { KeyPress } from '../../src/ui/logic.ts'
@@ -170,7 +170,7 @@ test('recorded shortcuts are accepted by the store', () => {
 })
 
 test('the shortcut field says why it does not take a key', () => {
-  for (const [key, code] of [[',', 'Comma'], ['-', 'Minus'], ['=', 'Equal'], ['7', 'Numpad7']]) {
+  for (const [key, code] of [[',', 'Comma'], ['-', 'Minus'], ['=', 'Equal']]) {
     assert.match(problem(keyPress(key, code, 'ca')), new RegExp(`^The key ${key} cannot be part`))
   }
   for (const key of ['CapsLock', 'Dead', 'Unidentified']) assert.match(problem(keyPress(key, '', 'c')), /^This key cannot/)
@@ -202,6 +202,66 @@ test('a shortcut never has fewer keys than were pressed', () => {
   held.clear()
   held.down({ key: 'Alt', code: 'AltRight' })
   assert.equal(accelerator(held.with(keyPress('F9', 'F9', 'a'))), 'Alt+F9')
+})
+
+test('a recorded letter is the one that the system finds under the same key', () => {
+  const linux = (key: string, code: string, mods = 'ca'): string | null => accelerator(keyPress(key, code, mods))
+  // German and French keyboards, also with Shift and Caps Lock.
+  assert.equal(linux('y', 'KeyZ'), 'CommandOrControl+Alt+Y')
+  assert.equal(linux('Z', 'KeyY'), 'CommandOrControl+Alt+Z')
+  assert.equal(linux('Z', 'KeyY', 'sm'), 'Shift+Super+Z')
+  assert.equal(linux('a', 'KeyQ'), 'CommandOrControl+Alt+A')
+  assert.equal(linux('m', 'Semicolon'), 'CommandOrControl+Alt+M')
+  assert.match(problem(keyPress(',', 'KeyM', 'ca')), /^The key ,/)
+  assert.equal(linux('&', 'Digit1'), 'CommandOrControl+Alt+1')
+  // Without Latin letters the place counts. A Turkish key without a dot is not the I.
+  assert.equal(linux('й', 'KeyQ'), 'CommandOrControl+Alt+Q')
+  assert.equal(linux('ζ', 'KeyZ'), 'CommandOrControl+Alt+Z')
+  assert.equal(linux('ı', 'KeyI'), null)
+  assert.equal(linux('i', 'Quote'), 'CommandOrControl+Alt+I')
+  assert.equal(linux('İ', 'Quote', 'cs'), 'CommandOrControl+Shift+I')
+  assert.equal(linux('Dead', 'KeyY'), null)
+
+  // Windows has a number for each key, whatever character it makes.
+  const windows = (key: string, code: string, keyCode: number, mods = 'ca'): string | null => {
+    const result = shortcutFrom(new HeldKeys().with({ ...keyPress(key, code, mods), keyCode }), 'win32')
+    return result && 'accelerator' in result ? result.accelerator : null
+  }
+  assert.equal(windows('y', 'KeyZ', 89), 'CommandOrControl+Alt+Y')
+  assert.equal(windows('@', 'KeyQ', 81), 'CommandOrControl+Alt+Q')
+  assert.equal(windows('Dead', 'KeyY', 89), 'CommandOrControl+Alt+Y')
+  assert.equal(windows('&', 'Digit1', 49), 'CommandOrControl+Alt+1')
+  assert.equal(windows('й', 'KeyQ', 81), 'CommandOrControl+Alt+Q')
+  assert.equal(windows(',', 'KeyM', 188), null)
+  assert.equal(windows('+', 'BracketRight', 187, 'c'), 'CommandOrControl+Plus')
+  assert.equal(windows('Process', 'KeyJ', 229), 'CommandOrControl+Alt+J')
+})
+
+test('keys of the numeric pad are refused where they are others than those of the main block', () => {
+  for (const [key, code] of [['7', 'Numpad7'], ['+', 'NumpadAdd'], ['Home', 'Numpad7'], ['Enter', 'NumpadEnter']]) {
+    assert.match(problem(keyPress(key, code, 'ca')), /numeric pad/)
+  }
+  const add = shortcutFrom({ ...keyPress('+', 'NumpadAdd', 'c'), keyCode: 107 }, 'win32')
+  assert.ok(add && 'problem' in add && /numeric pad/.test(add.problem))
+  assert.deepEqual(shortcutFrom({ ...keyPress('Home', 'Numpad7', 'c'), keyCode: 36 }, 'win32'), { accelerator: 'CommandOrControl+Home' })
+})
+
+test('two shortcuts do not get the same keys', () => {
+  const settings = { ...emptyAppState().settings, panelShortcut: 'Alt+J', stopShortcut: 'Alt+K' }
+  assert.match(shortcutClash('Alt+J', 'stopShortcut', settings)!, /already open Farscreen/)
+  assert.match(shortcutClash('Alt+K', 'panelShortcut', settings)!, /already stop sending/)
+  // The same ones again are how somebody asks the desktop once more.
+  assert.equal(shortcutClash('Alt+J', 'panelShortcut', settings), null)
+})
+
+test('Alt Gr is told from Ctrl and Alt', () => {
+  const held = new HeldKeys()
+  held.down({ key: 'AltGraph', code: 'AltRight' })
+  assert.match(problem(held.with(keyPress('@', 'KeyQ', 'ca'))), /^Alt Gr/)
+  // Windows says so for left Ctrl and Alt, too, when they make a character.
+  const at = { ...keyPress('@', 'KeyQ', 'm'), keyCode: 81, getModifierState: (key: string) => key === 'AltGraph' }
+  const result = shortcutFrom(new HeldKeys().with(at), 'win32')
+  assert.ok(result && 'problem' in result && /^Alt Gr/.test(result.problem))
 })
 
 test('the extra screen asks before it disturbs anything that is being sent', () => {

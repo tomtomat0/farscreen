@@ -157,8 +157,19 @@ export function sessionFor(state: RemoteState, receiverId: string): Session | un
   return state.sessions.find(s => s.receiverId === receiverId)
 }
 
+function isStarting(session: Session): boolean {
+  return session.state === 'connecting' || session.state === 'reconnecting'
+}
+
+/** Not what the computer's dialog picks before it is there: the dialog may still be open, and nothing is sent. */
 export function isSending(state: RemoteState): boolean {
-  return state.sessions.some(s => s.state === 'active' || s.state === 'connecting' || s.state === 'reconnecting')
+  return state.sessions.some(s => s.state === 'active' || (isStarting(s) && !portalSource(s.source)))
+}
+
+/** Heads the line that says what goes to how many screens. */
+export function sendingTitle(state: RemoteState): string {
+  if (isSending(state)) return 'Sending now'
+  return state.sessions.some(isStarting) ? 'Connecting' : 'Paused'
 }
 
 /** Sessions first (in start order), then reachable receivers by name, then the rest. */

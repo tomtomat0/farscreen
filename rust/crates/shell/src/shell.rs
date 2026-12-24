@@ -114,11 +114,6 @@ pub trait ShellHandler: 'static {
     /// behind [`Shell::run`] may never run. In the second it does. On Linux it runs as long as the
     /// session waits for this process. Called at most once.
     fn end_session(&self);
-
-    /// Linux only, and only after [`end_session`](Self::end_session): the display is gone, and GTK ends the
-    /// process as soon as this returns, so nothing behind [`Shell::run`] would run any more. May block, and
-    /// need not return.
-    fn cut_off(&self) {}
 }
 
 pub struct ShellOptions {
@@ -142,6 +137,13 @@ pub struct ShellOptions {
     /// would then tell that Farscreen runs. Set it to false for a start that the user did not ask
     /// for, such as the one at sign-in.
     pub show_without_tray: bool,
+    /// Linux only: ends the program in order when nothing behind [`Shell::run`] would run any more. Either
+    /// the display is gone and GTK ends the process as soon as this returns, or the program has to end and
+    /// GTK waits for something that never comes. May then come without
+    /// [`end_session`](ShellHandler::end_session), on any thread, and on two at once. May block, and need
+    /// not return.
+    #[cfg(target_os = "linux")]
+    pub finish: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl ShellOptions {
@@ -168,6 +170,8 @@ impl ShellOptions {
             browser_switches: Self::BROWSER_SWITCHES.into(),
             take_focus: true,
             show_without_tray: true,
+            #[cfg(target_os = "linux")]
+            finish: Arc::new(|| {}),
         }
     }
 }

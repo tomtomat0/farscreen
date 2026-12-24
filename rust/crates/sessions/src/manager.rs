@@ -222,9 +222,11 @@ impl Sessions {
     pub fn selected_source(&self) -> Option<SourceSpec> {
         let wish = self.wish()?;
         let changes = |s: &Rc<Session>| s.is_changing() && s.desired().is_same(&wish);
-        let changing = self.all_sessions().iter().any(changes);
-        let shared = if changing { self.shared() } else { None };
-        Some(shared.unwrap_or(wish))
+        let Some(changing) = self.all_sessions().into_iter().find(changes) else {
+            return Some(wish);
+        };
+        // The desktop shares nothing where there is only sound.
+        Some(self.shared().unwrap_or_else(|| changing.view().source))
     }
 
     /// The source the user chose last, also while the desktop asks about it.
@@ -517,7 +519,7 @@ impl Sessions {
             let existing = me.find(&receiver_id);
             if let Some(session) = &existing
                 && !session.failed()
-                && session.desired().is_same(&source)
+                && (session.desired().is_same(&source) || session.keeps(&source))
             {
                 // Asked twice: report the outcome of what is already under way.
                 let waiting = session.wait(true);
@@ -595,7 +597,8 @@ impl Sessions {
         };
         self.forget_went_back();
         self.select(source.clone());
-        let targets = self.reachable();
+        let mut targets = self.reachable();
+        targets.retain(|s| !s.keeps(&source));
         // Without a receiver nothing starts for this, and the next one makes it a wish of its own.
         if !targets.is_empty() {
             self.svc.engine.source_chosen(&source);
@@ -1111,15 +1114,15 @@ impl Host for Sessions {
         }
     }
 
-    fn shows_instead(&self, wish: &SourceSpec, declined: bool) {
-        // What the pages name, and what the next start sends, is what is sent now.
-        if let Some(shared) = self.shared() {
-            if same_source(self.wish().as_ref(), Some(wish)) {
-                self.select(shared.clone());
-            }
-            for s in self.all_sessions() {
-                s.rename_sound(wish, &shared);
-            }
+    fn shows_instead(&self, session: &Session, wish: &SourceSpec, declined: bool) {
+        // What the pages name, and what the next start sends, is what is sent now. Without a picture that is
+        // the sound.
+        let now = self.shared().unwrap_or_else(|| session.desired());
+        if same_source(self.wish().as_ref(), Some(wish)) {
+            self.select(now.clone());
+        }
+        for s in self.all_sessions() {
+            s.rename_sound(wish, &now);
         }
         if declined {
             // Info goes away by itself, and whoever left the dialog alone would not see it. What is

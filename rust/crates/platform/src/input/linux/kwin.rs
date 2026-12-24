@@ -35,9 +35,8 @@ impl Kwin {
     }
 
     /// For while Caps Lock is on: changes the events so that the characters arrive as they are, takes out
-    /// those for which nothing does it, and returns what the user should know about that. `files` are the
-    /// settings of the keyboard.
-    pub async fn turn(&mut self, events: &mut Vec<Event>, files: &[PathBuf]) -> Option<String> {
+    /// those for which nothing does it, and returns what the user should know about that.
+    pub async fn turn(&mut self, events: &mut Vec<Event>, settings: &Settings) -> Option<String> {
         let asked = async {
             if self.version.is_none() {
                 self.version = self.version().await;
@@ -45,7 +44,7 @@ impl Kwin {
             if self.is_without_caps_lock() {
                 return None;
             }
-            self.layouts(files).await
+            self.layouts(settings).await
         };
         let layouts = tokio::time::timeout(LIMIT, asked).await.unwrap_or(None);
         if self.is_without_caps_lock() {
@@ -71,7 +70,7 @@ impl Kwin {
     }
 
     /// `None` when they cannot be known.
-    async fn layouts(&self, files: &[PathBuf]) -> Option<Layouts> {
+    async fn layouts(&self, settings: &Settings) -> Option<Layouts> {
         let (name, path) = ("org.kde.keyboard", "/Layouts");
         let keyboard = Proxy::new(&self.bus, name, path, "org.kde.KeyboardLayouts").await;
         let keyboard = keyboard.ok()?;
@@ -79,12 +78,8 @@ impl Kwin {
         // Their short name, the one the user gave them, and the long name.
         let there: Vec<(String, String, String)> =
             keyboard.call("getLayoutsList", &()).await.ok()?;
-        let names = names(files);
-        // KDE does not name the variants. The files do, but KWin can have the layouts from elsewhere.
-        let mut listed = names.layouts.split(',');
-        if !there.iter().all(|(name, ..)| listed.next() == Some(name)) {
-            return None;
-        }
+        let there: Vec<&str> = there.iter().map(|(name, ..)| &**name).collect();
+        let names = made_of(settings, &there)?;
         Some(Layouts {
             active: symbols(&names, active)?,
             first: if active == 0 || self.leaves_out() {
@@ -94,6 +89,22 @@ impl Kwin {
             },
         })
     }
+}
+
+/// What the layouts are made of that KDE has by its own word. It does not name the variants. The settings
+/// do, but KWin can have the layouts from elsewhere. Without a file nothing speaks against its word, and then
+/// a variant that nobody names is taken for the ordinary layout.
+fn made_of(settings: &Settings, there: &[&str]) -> Option<Names> {
+    let (names, from_file) = names(settings);
+    let mut listed = names.layouts.split(',');
+    if there.iter().all(|name| listed.next() == Some(name)) {
+        return Some(names);
+    }
+    (!from_file).then(|| Names {
+        layouts: there.join(","),
+        variants: String::new(),
+        ..names
+    })
 }
 
 /// `KWin version: 6.6.7` in a long text.
@@ -161,27 +172,53 @@ fn turn(events: &mut Vec<Event>, mut layouts: Option<Layouts>, leaves_out: bool)
     lost
 }
 
-/// Whether the light of Caps Lock tells the layout, by the settings of KDE.
-pub(crate) fn light_tells_layout(files: &[PathBuf]) -> bool {
-    light_is_layout(&names(files).options)
+/// Where KWin has the settings of the keyboard from.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Settings {
+    /// `kxkbrc`, the first of which counts. There is none before the user changes something.
+    pub files: Vec<PathBuf>,
+    /// What counts without it: the layouts, their variants and the options. The start of Plasma sets these
+    /// for the whole session, from the settings of the system.
+    pub defaults: [String; 3],
 }
 
-/// What KWin makes its keymap of.
-fn names(files: &[PathBuf]) -> Names {
-    let setting = |name| files.iter().find_map(|file| setting(file, name));
+impl Settings {
+    pub fn new(files: Vec<PathBuf>) -> Self {
+        let defaults = ["LAYOUT", "VARIANT", "OPTIONS"]
+            .map(|name| std::env::var(format!("XKB_DEFAULT_{name}")).unwrap_or_default());
+        Self { files, defaults }
+    }
+}
+
+/// Whether the light of Caps Lock tells the layout, by the settings of KDE.
+pub(crate) fn light_tells_layout(settings: &Settings) -> bool {
+    light_is_layout(&names(settings).0.options)
+}
+
+/// What KWin makes its keymap of, and whether the layouts are from a file.
+fn names(settings: &Settings) -> (Names, bool) {
+    let setting = |name| settings.files.iter().find_map(|file| setting(file, name));
     let text = |name| setting(name).unwrap_or_default();
-    // Without this, KWin leaves the options out.
+    let [layouts, variants, options] = settings.defaults.clone();
+    // Without this, KWin leaves the options of the file out.
     let has_options = text("ResetOldOptions").trim() == "true";
-    Names {
+    let listed = text("LayoutList");
+    let from_file = !listed.is_empty();
+    let names = Names {
         model: setting("Model").unwrap_or_else(|| "pc104".into()),
-        layouts: text("LayoutList"),
-        variants: text("VariantList"),
+        layouts: if from_file { listed } else { layouts },
+        variants: if from_file {
+            text("VariantList")
+        } else {
+            variants
+        },
         options: if has_options {
             text("Options")
         } else {
-            String::new()
+            options
         },
-    }
+    };
+    (names, from_file)
 }
 
 /// An entry of the section `[Layout]` of `kxkbrc`.
@@ -264,7 +301,10 @@ mod tests {
             std::env::temp_dir().join(format!("farscreen-kxkbrc-{name}-{id}"))
         };
         let (user, system) = (file("user"), file("system"));
-        let files = [user.clone(), system.clone()];
+        let mut settings = Settings {
+            files: vec![user.clone(), system.clone()],
+            ..Settings::default()
+        };
         let write = |path, text: &str| std::fs::write(path, text).unwrap();
         write(&system, "[Layout]\nLayoutList=fr\nModel=pc105\n");
         for (text, layouts, options) in [
@@ -288,18 +328,33 @@ mod tests {
             ("LayoutList=us\n", "fr", ""),
         ] {
             write(&user, text);
-            let names = names(&files);
+            let (names, _) = names(&settings);
             assert_eq!(
                 (&*names.layouts, &*names.options),
                 (layouts, options),
                 "{text}"
             );
             assert_eq!(names.model, "pc105");
-            assert_eq!(light_tells_layout(&files), !options.is_empty());
+            assert_eq!(light_tells_layout(&settings), !options.is_empty());
         }
+        // The settings of the system count only where the files say nothing.
+        settings.defaults = ["us,de", "intl,", "grp_led:caps"].map(String::from);
+        write(&user, "[Layout]\nLayoutList=pl\n");
+        let (from_file, _) = names(&settings);
+        assert_eq!((&*from_file.layouts, &*from_file.variants), ("pl", ""));
+        assert_eq!(from_file.options, "grp_led:caps");
+        assert!(made_of(&settings, &["us", "de"]).is_none());
         std::fs::remove_file(&user).unwrap();
         std::fs::remove_file(&system).unwrap();
-        assert_eq!(names(&files).layouts, "");
-        assert_eq!(names(&files).model, "pc104");
+        let there = |names: &[&str]| {
+            let names = made_of(&settings, names).unwrap();
+            assert_eq!(names.model, "pc104");
+            (names.layouts, names.variants)
+        };
+        assert_eq!(there(&["us", "de"]), ("us,de".into(), "intl,".into()));
+        // Farscreen was started with others than KWin.
+        assert_eq!(there(&["fr"]), ("fr".into(), String::new()));
+        settings.defaults = Default::default();
+        assert_eq!(names(&settings).0.layouts, "");
     }
 }

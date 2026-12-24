@@ -3,6 +3,7 @@
 //! The connection is there from the start, long before GTK: it shows a missing display at once, it
 //! carries the hotkeys on X11, and its end is the end of the session.
 
+mod lookout;
 mod startup;
 
 use std::{
@@ -30,6 +31,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+pub(crate) use self::lookout::{Finish, Lookout};
 use crate::{
     desktop::APP_ID,
     error::{Result, ShellError},
@@ -84,7 +86,7 @@ impl Link {
         })
     }
 
-    fn fd(&self) -> c_int {
+    pub fn fd(&self) -> c_int {
         match self {
             Self::X11 { x, .. } => x.stream().as_raw_fd(),
             Self::Wayland(stream) => stream.as_raw_fd(),
@@ -145,6 +147,10 @@ unsafe extern "C" {
         data: gpointer,
         notify: glib::ffi::GDestroyNotify,
     ) -> c_uint;
+    fn g_unix_fd_source_new(
+        fd: c_int,
+        condition: glib::ffi::GIOCondition,
+    ) -> *mut glib::ffi::GSource;
     fn g_unix_signal_source_new(signal: c_int) -> *mut glib::ffi::GSource;
     fn g_unix_signal_add_full(
         priority: c_int,
@@ -185,8 +191,22 @@ pub(crate) fn watch_display(link: &Link, readable: fn()) -> Source {
     watch_fd_at(glib::ffi::G_PRIORITY_HIGH, link.fd(), readable)
 }
 
-/// The signals that ask a program to end, handled on this thread like any other event. One that
-/// was ignored when we started, as `nohup` does, stays ignored.
+/// The signals that ask a program to end. One that was ignored when we started, as `nohup` does, stays
+/// ignored.
+fn ending_signals() -> impl Iterator<Item = c_int> {
+    let ignored = |signal| {
+        // SAFETY: only asks; `now` is plain data and outlives the call.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+                && now.sa_sigaction == libc::SIG_IGN
+        }
+    };
+    let all = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    all.into_iter().filter(move |signal| !ignored(*signal))
+}
+
+/// Handles them on this thread like any other event.
 ///
 /// SIGTERM and SIGHUP never end the process by themselves any more, not even after the sources are
 /// gone: at the end of a session a second one can come while the program still puts everything in
@@ -198,27 +218,15 @@ pub(crate) fn watch_signals(asked: fn()) -> Vec<Source> {
         act();
         KEEP
     }
-    let ignored = |signal| {
-        // SAFETY: only asks; `now` is plain data and outlives the call.
-        unsafe {
-            let mut now: libc::sigaction = std::mem::zeroed();
-            libc::sigaction(signal, std::ptr::null(), &mut now) == 0
-                && now.sa_sigaction == libc::SIG_IGN
-        }
-    };
     static HELD: std::sync::Once = std::sync::Once::new();
     HELD.call_once(|| {
-        for signal in [libc::SIGTERM, libc::SIGHUP] {
-            if !ignored(signal) {
-                // SAFETY: glib puts the default back when the last source of a signal is gone. This
-                // one is never attached and never freed.
-                unsafe { g_unix_signal_source_new(signal) };
-            }
+        for signal in ending_signals().filter(|signal| *signal != libc::SIGINT) {
+            // SAFETY: glib puts the default back when the last source of a signal is gone. This one is
+            // never attached and never freed.
+            unsafe { g_unix_signal_source_new(signal) };
         }
     });
-    [libc::SIGTERM, libc::SIGINT, libc::SIGHUP]
-        .into_iter()
-        .filter(|signal| !ignored(*signal))
+    ending_signals()
         // SAFETY: a function pointer needs no freeing.
         .map(|signal| {
             Source(unsafe {
@@ -350,30 +358,48 @@ fn hear_of_the_end() {
     }
 }
 
+type WlDisplay = *mut c_void;
+
+fn wl_display() -> Option<WlDisplay> {
+    let display = gdk::Display::default().filter(|_| !is_x11())?;
+    let get = loaded!(
+        c"gdk_wayland_display_get_wl_display"
+            as unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay) -> WlDisplay
+    )?;
+    // SAFETY: a Wayland display, as GTK has no other kind that runs with this function.
+    Some(unsafe { get(display.to_glib_none().0) })
+}
+
+/// The connection of GDK, once GTK has started. It is never closed.
+pub(crate) fn gdk_fd() -> Option<c_int> {
+    let (display, get) = match x_display() {
+        Some(x) => (x, loaded(c"XConnectionNumber")?),
+        None => (wl_display()?, loaded(c"wl_display_get_fd")?),
+    };
+    // SAFETY: both take the display that they are for, and only return a number.
+    unsafe {
+        let get =
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void) -> c_int>(get);
+        Some(get(display))
+    }
+}
+
 /// Whether the connection of GDK has ended, or is of no use any more.
 fn compositor_is_gone() -> bool {
-    type WlDisplay = *mut c_void;
-    let (Some(display), Some(get), Some(error), Some(fd)) = (
-        gdk::Display::default(),
-        loaded!(
-            c"gdk_wayland_display_get_wl_display"
-                as unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay) -> WlDisplay
-        ),
+    let (Some(wayland), Some(fd), Some(error)) = (
+        wl_display(),
+        gdk_fd(),
         loaded!(c"wl_display_get_error" as unsafe extern "C" fn(WlDisplay) -> c_int),
-        loaded!(c"wl_display_get_fd" as unsafe extern "C" fn(WlDisplay) -> c_int),
     ) else {
         return false;
     };
-    // SAFETY: a Wayland display, as this is only asked for one. `poll` only looks, and does not wait.
-    unsafe {
-        let wayland = get(display.to_glib_none().0);
-        let mut end = libc::pollfd {
-            fd: fd(wayland),
-            events: 0,
-            revents: 0,
-        };
-        error(wayland) != 0 || libc::poll(&mut end, 1, 0) > 0
-    }
+    let mut end = libc::pollfd {
+        fd,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: the display of GDK. `poll` only looks, and does not wait.
+    unsafe { error(wayland) != 0 || libc::poll(&mut end, 1, 0) > 0 }
 }
 
 /// The XID of a window. Wayland has no such number.
