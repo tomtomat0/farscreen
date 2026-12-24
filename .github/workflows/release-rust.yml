@@ -4,7 +4,9 @@
 # and latest-linux.yml, and only then is published, so a release is never visible without its files.
 # Opt-in builds (v0.1.0-rust.N) become pre-releases that are never "Latest"; every other tag is a
 # full release shown as Latest, as release.yml did for the Electron version.
-# A push to main, or a run by hand, builds and tests the same without publishing.
+# A run by hand on main with the version typed in under "publish" does the same without a tag: GitHub
+# creates the tag together with the release, after everything has passed. A push to main, or a run by
+# hand without a version, builds and tests the same without publishing.
 name: Release (Rust)
 
 on:
@@ -12,16 +14,25 @@ on:
     tags: ['v*']
     branches: [main]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Version to publish, as in rust/Cargo.toml (only on main; empty: only build and test)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  # A release does not wait for the test run of the same commit on main.
+  group: release-${{ inputs.publish || github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: never
+  # "true" when this run is to publish: for a tag, or by hand with a version.
+  PUBLISH: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish != '' }}
+  WANTED: ${{ inputs.publish }}
 
 jobs:
   windows:
@@ -40,7 +51,7 @@ jobs:
       # release.yml (Electron) also runs on v* tags and would put its own installer and latest.yml
       # into the same release. Only one of the two may publish a tag.
       - name: Check that release.yml no longer publishes tags
-        if: startsWith(github.ref, 'refs/tags/')
+        if: env.PUBLISH == 'true'
         run: |
           if grep -Eq '^\s*tags:' .github/workflows/release.yml 2>/dev/null; then
             echo "release.yml still runs on tags: remove its tag trigger (or the file) before a Rust release" >&2
@@ -64,11 +75,26 @@ jobs:
           pkg=$(sed -n 's/^package=//p' versions.txt)
           if [ "$pkg" != "$version" ]; then
             echo "package.json ($pkg) and rust/Cargo.toml ($version) differ" >&2
-            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then exit 1; fi
+            if [ "$PUBLISH" = "true" ]; then exit 1; fi
           fi
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "Tag $GITHUB_REF_NAME does not match version $version" >&2
             exit 1
+          fi
+          if [ -n "$WANTED" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "Only main can be published by hand, not $GITHUB_REF" >&2
+              exit 1
+            fi
+            if [ "$WANTED" != "$version" ]; then
+              echo "Asked to publish $WANTED, but this is version $version" >&2
+              exit 1
+            fi
+            tags=$(git ls-remote --tags origin "refs/tags/v$version")
+            if [ -n "$tags" ]; then
+              echo "The tag v$version exists already" >&2
+              exit 1
+            fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
@@ -128,11 +154,11 @@ jobs:
         run: node scripts/release-rust.mjs notices --check
 
       # Stages the exe, checks its DLL imports, builds the installer with electron-builder and
-      # checks installer, blockmap, latest.yml and the NSIS defines. Hand-started runs are dry runs.
+      # checks installer, blockmap, latest.yml and the NSIS defines. Runs that do not publish are dry runs.
       - name: Installer
         run: |
           dry=""
-          [ "${GITHUB_REF_TYPE}" = "tag" ] || dry="--dry-run"
+          [ "$PUBLISH" = "true" ] || dry="--dry-run"
           node scripts/release-rust.mjs build --exe rust/target/release/Farscreen.exe \
             --out out/release-rust --logs out/release-rust-logs --publish never $dry
 
@@ -265,12 +291,12 @@ jobs:
       - name: Third-party notices are up to date
         run: node scripts/release-linux.mjs notices --check
 
-      # Checks the program (glibc, libraries, stripped) and opens the packages again. Runs without a
-      # tag are dry runs. What lintian says is only shown: its rules are for Debian's own packages.
+      # Checks the program (glibc, libraries, stripped) and opens the packages again. Runs that
+      # do not publish are dry runs. What lintian says is only shown: its rules are for Debian's own packages.
       - name: Packages
         run: |
           dry=""
-          [ "${GITHUB_REF_TYPE}" = "tag" ] || dry="--dry-run"
+          [ "$PUBLISH" = "true" ] || dry="--dry-run"
           node scripts/release-linux.mjs build --bin rust/target/release/Farscreen --out out/release-linux $dry
           lintian --fail-on none out/release-linux/*.deb
 
@@ -367,7 +393,8 @@ jobs:
   # Only this job may write to the repository. It starts when everything before it has passed.
   publish:
     needs: [windows, linux, distributions]
-    if: startsWith(github.ref, 'refs/tags/')
+    # As PUBLISH above, which cannot be read here.
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -414,7 +441,9 @@ jobs:
           if [ "$CHANNEL" = "rust" ]; then flags="--prerelease --latest=false"; else flags="--latest"; fi
           notes="docs/releases/$VERSION.md"
           if [ -f "$notes" ]; then text=(--notes-file "$notes"); else text=(--generate-notes); fi
-          gh release create "$tag" --draft --verify-tag --title "Farscreen $VERSION" "${text[@]}" $flags
+          # By hand there is no tag yet: GitHub creates it on this commit when the draft is published.
+          if [ -n "$WANTED" ]; then at="--target $GITHUB_SHA"; else at="--verify-tag"; fi
+          gh release create "$tag" --draft $at --title "Farscreen $VERSION" "${text[@]}" $flags
           gh release upload "$tag" out/release-rust/Farscreen-Setup-$VERSION.exe \
             out/release-rust/Farscreen-Setup-$VERSION.exe.blockmap out/release-rust/latest.yml
           mapfile -t linux < <(node scripts/release-linux.mjs files)
@@ -432,6 +461,11 @@ jobs:
           tag="v$VERSION"
           gh release view "$tag" --json isDraft,isPrerelease,assets > release.json
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "$tag is at $commit instead of $GITHUB_SHA" >&2
+            exit 1
+          fi
           node -e '
             const fs = require("fs")
             const r = JSON.parse(fs.readFileSync("release.json", "utf8"))

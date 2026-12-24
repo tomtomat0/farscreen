@@ -137,6 +137,7 @@ When crates have changed, run `node scripts/release-rust.mjs notices` and then `
 
 1. Set the new version in `package.json`, `package-lock.json` and `rust/Cargo.toml`, for example `0.2.0-alpha.1`, and write `docs/releases/<version>.md`.
 2. Commit, then tag and push the tag: `git tag v0.2.0-alpha.1` and `git push origin v0.2.0-alpha.1`.
+   Or without a tag: push the commit to `main`, choose **Run workflow** for [Release (Rust)](../../actions/workflows/release-rust.yml) on `main` and type the version under "publish". GitHub then creates the tag together with the release.
 3. The **Release (Rust)** workflow tests, builds and publishes a release with the Windows installer, the Linux packages and their update files; it shows as Latest on the repo page. Copies on Windows with automatic updates on pick it up within a few hours.
 
 Installed copies only update from releases that contain the `.yml` update file, so publish through the workflow, not by uploading an installer by hand.
