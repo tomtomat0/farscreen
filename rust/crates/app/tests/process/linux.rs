@@ -291,7 +291,8 @@ fn the_end_of_the_compositor_ends_the_program_in_order() {
 }
 
 /// To bring a window to the front, GDK asks the compositor for a token and waits for it, also once the
-/// connection has ended. The main loop does not turn again then, and no signal reaches it.
+/// connection has ended. The main loop does not turn again then, and no signal reaches it. Older ones, as
+/// on Ubuntu 22.04, ask for no token and never wait: there the end has only to be in order.
 #[test]
 fn a_window_that_waits_for_the_compositor_does_not_hold_up_the_end() {
     for crashes in [true, false] {
@@ -308,6 +309,7 @@ fn a_window_that_waits_for_the_compositor_does_not_hold_up_the_end() {
         let pid = app.child.id();
         wait_until("GTK", || compositor.connections(pid).len() > 1);
         app.watch(Duration::from_secs(1));
+        let waits = gdk_asks_for_tokens(pid);
         compositor.stop();
         let mut again = Command::new(EXE);
         again.args(["--show-panel", "--instance", &app.instance]);
@@ -325,8 +327,23 @@ fn a_window_that_waits_for_the_compositor_does_not_hold_up_the_end() {
         }
         ended_in_order(&mut app, data.path());
         let log = log(data.path());
-        assert!(log.contains("the windows do not answer"), "{log}");
+        assert!(!waits || log.contains("the windows do not answer"), "{log}");
     }
+}
+
+/// Whether the GDK that the program has loaded knows the protocol for the tokens.
+fn gdk_asks_for_tokens(pid: u32) -> bool {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let gdk = maps
+        .lines()
+        .find_map(|line| {
+            line.contains("/libgdk-3.so")
+                .then(|| &line[line.find('/').unwrap()..])
+        })
+        .expect("GDK is loaded");
+    let protocol = b"xdg_activation_v1";
+    let library = std::fs::read(gdk).unwrap();
+    library.windows(protocol.len()).any(|part| part == protocol)
 }
 
 /// The same on X11, where nearly every call waits for the server.
