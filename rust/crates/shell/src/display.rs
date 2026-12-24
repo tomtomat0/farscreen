@@ -179,7 +179,8 @@ fn watch_fd_at(priority: c_int, fd: c_int, readable: fn()) -> Source {
     Source(unsafe { g_unix_fd_add_full(priority, fd, when, call, readable as gpointer, None) })
 }
 
-/// Before the events of GTK, which ends the process when the display is gone.
+/// Before the events of GTK, which ends the process when the display is gone. The end of its connection may
+/// still be seen first, see [`hear_of_the_end`].
 pub(crate) fn watch_display(link: &Link, readable: fn()) -> Source {
     watch_fd_at(glib::ffi::G_PRIORITY_HIGH, link.fd(), readable)
 }
@@ -257,6 +258,7 @@ pub(crate) fn start_gtk() -> Result<()> {
     gtk::init().map_err(|e| ShellError::system(NONE, e))?;
     gdk::set_program_class(APP_ID);
     survive_the_display();
+    hear_of_the_end();
     Ok(())
 }
 
@@ -318,6 +320,59 @@ fn survive_the_display() {
         if let Some(set) = set_exit {
             set(display, stay, std::ptr::null_mut());
         }
+    }
+}
+
+/// When the Wayland compositor is gone, GDK writes a line about it and ends the process with `_exit`, in the
+/// middle of the main loop and wherever else it notices. No function can be set for that, but the line goes
+/// through us, and nothing goes on before we return.
+fn hear_of_the_end() {
+    unsafe extern "C" fn written(
+        level: glib::ffi::GLogLevelFlags,
+        fields: *const glib::ffi::GLogField,
+        count: usize,
+        data: gpointer,
+    ) -> glib::ffi::GLogWriterOutput {
+        // SAFETY: handed on as it came.
+        let output = unsafe { glib::ffi::g_log_writer_default(level, fields, count, data) };
+        if level & glib::ffi::G_LOG_LEVEL_MESSAGE != 0
+            && gtk::is_initialized_main_thread()
+            && compositor_is_gone()
+            && let Some(shell) = current()
+        {
+            shell.cut_off();
+        }
+        output
+    }
+    if !is_x11() {
+        // SAFETY: the function stays for ever. Nobody else sets one, and GTK starts only once.
+        unsafe { glib::ffi::g_log_set_writer_func(Some(written), std::ptr::null_mut(), None) };
+    }
+}
+
+/// Whether the connection of GDK has ended, or is of no use any more.
+fn compositor_is_gone() -> bool {
+    type WlDisplay = *mut c_void;
+    let (Some(display), Some(get), Some(error), Some(fd)) = (
+        gdk::Display::default(),
+        loaded!(
+            c"gdk_wayland_display_get_wl_display"
+                as unsafe extern "C" fn(*mut gdk::ffi::GdkDisplay) -> WlDisplay
+        ),
+        loaded!(c"wl_display_get_error" as unsafe extern "C" fn(WlDisplay) -> c_int),
+        loaded!(c"wl_display_get_fd" as unsafe extern "C" fn(WlDisplay) -> c_int),
+    ) else {
+        return false;
+    };
+    // SAFETY: a Wayland display, as this is only asked for one. `poll` only looks, and does not wait.
+    unsafe {
+        let wayland = get(display.to_glib_none().0);
+        let mut end = libc::pollfd {
+            fd: fd(wayland),
+            events: 0,
+            revents: 0,
+        };
+        error(wayland) != 0 || libc::poll(&mut end, 1, 0) > 0
     }
 }
 

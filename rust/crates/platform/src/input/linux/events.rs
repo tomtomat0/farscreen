@@ -9,6 +9,7 @@ pub(crate) type Keysym = u32;
 
 pub(crate) mod keysym {
     pub const SHIFT_L: u32 = 0xffe1;
+    pub const ISO_LEVEL3_SHIFT: u32 = 0xfe03;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

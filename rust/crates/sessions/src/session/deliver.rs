@@ -92,6 +92,7 @@ impl Session {
         let attempts = {
             let mut st = self.st.borrow_mut();
             st.ever_active = true;
+            st.still = None;
             let plan = st.delivery.as_ref().and_then(|d| d.kind.plan());
             st.only_sound = plan.is_some_and(|p| p.video.is_none());
             // Unless the user has wished for something else meanwhile, or has yet to answer the
@@ -99,6 +100,9 @@ impl Session {
             if !st.apply && !st.asked {
                 st.wish_shown = true;
                 st.before = None;
+                if std::mem::take(&mut st.unpause) {
+                    st.paused = false;
+                }
             }
             if st.attempts > 0 {
                 st.timers.healthy = Some(Instant::now() + self.svc.timeouts.healthy);
@@ -141,9 +145,9 @@ impl Session {
                 let same = d
                     .and_then(|d| d.kind.plan())
                     .is_some_and(|p| p.key == plan.key);
-                let stream = d.is_some_and(|d| matches!(d.kind, Kind::Stream { .. }));
+                let reload = d.is_some_and(Delivery::must_load);
                 (same && media.is_none() && d.is_some_and(|d| d.media.is_none()))
-                    .then_some((stream && st.force_reload, d.map_or(0, |d| d.id)))
+                    .then_some((reload, d.map_or(0, |d| d.id)))
             };
             if let Some((reload, id)) = same {
                 if reload {
@@ -154,7 +158,14 @@ impl Session {
             if self.switch_in_place(receiver, &plan, media).await? {
                 return Ok(());
             }
-            self.st.borrow_mut().force_reload = false;
+            if media.is_none()
+                && let Some((reload, id)) = self.stays_still(&plan)
+            {
+                if reload {
+                    self.load_stream(receiver, id).await?;
+                }
+                return Ok(());
+            }
             let conn = self.conn()?;
             if matches!(
                 plan.format,
@@ -218,6 +229,16 @@ impl Session {
         }
     }
 
+    /// Whether what the user has paused is still the wished source. Another pipeline for it would only have
+    /// what is on the screen now, so what the settings change waits until sending goes on. Returns what the
+    /// receiver has to load again, if so.
+    fn stays_still(&self, plan: &LivePlan) -> Option<(bool, u64)> {
+        let st = self.st.borrow();
+        let d = st.delivery.as_ref().filter(|d| d.frozen)?;
+        let current = d.kind.plan().filter(|_| d.media.is_none())?;
+        (st.starts_paused() && st.same_source(current, plan)).then_some((d.must_load(), d.id))
+    }
+
     /// Changes what a running delivery sends without setting it up again.
     async fn switch_in_place(
         self: &Rc<Self>,
@@ -227,7 +248,6 @@ impl Session {
     ) -> Result<bool> {
         let (id, reload) = {
             let mut st = self.st.borrow_mut();
-            let force_reload = st.force_reload;
             let Some(d) = st.delivery.as_mut() else {
                 return Ok(false);
             };
@@ -242,7 +262,6 @@ impl Session {
                 video: Some(plan.video),
                 audio: Some(plan.audio),
             };
-            let mut stream = false;
             let mut asked =
                 (current.source_id() != plan.source_id()).then_some(plan.portal().is_some());
             match &mut d.kind {
@@ -253,7 +272,6 @@ impl Session {
                         return Ok(false);
                     }
                     *p = plan.clone();
-                    stream = true;
                     // Another receiver may have switched it before, and the answer may be there.
                     asked = Some(lease.asked());
                 }
@@ -281,11 +299,11 @@ impl Session {
                 Kind::Url { .. } => return Ok(false),
             }
             d.media = media;
-            let id = d.id;
+            let (id, reload) = (d.id, d.must_load());
             if let Some(asked) = asked {
                 st.asked = asked;
             }
-            (id, stream && force_reload)
+            (id, reload)
         };
         if media.is_some() {
             self.start_player(id);
@@ -308,12 +326,28 @@ impl Session {
             id: self.number,
             wanted: Rc::new(move || me.upgrade().and_then(|me| me.wanted_key())),
         };
-        let acquiring = self.svc.streams.acquire(plan.clone(), holder);
-        let lease = within(self.start_limit(&plan), acquiring, || {
-            failure(ErrorCode::Internal, "The live stream could not be started.")
-        })
-        .await
-        .map_err(|e| start_error(e, &plan))?;
+        let (paused, still) = {
+            let mut st = self.st.borrow_mut();
+            let paused = media.is_none() && st.starts_paused();
+            let still = (st.still.take())
+                .filter(|lease| paused && lease.is_still())
+                .map(|lease| (lease.plan(), lease))
+                .filter(|(shown, _)| st.same_source(shown, &plan));
+            (paused, still)
+        };
+        let (plan, lease) = match still {
+            // The picture at which the user has paused, before one from another pipeline.
+            Some(still) => still,
+            None => {
+                let acquiring = self.svc.streams.acquire(plan.clone(), holder, paused);
+                let lease = within(self.start_limit(&plan), acquiring, || {
+                    failure(ErrorCode::Internal, "The live stream could not be started.")
+                })
+                .await
+                .map_err(|e| start_error(e, &plan))?;
+                (plan, lease)
+            }
+        };
         let id = self.svc.next_number();
         let events = lease
             .events()
@@ -322,13 +356,14 @@ impl Session {
         let next = Delivery {
             id,
             media,
-            frozen: false,
+            frozen: paused,
             kind: Kind::Stream {
                 plan,
                 lease,
                 played: false,
                 paused_by_receiver: false,
                 fetched: false,
+                cut_off: false,
             },
             forward: vec![events],
             rtc_wait: None,
@@ -369,6 +404,11 @@ impl Session {
         let pending = {
             let mut st = self.st.borrow_mut();
             match st.pending.as_ref() {
+                Some(d) if d.id == id && st.starts_paused() && d.is_still() => {
+                    // For the next try.
+                    st.still = st.pending.take().and_then(Delivery::into_still);
+                    return;
+                }
                 Some(d) if d.id == id => st.pending.take(),
                 _ => None,
             }
@@ -383,7 +423,6 @@ impl Session {
         let conn = self.conn()?;
         let (stream, title) = {
             let mut st = self.st.borrow_mut();
-            st.force_reload = false;
             let title = (st.media.as_ref()).map(|m| m.item.title.clone());
             let st = &mut *st;
             let d = [st.delivery.as_mut(), st.pending.as_mut()]
@@ -395,10 +434,12 @@ impl Session {
                     lease,
                     played,
                     fetched,
+                    cut_off,
                     ..
                 }) => {
                     *played = false;
                     *fetched = false;
+                    *cut_off = false;
                     lease.stream()
                 }
                 _ => None,
@@ -456,11 +497,13 @@ impl Session {
         let channel = self.request(conn.open_rtc(ids::random_id(9), want)).await?;
         let handle = channel.handle.clone();
         let close_channel = OnDrop(Some(move || handle.close()));
+        let paused = media.is_none() && self.st.borrow().starts_paused();
         let spec = PipelineSpec {
             input: plan.input.clone(),
             video: plan.video,
             audio: plan.audio,
             output: PipelineOutput::Rtc,
+            paused,
         };
         let pipeline = self.start_pipeline(spec, &plan).await?;
         let id = self.svc.next_number();
@@ -473,7 +516,7 @@ impl Session {
         self.install(Delivery {
             id,
             media,
-            frozen: false,
+            frozen: paused,
             kind: Kind::Rtc {
                 plan,
                 pipeline: pipeline.handle,
@@ -544,11 +587,13 @@ impl Session {
             .await?;
         let sink = link.sink.clone();
         let close_sink = OnDrop(Some(move || close_later(sink)));
+        let paused = media.is_none() && self.st.borrow().starts_paused();
         let spec = PipelineSpec {
             input: plan.input.clone(),
             video: None,
             audio: plan.audio,
             output: PipelineOutput::Pcm(link.sound),
+            paused,
         };
         let pipeline = self.start_pipeline(spec, &plan).await?;
         close_sink.disarm();
@@ -557,7 +602,7 @@ impl Session {
         self.install(Delivery {
             id,
             media,
-            frozen: false,
+            frozen: paused,
             kind: Kind::Pcm {
                 plan,
                 pipeline: pipeline.handle,
@@ -612,6 +657,7 @@ impl Session {
         let with_sound = sound.is_some();
         let closing = sink.clone();
         let close_sink = OnDrop(Some(move || close_later(closing)));
+        let paused = media.is_none() && self.st.borrow().starts_paused();
         let spec = PipelineSpec {
             input: plan.input.clone(),
             video: Some(mirror_video(video, format)),
@@ -621,6 +667,7 @@ impl Session {
                 sound,
                 key_frame_every: MIRROR_KEY_FRAME,
             },
+            paused,
         };
         let pipeline = self.start_pipeline(spec, &plan).await?;
         close_sink.disarm();
@@ -635,7 +682,7 @@ impl Session {
         self.install(Delivery {
             id,
             media,
-            frozen: false,
+            frozen: paused,
             kind: Kind::Mirror {
                 plan,
                 pipeline: pipeline.handle,
@@ -698,7 +745,8 @@ impl Session {
                 // It belongs to an earlier item.
                 st.resume_at = None;
             }
-            let fresh = st.resume_at.is_none() && !st.force_reload;
+            let cut_off = st.delivery.as_ref().is_some_and(Delivery::must_load);
+            let fresh = st.resume_at.is_none() && !cut_off;
             let shown =
                 |m: &MediaProgress| st.delivery.as_ref().is_some_and(|d| d.media == Some(m.id));
             let same = st.media.as_ref().filter(|m| m.serial == serial);
@@ -851,7 +899,8 @@ impl Session {
             Media,
             Rtc,
             Pipeline,
-            PauseReceiver,
+            /// The delivery that is paused only from now on, if so.
+            PauseReceiver(Option<u64>),
             Reload(u64),
             Lease,
         }
@@ -883,10 +932,11 @@ impl Session {
                         paused_by_receiver,
                         ..
                     } => {
-                        if paused && !lease.sole() && conn.is_some() {
-                            // Others watch the same stream: freeze only this receiver.
-                            *paused_by_receiver = true;
-                            Act::PauseReceiver
+                        if paused && (*paused_by_receiver || !lease.sole()) && conn.is_some() {
+                            // Others watch the same stream: freeze only this receiver. That stays so when
+                            // they leave, as the stream would stand still at a later picture.
+                            let first = !std::mem::replace(paused_by_receiver, true);
+                            Act::PauseReceiver(first.then_some(d.id))
                         } else if !paused && *paused_by_receiver {
                             // Its buffer is outdated by now, so start over at the live edge.
                             *paused_by_receiver = false;
@@ -916,9 +966,14 @@ impl Session {
                     pipeline.set_paused(paused);
                 }
             }
-            Act::PauseReceiver => {
-                if let Some(conn) = conn {
-                    self.request(conn.pause()).await?;
+            Act::PauseReceiver(first) => {
+                if let Some(conn) = conn
+                    && let Err(error) = self.request(conn.pause()).await
+                {
+                    if let Some(id) = first {
+                        self.goes_on(id, &error);
+                    }
+                    return Err(error);
                 }
             }
             Act::Reload(id) => {
@@ -934,6 +989,33 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// The receiver did not pause, so it still plays the live stream: nothing may treat it as paused, or it
+    /// would be left without a stream at the next change of the format.
+    fn goes_on(&self, id: u64, error: &FarscreenError) {
+        let mut st = self.st.borrow_mut();
+        let Some(d) = st.delivery.as_mut().filter(|d| d.id == id) else {
+            return;
+        };
+        let Kind::Stream {
+            paused_by_receiver, ..
+        } = &mut d.kind
+        else {
+            return;
+        };
+        *paused_by_receiver = false;
+        d.frozen = false;
+        let must_load = d.must_load();
+        // Where the connection is gone, it comes back as the user wanted it.
+        if error.code != ErrorCode::Closed {
+            (st.paused, st.unpause) = (false, false);
+        }
+        drop(st);
+        self.show_if_running();
+        if must_load {
+            self.apply();
+        }
     }
 
     async fn pause_media(self: &Rc<Self>, paused: bool) -> Result<()> {

@@ -31,7 +31,7 @@ use farscreen_update::Launcher;
 use farscreen_update::{CHECK_INTERVAL, FIRST_CHECK, FeedOptions, GitHub, UpdateDeps, Updater};
 use serde_json::Value;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::ready;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -98,8 +98,12 @@ pub enum AppEvent {
     HotkeyRefused { id: u16, reason: Option<String> },
     /// A Wayland desktop gives out this shortcut once the user chooses it.
     HotkeyWaits(u16),
-    /// A Wayland desktop gave out the shortcut, with these keys.
+    /// A Wayland desktop gave out the shortcut, with these keys, or one that was refused on X11 works now.
     HotkeyWorks { id: u16, keys: String },
+    /// After a refusal: the shortcut goes on working with these keys from before.
+    HotkeyKept { id: u16, keys: String },
+    /// A Wayland desktop does not have the shortcut, which the user was told before.
+    HotkeyOff(u16),
     /// The settings window opened: tools and the virtual display are looked at again.
     SettingsOpened,
 }
@@ -194,6 +198,8 @@ pub struct App {
     hotkey_notices: RefCell<HashMap<u16, String>>,
     /// The keys that a Wayland desktop said it has, which the settings follow.
     desktop_keys: RefCell<HashMap<u16, String>>,
+    /// The shortcuts that a Wayland desktop does not have with the keys of the settings.
+    idle_hotkeys: RefCell<BTreeSet<u16>>,
     /// Listeners that end with the first step of the shutdown.
     leases: RefCell<Vec<Lease>>,
 }
@@ -343,6 +349,7 @@ impl App {
             standby: RefCell::default(),
             ending: Cell::new(false),
             hotkey_notices: RefCell::default(),
+            idle_hotkeys: RefCell::default(),
             desktop_keys: RefCell::default(),
             stopping: Cell::new(false),
             port_changes: RefCell::default(),
@@ -556,14 +563,15 @@ impl App {
             if !changed.contains(&key) {
                 continue;
             }
+            if self.desktop_keys.borrow().get(&id) == Some(now) {
+                continue;
+            }
+            self.desktop_keys.borrow_mut().remove(&id);
             if cfg!(target_os = "linux") {
                 self.hotkey_answered(id, None);
+                self.hotkey_idles(id, false);
             }
-            let mut desktop = self.desktop_keys.borrow_mut();
-            if desktop.get(&id) != Some(now) {
-                desktop.remove(&id);
-                chosen.push(id);
-            }
+            chosen.push(id);
         }
         chosen
     }
@@ -593,6 +601,9 @@ impl App {
 
     fn hotkey_refused(&self, id: u16, reason: Option<String>) {
         self.desktop_keys.borrow_mut().remove(&id);
+        if reason.is_some() {
+            self.hotkey_idles(id, true);
+        }
         let (shown, what) = self.hotkey(id);
         let text = match reason {
             Some(reason) => format!("{shown} cannot {what}: {reason}"),
@@ -627,7 +638,29 @@ impl App {
         }
     }
 
+    /// Settings say so next to its keys for as long as it is so.
+    fn hotkey_idles(&self, id: u16, idles: bool) {
+        let mut idle = self.idle_hotkeys.borrow_mut();
+        let news = match idles {
+            true => idle.insert(id),
+            false => idle.remove(&id),
+        };
+        if news {
+            self.base.state.invalidate();
+        }
+    }
+
+    /// A press proves that it works, and is the only proof on a desktop that does not show its keys. When it
+    /// worked already, what was said is about other keys, and stays.
+    fn hotkey_pressed(&self, id: u16) {
+        if self.idle_hotkeys.borrow().contains(&id) {
+            self.hotkey_answered(id, None);
+            self.hotkey_idles(id, false);
+        }
+    }
+
     fn hotkey_waits(&self, id: u16) {
+        self.hotkey_idles(id, true);
         let (shown, what) = self.hotkey(id);
         let text = format!(
             "To {what} with {shown}, choose this shortcut in Settings. Your desktop then asks you to \
@@ -639,6 +672,12 @@ impl App {
 
     fn hotkey_works(&self, id: u16, keys: &str) {
         self.hotkey_answered(id, None);
+        self.follow_desktop(id, keys);
+    }
+
+    /// The settings take the keys that a Wayland desktop has.
+    fn follow_desktop(&self, id: u16, keys: &str) {
+        self.hotkey_idles(id, false);
         self.desktop_keys.borrow_mut().insert(id, keys.to_owned());
         let settings = self.base.store.settings();
         let (key, now) = match id {
@@ -747,6 +786,17 @@ impl App {
         self.base.state.provide("panelPinned", move |state| {
             if let Some(app) = me.upgrade() {
                 state.panel_pinned = app.shell().map(ShellHandle::pinned);
+            }
+        });
+        let me = self.me.clone();
+        self.base.state.provide("idleShortcuts", move |state| {
+            if let Some(app) = me.upgrade() {
+                let idle = app.idle_hotkeys.borrow();
+                let keys = idle.iter().map(|id| match *id {
+                    PANEL_HOTKEY => SettingsKey::PanelShortcut,
+                    _ => SettingsKey::StopShortcut,
+                });
+                state.idle_shortcuts = (!idle.is_empty()).then(|| keys.collect());
             }
         });
     }
@@ -951,12 +1001,14 @@ impl App {
                 }
                 self.base.state.invalidate();
             }
-            AppEvent::Hotkey(PANEL_HOTKEY) => {
-                if let Some(shell) = self.shell() {
-                    shell.toggle_panel();
+            AppEvent::Hotkey(id) => {
+                self.hotkey_pressed(id);
+                if id == PANEL_HOTKEY {
+                    if let Some(shell) = self.shell() {
+                        shell.toggle_panel();
+                    }
+                    return;
                 }
-            }
-            AppEvent::Hotkey(_) => {
                 let stop = self
                     .base
                     .bus
@@ -969,6 +1021,8 @@ impl App {
             AppEvent::HotkeyRefused { id, reason } => self.hotkey_refused(id, reason),
             AppEvent::HotkeyWaits(id) => self.hotkey_waits(id),
             AppEvent::HotkeyWorks { id, keys } => self.hotkey_works(id, &keys),
+            AppEvent::HotkeyKept { id, keys } => self.follow_desktop(id, &keys),
+            AppEvent::HotkeyOff(id) => self.hotkey_idles(id, true),
             AppEvent::SettingsOpened => {
                 #[cfg(target_os = "linux")]
                 self.updater.watch_program(true);

@@ -3,6 +3,7 @@
 use super::bus::{Calls, Options, PORTAL_PATH, answer, calls, emit_closed, request_path};
 use super::*;
 use crate::input::linux::caps::CapsLock;
+use crate::input::linux::chars::char_key;
 use crate::input::linux::portal::{PortalSink, PortalTiming};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -28,6 +29,8 @@ struct Layouts {
     sources: Sources,
     /// Those that were used last, as GNOME last wrote them down.
     used: Sources,
+    /// The same as GNOME knows it. The first one is active.
+    order: Sources,
     per_window: bool,
     options: Vec<&'static str>,
     hangs: bool,
@@ -57,6 +60,67 @@ impl Settings {
         HashMap::from([("org.gnome.desktop.input-sources".to_owned(), sources)])
     }
 }
+
+/// GNOME 50 with its layouts, whose user changes them.
+struct Gnome {
+    layouts: Arc<Mutex<Layouts>>,
+    bus: Connection,
+}
+
+impl Gnome {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Layouts> {
+        self.layouts.lock().unwrap()
+    }
+
+    /// In the settings of GNOME. It keeps the order of those that stay, unless there was only one.
+    async fn set(&self, names: &[&'static str]) {
+        let sources: Sources = names.iter().map(|name| ("xkb", *name)).collect();
+        {
+            let mut layouts = self.lock();
+            let mut stay = std::mem::take(&mut layouts.order);
+            if stay.len() < 2 {
+                stay.clear();
+            }
+            stay.retain(|s| sources.contains(s));
+            let new = sources.iter().filter(|s| !stay.contains(s)).copied();
+            layouts.order = stay.iter().copied().chain(new).collect();
+            layouts.sources = sources.clone();
+        }
+        self.tell("sources", sources).await;
+    }
+
+    /// With Super+Space. Without IBus nothing is written, and what stays the same is not told.
+    async fn switch(&self, name: &'static str, ibus: bool) {
+        let order = {
+            let mut layouts = self.lock();
+            layouts.order.retain(|s| s.1 != name);
+            layouts.order.insert(0, ("xkb", name));
+            if !ibus || layouts.used == layouts.order {
+                return;
+            }
+            layouts.used = layouts.order.clone();
+            layouts.used.clone()
+        };
+        self.tell("mru-sources", order).await;
+    }
+
+    /// Both parts of the portal say it.
+    async fn tell(&self, key: &str, value: Sources) {
+        let settings = "org.freedesktop.portal.Settings";
+        let body = ("org.gnome.desktop.input-sources", key, Value::from(value));
+        for _ in 0..2 {
+            let name = "SettingChanged";
+            let told = self
+                .bus
+                .emit_signal(None::<&str>, PORTAL_PATH, settings, name, &body);
+            told.await.unwrap();
+        }
+        // Until Farscreen has heard it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+const IBUS: &str = "org.freedesktop.IBus";
 
 fn text(options: &Options, key: &str) -> String {
     let value = options.get(key).and_then(|v| <&str>::try_from(v).ok());
@@ -265,17 +329,21 @@ impl Setup {
     }
 
     /// Makes this desktop GNOME, with these layouts.
-    async fn gnome(&mut self, sources: &[&'static str]) -> Arc<Mutex<Layouts>> {
+    async fn gnome(&mut self, sources: &[&'static str]) -> Gnome {
         self.gnome = true;
+        let sources: Sources = sources.iter().map(|name| ("xkb", *name)).collect();
         let layouts = Layouts {
-            sources: sources.iter().map(|name| ("xkb", *name)).collect(),
+            order: sources.clone(),
+            sources,
             ..Layouts::default()
         };
         let layouts = Arc::new(Mutex::new(layouts));
         let settings = Settings(layouts.clone());
         let server = self.services.object_server();
         server.at(PORTAL_PATH, settings).await.unwrap();
-        layouts
+        self.services.request_name(IBUS).await.unwrap();
+        let bus = self.services.clone();
+        Gnome { layouts, bus }
     }
 
     fn token(&self) -> PathBuf {
@@ -314,7 +382,7 @@ impl Setup {
         let (session, system) = (self.bus.bus(), self.bus.bus());
         let caps_lock = CapsLock {
             lights: self.lights(),
-            options: vec![self.kxkbrc()],
+            kde: vec![self.kxkbrc()],
         };
         let (token, caps_lock) = (Some(self.token()), Some(caps_lock));
         let sink = PortalSink::new(session, system, token, self.gnome, caps_lock, timing);
@@ -496,13 +564,13 @@ async fn characters_that_gnome_cannot_type_are_left_out_and_named() {
     )
     .await;
     until("the notice", || said("computer: é ß")).await;
-    layouts.lock().unwrap().sources = vec![("xkb", "de")];
+    layouts.lock().sources = vec![("xkb", "de")];
     type_and_expect(&s, &input, "ß é.", &["df", "20", "2e"]).await;
     until("the other notice", || said("computer: é")).await;
     type_and_expect(&s, &input, "ß €", &["df", "20", "20ac"]).await;
     assert_eq!(deps.notices.list().len(), 2);
     // GNOME would type an l and a z.
-    layouts.lock().unwrap().sources = vec![("xkb", "pl")];
+    layouts.lock().sources = vec![("xkb", "pl")];
     type_and_expect(&s, &input, "ŁódźŻ!", &["f3", "64", "1bc", "21"]).await;
     until("the third notice", || said("computer: Ł Ż")).await;
     drop(input.close());
@@ -530,20 +598,189 @@ async fn the_same_character_is_named_again_when_it_is_lost_again() {
     drop(input.close());
 }
 
+/// KDE as its versions type what comes through the portal.
+struct Plasma {
+    /// What the layouts have besides ASCII.
+    layouts: &'static [(&'static str, &'static str)],
+    active: usize,
+    version: &'static str,
+}
+
+struct KeyboardLayouts(Plasma);
+
+#[interface(name = "org.kde.KeyboardLayouts")]
+impl KeyboardLayouts {
+    #[zbus(name = "getLayout")]
+    fn layout(&self) -> u32 {
+        self.0.active as u32
+    }
+
+    #[zbus(name = "getLayoutsList")]
+    fn list(&self) -> Vec<(String, String, String)> {
+        let name = |(name, _): &(&str, _)| (name.to_string(), String::new(), "A long name".into());
+        self.0.layouts.iter().map(name).collect()
+    }
+}
+
+struct Information(&'static str);
+
+#[interface(name = "org.kde.KWin")]
+impl Information {
+    #[zbus(name = "supportInformation")]
+    fn information(&self) -> String {
+        format!(
+            "Version\n=======\nKWin version: {}\nQt Version: 6.10.2\n",
+            self.0
+        )
+    }
+}
+
+impl Plasma {
+    async fn start(self, s: &Setup) {
+        let server = s.services.object_server();
+        server.at("/KWin", Information(self.version)).await.unwrap();
+        // Plasma 5.27 does not tell the only one.
+        if !self.is_old() || self.layouts.len() > 1 {
+            server.at("/Layouts", KeyboardLayouts(self)).await.unwrap();
+        }
+        for name in ["org.kde.KWin", "org.kde.keyboard"] {
+            s.services.request_name(name).await.unwrap();
+        }
+    }
+
+    fn is_old(&self) -> bool {
+        self.version.starts_with("5.") || self.version.starts_with("6.3.")
+    }
+
+    /// What a window makes of these calls while Caps Lock is on, as it was seen.
+    fn arrives(&self, calls: &[String]) -> String {
+        const CHARACTERS: &str = "ëäöüßÄÖÜéÉçÇжЖ日";
+        let mut active = self.active;
+        // Whether the window knows of Caps Lock.
+        let mut knows = self.version != "6.6.4";
+        let applies = knows;
+        let mut text = String::new();
+        for call in calls {
+            let Some(key) = call.strip_prefix("key ").and_then(|c| c.strip_suffix(" 1")) else {
+                continue;
+            };
+            let key = u32::from_str_radix(key, 16).unwrap();
+            // Enter.
+            if key == 0xff0d {
+                continue;
+            }
+            // AltGr alone changes a modifier.
+            if key == 0xfe03 {
+                knows = applies;
+                continue;
+            }
+            let c = char::from_u32(key).filter(char::is_ascii);
+            let c = c.or_else(|| CHARACTERS.chars().find(|c| char_key(*c) == key));
+            let c = c.unwrap_or_else(|| panic!("{key:x}"));
+            if c.is_ascii() || self.layouts[active].1.contains(c) {
+                // Shift is a modifier as well.
+                knows |= applies && (c.is_uppercase() || "!?".contains(c));
+                match c.is_lowercase() {
+                    true if knows => text.extend(c.to_uppercase()),
+                    false if knows => text.extend(c.to_lowercase()),
+                    _ => text.push(c),
+                }
+                continue;
+            }
+            // By its code. Not seen on a desktop.
+            if self.is_old() {
+                continue;
+            }
+            // A keymap for this one alone. After it, the first layout is active.
+            match active {
+                0 => text.push(c),
+                _ => text.extend(c.to_uppercase()),
+            }
+            (active, knows) = (0, false);
+        }
+        text
+    }
+}
+
+/// KDE applies Caps Lock only to what the active layout has.
+#[tokio::test(flavor = "local")]
+async fn on_kde_letters_arrive_as_they_are_whether_the_layout_has_them_or_not() {
+    const US: (&str, &str) = ("us", "");
+    const DE: (&str, &str) = ("de", "äöüßÄÖÜ");
+    // The layouts and the active one, the version, what the files say, the text, and what is named.
+    type Case = (
+        &'static [(&'static str, &'static str)],
+        usize,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+    let cases: [Case; 9] = [
+        (
+            &[US],
+            0,
+            "6.6.7",
+            "LayoutList=us",
+            "Hello, Zoë! ÄÖÜ äöüß éa Éa çB 日a!",
+            "",
+        ),
+        (&[("", "")], 0, "6.6.7", "Use=false", "École éa", ""),
+        (
+            &[DE],
+            0,
+            "6.6.7",
+            "LayoutList=de",
+            "Grüße aus Köln, ÄÖÜ äöü Çç éÉa жЖ!",
+            "ß",
+        ),
+        (&[US, DE], 1, "6.6.7", "LayoutList=us,de", "Äöa 日äa éB", ""),
+        (&[US, DE], 1, "6.6.7", "LayoutList=us,de", "Äöa éB", "é"),
+        // This version types as if Caps Lock was off.
+        (&[US], 0, "6.6.4", "LayoutList=us", "Hello äß Éa", ""),
+        (&[DE], 0, "5.27.12", "LayoutList=de", "Grün Öl", ""),
+        (&[US, DE], 1, "6.3.6", "LayoutList=us,de", "ö日Öa", ""),
+        // Nobody knows the variant.
+        (&[DE], 0, "6.6.7", "LayoutList=fr", "Aa1 äß", "äß"),
+    ];
+    for (layouts, active, version, file, text, lost) in cases {
+        let s = Setup::new(Some(0)).await;
+        s.caps_lock(true);
+        std::fs::write(s.kxkbrc(), format!("[Layout]\n{file}\n")).unwrap();
+        let plasma = || Plasma {
+            layouts,
+            active,
+            version,
+        };
+        plasma().start(&s).await;
+        let (input, deps) = s.input();
+        input.handle(&Command::InputText {
+            text: format!("{text}\n"),
+        });
+        until("the last key", || {
+            s.sent().last().is_some_and(|c| c == "key ff0d 0")
+        })
+        .await;
+        let is_there = |c: &char| !lost.contains(*c) && !(plasma().is_old() && *c == '日');
+        let expected: String = text.chars().filter(is_there).collect();
+        assert_eq!(plasma().arrives(&s.sent()), expected, "{version} {file}");
+        let said = deps.notices.list();
+        let said: Vec<_> = said.iter().map(|n| n.text.as_str()).collect();
+        if lost.is_empty() {
+            assert!(said.is_empty(), "{said:?}");
+        } else {
+            let lost: Vec<String> = lost.chars().map(String::from).collect();
+            let text = "Not typed, because Caps Lock is on at this computer";
+            assert_eq!(said, [format!("{text}: {}", lost.join(" "))]);
+        }
+        drop(input.close());
+    }
+}
+
 /// GNOME applies Caps Lock to what it types for others.
 #[tokio::test(flavor = "local")]
 async fn caps_lock_at_the_computer_does_not_turn_the_letters_around() {
     let text = "Aä1!ß\n";
-    {
-        // KDE, which does not say which layout it has.
-        let s = Setup::new(Some(0)).await;
-        s.caps_lock(true);
-        let (input, deps) = s.input();
-        type_and_expect(&s, &input, text, &["61", "c4", "31", "21", "ff0d"]).await;
-        until("the notice", || deps.notices.list().len() == 1).await;
-        assert!(deps.notices.list()[0].text.ends_with("computer: ß"));
-        drop(input.close());
-    }
     let mut s = Setup::new(Some(0)).await;
     s.caps_lock(true);
     let layouts = s.gnome(&["de"]).await;
@@ -552,7 +789,7 @@ async fn caps_lock_at_the_computer_does_not_turn_the_letters_around() {
     type_and_expect(&s, &input, text, &["61", "c4", "31", "21", "ff0d"]).await;
     until("the notice", || said("Caps Lock is on at this computer: ß")).await;
     // The small one is on a key with AltGr, the capital one needs Shift as well.
-    layouts.lock().unwrap().sources = vec![("xkb", "pl")];
+    layouts.lock().sources = vec![("xkb", "pl")];
     type_and_expect(&s, &input, "Łłé.", &["1b3", "2e"]).await;
     until("the other notice", || {
         said("Caps Lock is on at this computer: ł")
@@ -560,10 +797,10 @@ async fn caps_lock_at_the_computer_does_not_turn_the_letters_around() {
     .await;
     until("the third notice", || said("layout of this computer: é")).await;
     // The capital letters of these two would arrive as an i and an s.
-    layouts.lock().unwrap().sources = vec![("xkb", "us")];
+    layouts.lock().sources = vec![("xkb", "us")];
     type_and_expect(&s, &input, "ıſi.", &["49", "2e"]).await;
     until("the fourth notice", || said("layout of this computer: ı ſ")).await;
-    layouts.lock().unwrap().sources = vec![("xkb", "pl")];
+    layouts.lock().sources = vec![("xkb", "pl")];
     s.caps_lock(false);
     type_and_expect(&s, &input, "Lł.", &["4c", "1b3", "2e"]).await;
     drop(input.close());
@@ -573,11 +810,12 @@ async fn caps_lock_at_the_computer_does_not_turn_the_letters_around() {
 #[tokio::test(flavor = "local")]
 async fn a_light_that_tells_the_layout_turns_nothing_around() {
     let kde = Setup::new(Some(0)).await;
-    std::fs::write(kde.kxkbrc(), "[Layout]\nOptions=grp_led:caps\n").unwrap();
+    let settings = "[Layout]\nResetOldOptions=true\nOptions=grp_led:caps\n";
+    std::fs::write(kde.kxkbrc(), settings).unwrap();
     let mut gnome = Setup::new(Some(0)).await;
     let layouts = gnome.gnome(&["us", "de"]).await;
     {
-        let mut layouts = layouts.lock().unwrap();
+        let mut layouts = layouts.lock();
         layouts.options = vec!["grp_led:caps"];
         layouts.used = vec![("xkb", "de"), ("xkb", "us")];
     }
@@ -607,7 +845,7 @@ async fn a_character_that_could_become_another_one_is_not_typed() {
     until("the first", || said("Not typed", "helps): ^")).await;
     until("the second", || said("Perhaps not typed", "helps): ł")).await;
     let set = |used: &[&'static str]| {
-        layouts.lock().unwrap().used = used.iter().map(|name| ("xkb", *name)).collect();
+        layouts.lock().used = used.iter().map(|name| ("xkb", *name)).collect();
     };
     // From before one of the layouts was there.
     set(&["pl", "de"]);
@@ -648,12 +886,11 @@ async fn the_layout_is_one_that_the_user_still_has() {
         ("yä", both, vec![us, de], true, &[y, "e4"]),
         ("yä", vec![us], vec![us], true, &[y]),
     ] {
-        *layouts.lock().unwrap() = Layouts {
+        *layouts.lock() = Layouts {
             sources,
             used,
             per_window,
-            options: Vec::new(),
-            hangs: false,
+            ..Layouts::default()
         };
         type_and_expect(&s, &input, text, keys).await;
         // The next one asks anew, and what should not come would come before it.
@@ -667,10 +904,85 @@ async fn the_layout_is_one_that_the_user_still_has() {
         [
             "Not typed, because GNOME cannot type it with the keyboard layout of this computer: ä",
             "Perhaps not typed, because Farscreen cannot see which keyboard layout is active \
-             (switching it once usually helps): ä",
+             (switching to another one and back usually helps): ä",
             "Perhaps not typed, because Farscreen cannot see which keyboard layout is active: ä",
         ]
     );
+    drop(input.close());
+}
+
+/// Another one is active after that, and GNOME writes it down only later.
+#[tokio::test(flavor = "local")]
+async fn a_layout_that_was_removed_and_added_again_is_not_taken_for_the_active_one() {
+    let mut s = Setup::new(Some(0)).await;
+    let gnome = s.gnome(&["us+intl", "pl"]).await;
+    let (input, deps) = s.input();
+    // Until the layouts are watched.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let expect = async |text, keys: &[&str]| {
+        for notice in deps.notices.list() {
+            deps.notices.dismiss(&notice.id);
+        }
+        type_and_expect(&s, &input, text, keys).await;
+        // The next one asks anew, and what should not come would come before it.
+        type_and_expect(&s, &input, "y", &["79"]).await;
+        let mut said: Vec<_> = deps.notices.list().into_iter().map(|n| n.text).collect();
+        said.sort_unstable();
+        // So that the same can be said again.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        said
+    };
+    gnome.switch("pl", true).await;
+    assert!(expect("x^ł", &["78", "5e", "1b3"]).await.is_empty());
+    gnome.set(&["us+intl"]).await;
+    gnome.set(&["us+intl", "pl"]).await;
+    assert_eq!(gnome.lock().order[0].1, "us+intl");
+    let doubt = async |text, keys: &[&str]| {
+        let said = expect(text, keys).await;
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].starts_with("Not typed, because Farscreen cannot see")
+                && said[0].ends_with("helps): ^")
+        );
+        assert!(said[1].starts_with("Perhaps not typed") && said[1].ends_with("helps): ł"));
+    };
+    doubt("x^ł", &["78", "1b3"]).await;
+    // GNOME writes the same list, of which nobody hears.
+    gnome.switch("pl", true).await;
+    doubt("x^ł", &["78", "1b3"]).await;
+    gnome.switch("us+intl", true).await;
+    let said = expect("x^é", &["78", "e9"]).await;
+    assert_eq!(said.len(), 1);
+    assert!(said[0].ends_with("layout of this computer: ^"));
+    gnome.switch("pl", true).await;
+    assert!(expect("x^ł", &["78", "5e", "1b3"]).await.is_empty());
+
+    // The one that is not active, and another order, change nothing. Neither does a new one that goes again.
+    gnome.set(&["pl"]).await;
+    assert!(expect("x^ł", &["78", "5e", "1b3"]).await.is_empty());
+    gnome.set(&["us", "pl"]).await;
+    gnome.switch("us", true).await;
+    gnome.set(&["pl", "us"]).await;
+    gnome.set(&["pl", "us", "de"]).await;
+    gnome.set(&["pl", "us"]).await;
+    assert!(expect("x^", &["78", "5e"]).await.is_empty());
+    drop(input.close());
+}
+
+/// Then GNOME never writes down which layout is active.
+#[tokio::test(flavor = "local")]
+async fn without_ibus_nobody_is_told_to_switch_the_layout() {
+    let mut s = Setup::new(Some(0)).await;
+    let gnome = s.gnome(&["us", "de"]).await;
+    s.services.release_name(IBUS).await.unwrap();
+    let (input, deps) = s.input();
+    // From a time with IBus.
+    gnome.lock().used = vec![("xkb", "us"), ("xkb", "de")];
+    gnome.switch("de", false).await;
+    type_and_expect(&s, &input, "yä", &["79", "e4"]).await;
+    until("the notice", || deps.notices.list().len() == 1).await;
+    let text = "Perhaps not typed, because Farscreen cannot see which keyboard layout is active: ä";
+    assert_eq!(deps.notices.list()[0].text, text);
     drop(input.close());
 }
 
@@ -680,7 +992,7 @@ async fn a_desktop_that_does_not_name_its_layout_delays_input_once_and_briefly()
     let layouts = s.gnome(&["us"]).await;
     let (input, _deps) = s.input();
     type_and_expect(&s, &input, "aß.", &["61", "2e"]).await;
-    layouts.lock().unwrap().hangs = true;
+    layouts.lock().hangs = true;
     let started = std::time::Instant::now();
     for _ in 0..4 {
         // The last layout still counts.

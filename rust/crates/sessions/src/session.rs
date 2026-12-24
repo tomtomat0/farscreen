@@ -149,6 +149,11 @@ pub(crate) trait Host {
     /// This session shows something else than the user wished for with `wish`. `declined`: because the
     /// desktop's dialog was closed without that choice, or nobody answered it.
     fn shows_instead(&self, wish: &SourceSpec, declined: bool);
+    /// The connection of `session` was lost while the desktop asked about its wish, and with it the dialog.
+    /// Now it starts again.
+    fn asks_again(&self, session: &Rc<Session>);
+    /// A session gave up its wish, or got only sound for it: it needs no dialog any more.
+    fn asks_nothing(&self);
     /// The session is over, closed here or by the receiver.
     fn removed(&self, session: &Rc<Session>);
 }
@@ -200,6 +205,31 @@ struct Delivery {
     rtc_wait: Option<oneshot::Sender<Result<()>>>,
 }
 
+impl Delivery {
+    /// A stream of its own that repeats the picture at which it was paused.
+    fn is_still(&self) -> bool {
+        self.media.is_none() && matches!(&self.kind, Kind::Stream { lease, .. } if lease.is_still())
+    }
+
+    fn into_still(self) -> Option<StreamLease> {
+        match self.kind {
+            Kind::Stream { lease, .. } => Some(lease),
+            _ => None,
+        }
+    }
+
+    /// Whether loading may show the receiver more than what it has now. Not where it is paused on its own,
+    /// as the stream is live for others then. Resuming loads it again anyway.
+    fn may_load(&self) -> bool {
+        matches!(self.kind, Kind::Stream { paused_by_receiver, .. } if !paused_by_receiver)
+    }
+
+    /// The receiver has nothing to play until it loads the stream again.
+    fn must_load(&self) -> bool {
+        self.may_load() && matches!(self.kind, Kind::Stream { cut_off: true, .. })
+    }
+}
+
 enum Kind {
     Rtc {
         plan: LivePlan,
@@ -224,6 +254,8 @@ enum Kind {
         played: bool,
         paused_by_receiver: bool,
         fetched: bool,
+        /// The stream has ended the connection of the receiver since it was loaded.
+        cut_off: bool,
     },
     Url {
         request: LoadRequest,
@@ -327,6 +359,8 @@ struct State {
     before: Option<SourceSpec>,
     /// The delivery was switched to `desired`, and the desktop may still ask about that.
     asked: bool,
+    /// The pause ends once the desktop shares what is wished for now, and stays if it does not.
+    unpause: bool,
     /// `desired` was shown, and this only takes it up again after a failure.
     resuming: bool,
     state: SessionState,
@@ -343,6 +377,8 @@ struct State {
     delivery: Option<Delivery>,
     /// A stream that the receiver is loading; the delivery before stays until it is there.
     pending: Option<Delivery>,
+    /// What was paused when the receiver was lost. It gets the same picture again, and not a newer one.
+    still: Option<StreamLease>,
     media: Option<MediaProgress>,
 
     closed: bool,
@@ -354,7 +390,6 @@ struct State {
     attempts: usize,
     /// Connecting or delivering.
     busy: bool,
-    force_reload: bool,
     /// Position to continue at, over the queue's: a seek in a converted stream, a reconnect.
     resume_at: Option<(u64, f64)>,
     prompt: Option<Prompt>,
@@ -387,6 +422,19 @@ impl State {
             });
         }
         PlanSource::of(&self.desired)
+    }
+
+    /// The user has paused what is delivered next. Not so what they have chosen since.
+    fn starts_paused(&self) -> bool {
+        self.paused && !self.unpause
+    }
+
+    /// Whether `next` shows the source of `old`, which may have got another name since, see `plan_source`.
+    fn same_source(&self, old: &LivePlan, next: &LivePlan) -> bool {
+        let renamed = self.resuming
+            && old.portal() == Some(PortalSource::New)
+            && next.portal() == Some(PortalSource::Chosen);
+        renamed || old.source_id() == next.source_id()
     }
 
     /// What the receiver still gets, if that is not `desired`.
@@ -520,6 +568,7 @@ impl Session {
                 desired: source,
                 before: None,
                 asked: false,
+                unpause: false,
                 resuming: false,
                 state: SessionState::Connecting,
                 transport: None,
@@ -533,6 +582,7 @@ impl Session {
                 conn: None,
                 delivery: None,
                 pending: None,
+                still: None,
                 media: None,
                 closed: false,
                 ever_active: false,
@@ -540,7 +590,6 @@ impl Session {
                 only_sound: false,
                 attempts: 0,
                 busy: false,
-                force_reload: false,
                 resume_at: None,
                 prompt: None,
                 prompted: None,
@@ -680,6 +729,11 @@ impl Session {
         self.st.borrow().only_sound
     }
 
+    /// The outcome of the current wish is not known yet.
+    pub fn is_working(&self) -> bool {
+        self.st.borrow().working
+    }
+
     /// The receiver gets something now, and does not wait to be tried again.
     pub fn is_delivering(&self) -> bool {
         self.st.borrow().delivery.is_some()
@@ -764,24 +818,29 @@ impl Session {
 
     // ---- wishes ---------------------------------------------------------------------------------
 
-    /// Show `source`, connecting first if needed. A source shows up unpaused.
+    /// Show `source`, connecting first if needed. A source shows up unpaused, but not before the desktop has
+    /// agreed to it: until then, and if somebody declines, what is paused is still what it was.
     pub fn show(&self, source: SourceSpec) {
         {
             let mut st = self.st.borrow_mut();
             if st.closed {
                 return;
             }
-            st.paused = false;
             let shown = (st.wish_shown && st.delivery.is_some()).then(|| st.desired.clone());
             let asks = |s: &SourceSpec| s.portal().is_some();
             // Everything else shows up at once.
             st.before = (st.before.take().or(shown)).filter(|s| asks(s) && asks(&source));
+            st.unpause = st.paused && st.before.is_some();
+            st.paused = st.unpause;
             st.wish_shown &= st.desired.is_same(&source);
             // Of a file, that says nothing about a screen.
             st.only_sound &= asks(&st.desired);
             st.desired = source;
             st.resuming = false;
             st.attempts = 0;
+            if !st.starts_paused() {
+                st.still = None;
+            }
         }
         self.apply();
     }
@@ -841,8 +900,12 @@ impl Session {
         let mut st = self.st.borrow_mut();
         st.working = false;
         st.last = result.as_ref().err().map(|e| (e.code, e.message.clone()));
+        let unasked = st.state == SessionState::Error || result.is_ok() && st.only_sound;
         let waiters = std::mem::take(&mut st.waiters);
         drop(st);
+        if unasked && let Some(host) = self.host() {
+            host.asks_nothing();
+        }
         for waiter in waiters {
             let copied = result.as_ref().map_err(copy).copied();
             let _ = waiter.reply.send(Waited::Done(copied));
@@ -876,11 +939,23 @@ impl Session {
     }
 
     /// The receiver is back on the network: do not wait for the rest of the pause.
-    pub fn retry_now(&self) {
+    pub fn retry_now(self: &Rc<Self>) {
         let waiting = self.st.borrow().timers.retry.is_some();
         if waiting {
-            self.apply();
+            self.try_again();
         }
+    }
+
+    /// Works towards the wish again after a failure.
+    fn try_again(self: &Rc<Self>) {
+        // Not at the failure itself: what showed the dialog until then may still be about to end, and
+        // would open another one.
+        if self.before().is_some()
+            && let Some(host) = self.host()
+        {
+            host.asks_again(self);
+        }
+        self.apply();
     }
 
     /// Settings changed: adapt a running live picture.
@@ -889,7 +964,9 @@ impl Session {
             let st = self.st.borrow();
             let Some(d) = &st.delivery else { return };
             let Some(plan) = d.kind.plan() else { return };
-            if st.closed || st.state == SessionState::Error {
+            // The dialog of the desktop would go away with what is delivered. After the answer there is
+            // another look.
+            if st.closed || st.asked || st.state == SessionState::Error {
                 return;
             }
             let running = (st.media.as_ref()).is_none_or(|m| m.outcome == Outcome::Running);
@@ -901,6 +978,21 @@ impl Session {
         if media || self.wanted_key().as_deref() != Some(key.as_str()) {
             self.apply();
         }
+    }
+
+    /// The settings want something else of the live source than what is delivered.
+    fn is_outdated(&self) -> bool {
+        let key = {
+            let st = self.st.borrow();
+            let Some(d) = (st.delivery.as_ref()).filter(|d| d.media.is_none()) else {
+                return false;
+            };
+            let Some(plan) = d.kind.plan().filter(|_| !st.asked) else {
+                return false;
+            };
+            plan.key.clone()
+        };
+        self.wanted_key().is_some_and(|wanted| wanted != key)
     }
 
     /// The source turned out to be still there, a display changed its mode for example: capture
@@ -1057,7 +1149,7 @@ impl Session {
         let rtc_lost = rtc.is_some_and(|(_, id)| st.delivery.as_ref().is_some_and(|d| d.id == id));
         drop(st);
         if retry.is_some() {
-            self.apply();
+            self.try_again();
         }
         if unfetched {
             let text = format!(
@@ -1095,6 +1187,7 @@ impl Session {
             st.wire_lost = true;
             st.conn.take()
         };
+        self.keep_still();
         self.release_delivery();
         if let Some(conn) = conn
             && close
@@ -1221,6 +1314,7 @@ impl Session {
         };
         if retry {
             self.remember_position();
+            self.keep_still();
             self.release_delivery();
             {
                 let mut st = self.st.borrow_mut();
@@ -1250,6 +1344,7 @@ impl Session {
         let has_media = {
             let mut st = self.st.borrow_mut();
             st.transport = None;
+            st.still = None;
             if let Some(m) = st.media.as_mut().filter(|m| m.outcome == Outcome::Running) {
                 // This receiver no longer plays the item: its last report must not speak for
                 // the queue.
@@ -1396,28 +1491,26 @@ impl Session {
                     });
                 }
             }
-            Some(LiveStreamEvent::Reload(None)) => {
-                // The format changed under way: the receiver needs to open the stream again.
-                self.st.borrow_mut().force_reload = true;
-                self.apply();
-            }
-            Some(LiveStreamEvent::Reload(Some(address))) => {
-                if !host.is_some_and(|host| same_address(host, address)) {
+            Some(LiveStreamEvent::Reload(address)) => {
+                let same = |address| host.is_some_and(|host| same_address(host, address));
+                if address.is_some_and(|address| !same(address)) {
                     return;
                 }
-                let mut paused = false;
+                let mut must_load = false;
                 self.with_delivery(id, |d| {
-                    if let Kind::Stream {
-                        paused_by_receiver, ..
-                    } = d.kind
-                    {
-                        paused = paused_by_receiver;
+                    if let Kind::Stream { cut_off, .. } = &mut d.kind {
+                        *cut_off = true;
                     }
+                    must_load = d.must_load();
                 });
-                // Paused on its own, it stopped reading on purpose; resuming loads it again.
-                if !paused {
-                    let text = format!("{} could not keep up with the stream.", self.name());
-                    self.interrupt(failure(ErrorCode::Closed, text));
+                match address {
+                    _ if !must_load => {}
+                    // The format changed under way: the receiver needs to open the stream again.
+                    None => self.apply(),
+                    Some(_) => {
+                        let text = format!("{} could not keep up with the stream.", self.name());
+                        self.interrupt(failure(ErrorCode::Closed, text));
+                    }
                 }
             }
             Some(LiveStreamEvent::Stats(stats)) => self.on_stats(stats),
@@ -1510,9 +1603,16 @@ impl Session {
         if followed && wanted.as_ref() == Some(&shown.source_id) {
             st.before = None;
             st.wish_shown = true;
+            if std::mem::take(&mut st.unpause) && shown.instead_of.is_none() {
+                st.paused = false;
+                let reply = None;
+                let kind = ControlKind::Pause(false);
+                st.controls.push_back(Control { kind, reply });
+            }
         } else if followed && wanted == planned {
             instead = Some(std::mem::replace(&mut st.desired, now));
             st.before = None;
+            st.unpause = false;
             st.resuming = false;
             st.wish_shown = true;
         } else if st.desired.portal().is_some() {
@@ -1524,6 +1624,7 @@ impl Session {
             (Some(wish), Some(host)) => host.shows_instead(&wish, shown.instead_of.is_some()),
             _ => self.changed(),
         }
+        self.refresh();
     }
 
     fn capture_ended(self: &Rc<Self>, id: u64, error: Option<&FarscreenError>) {
@@ -1820,6 +1921,18 @@ impl Session {
         }
     }
 
+    /// The receiver is lost, but may come back: a stream that is paused stays until then.
+    fn keep_still(&self) {
+        let mut st = self.st.borrow_mut();
+        if !st.starts_paused() {
+            return;
+        }
+        if let Some(d) = st.delivery.take_if(|d| d.is_still()) {
+            (st.asked, st.stats) = (false, None);
+            st.still = d.into_still();
+        }
+    }
+
     /// Ends what the receiver gets now. Returns whether the receiver fetched it.
     fn release_delivery(&self) -> bool {
         let old = {
@@ -1908,6 +2021,11 @@ impl Session {
                 if self.st.borrow().paused != paused {
                     return Ok(());
                 }
+                if !paused && self.is_outdated() {
+                    // What the settings have changed since the pause. It starts unpaused.
+                    self.apply();
+                    return Ok(());
+                }
                 self.sync_pause(true).await?;
                 self.show_if_running();
                 Ok(())
@@ -1984,13 +2102,19 @@ impl Session {
 
     /// Pause or resume what this receiver shows; the connection stays.
     pub fn set_paused(self: &Rc<Self>, paused: bool) -> Task<Result<()>> {
-        self.st.borrow_mut().paused = paused;
+        {
+            let mut st = self.st.borrow_mut();
+            (st.paused, st.unpause) = (paused, false);
+        }
         self.control(ControlKind::Pause(paused))
     }
 
     /// The queue's shared play or pause changed.
     pub fn sync_media_pause(self: &Rc<Self>) -> Task<Result<()>> {
-        self.st.borrow_mut().paused = false;
+        {
+            let mut st = self.st.borrow_mut();
+            (st.paused, st.unpause) = (false, false);
+        }
         self.control(ControlKind::SyncMediaPause)
     }
 
@@ -2199,6 +2323,7 @@ impl Session {
         let (conn, delivery, pending) = {
             let mut st = self.st.borrow_mut();
             st.timers = Timers::default();
+            st.still = None;
             (st.conn.take(), st.delivery.take(), st.pending.take())
         };
         let mut closing = conn.as_ref().map(|c| c.handle.close());
@@ -2225,6 +2350,7 @@ impl Session {
         tracing::error!("the session with {} broke: {text}", self.receiver_id);
         let taken = {
             let mut st = self.st.borrow_mut();
+            st.still = None;
             (st.conn.take(), st.delivery.take(), st.pending.take())
         };
         drop(taken);

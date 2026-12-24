@@ -1058,6 +1058,288 @@ async fn a_new_source_after_a_pause_shows_up_unpaused() {
     );
 }
 
+fn pause_tv(paused: bool) -> Command {
+    let receiver_id = "tv".into();
+    match paused {
+        true => Command::SessionPause { receiver_id },
+        false => Command::SessionResume { receiver_id },
+    }
+}
+
+/// Whoever pauses hides what is on the screen from then on, also from a receiver that was away meanwhile.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_receiver_that_comes_back_gets_the_picture_at_which_it_was_paused() {
+    let w = World::new();
+    w.add("tv", Cast);
+    w.connect("tv", Some(screen())).await;
+    assert!(w.run(pause_tv(true)).await.ok);
+    let stream = w.live.last();
+    // It fails to load once more before it works.
+    w.conn(Cast).close(false, "gone");
+    until("a new connection", || {
+        w.cast.connections.borrow().len() == 2
+    })
+    .await;
+    w.conn(Cast)
+        .load_answers
+        .fail(ErrorCode::Closed, "Gone again.");
+    until("it is paused again", || {
+        state(&w, "tv") == Some(SessionState::Paused) && loads(&w.conn(Cast).calls.borrow()) > 0
+    })
+    .await;
+    assert_eq!(w.live.streams.borrow().len(), 1);
+    assert!(!stream.stopped.get());
+    assert!(!stream.calls.borrow().contains(&PipelineCall::Paused(false)));
+    assert!(w.run(pause_tv(false)).await.ok);
+    let calls = stream.calls.borrow().clone();
+    assert_eq!(calls.last(), Some(&PipelineCall::Paused(false)));
+    assert_eq!(state(&w, "tv"), Some(SessionState::Active));
+    assert_eq!(w.live.streams.borrow().len(), 1);
+}
+
+/// Nothing keeps a paused stream when nobody comes back for it, and none that the user no longer wants.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_paused_picture_goes_with_its_session_and_with_another_wish() {
+    for wish in [None, Some(window())] {
+        let w = World::new();
+        w.add("tv", Cast);
+        w.connect("tv", Some(screen())).await;
+        assert!(w.run(pause_tv(true)).await.ok);
+        let text = "It is off.";
+        for _ in 0..SessionTimeouts::default().backoff.len() {
+            w.cast.connect_answers.fail(ErrorCode::Unreachable, text);
+        }
+        w.conn(Cast).close(false, "gone");
+        settle().await;
+        let stream = w.live.last();
+        assert!(!stream.stopped.get());
+        if let Some(wish) = wish {
+            w.start(select(wish));
+            until("it is stopped", || stream.stopped.get()).await;
+            continue;
+        }
+        until("it gives up", || {
+            state(&w, "tv") == Some(SessionState::Error)
+        })
+        .await;
+        settle().await;
+        assert!(stream.stopped.get());
+    }
+}
+
+/// Where the picture goes with the connection, black stands in for it.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_paused_page_that_comes_back_starts_paused() {
+    let w = World::new();
+    w.auto_rtc();
+    w.add("tv", Browser);
+    w.connect("tv", Some(screen())).await;
+    assert!(!w.engine.last().started_paused);
+    assert!(w.run(pause_tv(true)).await.ok);
+    w.conn(Browser).close(false, "gone");
+    until("a new picture", || w.engine.pipelines.borrow().len() == 2).await;
+    settle().await;
+    let p = w.engine.last();
+    assert!(p.started_paused);
+    assert_eq!(state(&w, "tv"), Some(SessionState::Paused));
+    assert!(w.run(pause_tv(false)).await.ok);
+    let calls = p.calls.borrow().clone();
+    assert_eq!(calls.last(), Some(&PipelineCall::Paused(false)));
+}
+
+/// It was only paused at the receiver, because another one shows the same stream live.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_paused_receiver_that_comes_back_does_not_join_a_live_one() {
+    let w = World::new();
+    w.add("tv", Cast);
+    w.add("other", Cast);
+    w.connect("tv", Some(screen())).await;
+    w.connect("other", None).await;
+    assert_eq!(w.live.streams.borrow().len(), 1);
+    assert!(w.run(pause_tv(true)).await.ok);
+    let conn = w.cast.connections.borrow()[0].clone();
+    conn.close(false, "gone");
+    until("a stream of its own", || w.live.streams.borrow().len() == 2).await;
+    assert!(w.live.last().request.paused);
+    assert!(!w.live.streams.borrow()[0].stopped.get());
+}
+
+/// The stream goes on live for the other receiver, so it is not loaded before the pause ends, whatever
+/// becomes of the stream.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_receiver_paused_on_its_own_loads_nothing_when_the_format_changes() {
+    let w = World::new();
+    w.add("tv", Cast);
+    w.add("other", Cast);
+    w.connect("tv", Some(screen())).await;
+    w.connect("other", None).await;
+    let conns = w.cast.connections.borrow().clone();
+    let count = |n: usize| loads(&conns[n].calls.borrow());
+    assert!(w.run(pause_tv(true)).await.ok);
+    let stream = w.live.last();
+    let new_format = || stream.events.send(LiveStreamEvent::Reload(None));
+    new_format();
+    wait(5000).await;
+    assert_eq!((count(0), count(1)), (1, 2));
+    // Also when the settings make it look at the stream once more.
+    new_format();
+    w.store.change(|s| s.quality = QualityPreset::DataSaver);
+    wait(5000).await;
+    assert_eq!((count(0), count(1)), (1, 3));
+    assert_eq!(state(&w, "tv"), Some(SessionState::Paused));
+    assert!(w.run(pause_tv(false)).await.ok);
+    assert_eq!((count(0), count(1)), (2, 3));
+    assert_eq!(w.live.streams.borrow().len(), 1);
+}
+
+/// Its stream has gone on since the pause, also when nobody else is left.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_receiver_paused_on_its_own_never_gets_a_later_picture() {
+    let w = World::new();
+    w.add("tv", Cast);
+    w.add("other", Cast);
+    w.connect("tv", Some(screen())).await;
+    w.connect("other", None).await;
+    assert!(w.run(pause_tv(true)).await.ok);
+    assert!(w.run(disconnect("other")).await.ok);
+    // Once more, as the panel and the shortcut can both do it.
+    assert!(w.run(pause_tv(true)).await.ok);
+    let stream = w.live.last();
+    let stood_still = |call: &PipelineCall| *call == PipelineCall::Paused(true);
+    assert!(!stream.calls.borrow().iter().any(stood_still));
+    let conn = w.cast.connections.borrow()[0].clone();
+    conn.close(false, "gone");
+    until("a stream of its own", || w.live.streams.borrow().len() == 2).await;
+    assert!(w.live.last().request.paused);
+    assert!(stream.stopped.get());
+}
+
+/// Some TVs refuse to pause a live stream, or do not answer. They go on playing it, so they need the next
+/// format like everybody else, and once they are alone the stream itself can stand still.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_receiver_that_refuses_to_pause_goes_on_live() {
+    for answers in [true, false] {
+        let w = World::new();
+        w.add("tv", Cast);
+        w.add("other", Cast);
+        w.connect("tv", Some(screen())).await;
+        w.connect("other", None).await;
+        let conns = w.cast.connections.borrow().clone();
+        let count = |n: usize| loads(&conns[n].calls.borrow());
+        let stream = w.live.last();
+        let mut held = None;
+        match answers {
+            true => (conns[0].control_answers).fail(ErrorCode::Rejected, "Not while live."),
+            false => held = Some(conns[0].control_answers.hold()),
+        }
+        assert!(!w.run(pause_tv(true)).await.ok);
+        assert_eq!(state(&w, "tv"), Some(SessionState::Active));
+        stream.events.send(LiveStreamEvent::Reload(None));
+        wait(5000).await;
+        assert_eq!((count(0), count(1)), (2, 2));
+        // It does not claim later what did not work, and does not ask again by itself.
+        assert_eq!(state(&w, "tv"), Some(SessionState::Active));
+        let asked = |call: &&ConnectionCall| **call == ConnectionCall::Pause;
+        assert_eq!(conns[0].calls.borrow().iter().filter(asked).count(), 1);
+
+        assert!(w.run(disconnect("other")).await.ok);
+        assert!(w.run(pause_tv(true)).await.ok);
+        assert_eq!(state(&w, "tv"), Some(SessionState::Paused));
+        assert_eq!(conns[0].calls.borrow().iter().filter(asked).count(), 1);
+        let calls = stream.calls.borrow().clone();
+        assert_eq!(calls.last(), Some(&PipelineCall::Paused(true)));
+        drop(held);
+    }
+}
+
+/// The format changes before the receiver refuses.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_receiver_that_refuses_to_pause_gets_the_format_it_has_missed() {
+    let w = World::new();
+    w.add("tv", Cast);
+    w.add("other", Cast);
+    w.connect("tv", Some(screen())).await;
+    w.connect("other", None).await;
+    let conn = w.cast.connections.borrow()[0].clone();
+    let answer = conn.control_answers.hold();
+    let pausing = w.start(pause_tv(true));
+    settle().await;
+    w.live.last().events.send(LiveStreamEvent::Reload(None));
+    wait(1000).await;
+    assert_eq!(loads(&conn.calls.borrow()), 1);
+    answer.fail(ErrorCode::Rejected, "Not while live.");
+    assert!(!pausing.await.unwrap().ok);
+    wait(1000).await;
+    assert_eq!(loads(&conn.calls.borrow()), 2);
+    assert_eq!(state(&w, "tv"), Some(SessionState::Active));
+}
+
+/// One that stands still already may refuse to be paused once more.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_receiver_that_is_paused_stays_so_when_it_refuses_a_second_time() {
+    let w = World::new();
+    w.add("tv", Cast);
+    w.add("other", Cast);
+    w.connect("tv", Some(screen())).await;
+    w.connect("other", None).await;
+    let conn = w.cast.connections.borrow()[0].clone();
+    assert!(w.run(pause_tv(true)).await.ok);
+    (conn.control_answers).fail(ErrorCode::Rejected, "It is paused.");
+    assert!(!w.run(pause_tv(true)).await.ok);
+    w.live.last().events.send(LiveStreamEvent::Reload(None));
+    wait(5000).await;
+    assert_eq!(loads(&conn.calls.borrow()), 1);
+    assert_eq!(state(&w, "tv"), Some(SessionState::Paused));
+}
+
+/// Settings that come back to those of a paused stream are no reason to load another one.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_live_receiver_goes_on_beside_a_paused_stream_like_its_own() {
+    let w = World::new();
+    w.add("tv", Cast);
+    w.add("other", Cast);
+    w.connect("tv", Some(screen())).await;
+    assert!(w.run(pause_tv(true)).await.ok);
+    w.connect("other", None).await;
+    let before = w.store.settings.borrow().quality;
+    for quality in [QualityPreset::DataSaver, before] {
+        w.store.change(|s| s.quality = quality);
+        wait(5000).await;
+    }
+    let other = w.cast.connections.borrow()[1].clone();
+    assert_eq!(loads(&other.calls.borrow()), 1);
+    assert_eq!(w.live.streams.borrow().len(), 2);
+}
+
+/// Another pipeline would show what is on the screen now.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn what_the_settings_change_waits_for_the_end_of_a_pause() {
+    for family in [Cast, Browser] {
+        let w = World::new();
+        w.auto_rtc();
+        w.add("tv", family);
+        w.connect("tv", Some(screen())).await;
+        let count = || w.engine.pipelines.borrow().len() + w.live.streams.borrow().len();
+        assert!(w.run(pause_tv(true)).await.ok);
+        w.store.change(|s| s.send_audio = false);
+        wait(5000).await;
+        assert_eq!(count(), 1, "{family:?}");
+        assert_eq!(state(&w, "tv"), Some(SessionState::Paused));
+
+        assert!(w.run(pause_tv(false)).await.ok);
+        until("the change", || count() == 2).await;
+        until("it goes on", || {
+            state(&w, "tv") == Some(SessionState::Active)
+        })
+        .await;
+        let paused = match family {
+            Cast => w.live.last().request.paused,
+            _ => w.engine.last().started_paused,
+        };
+        assert!(!paused, "{family:?}");
+    }
+}
+
 /// A receiver whose driver no longer offers mirroring after a failed start gets HLS.
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn live_formats_without_mirroring_fall_back_to_hls() {

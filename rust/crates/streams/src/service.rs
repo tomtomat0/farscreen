@@ -292,6 +292,7 @@ impl Stream {
                 to,
                 key_frame_every: KEY_FRAME_EVERY,
             },
+            paused: request.paused,
         };
         let stream = Rc::new(Self {
             id,

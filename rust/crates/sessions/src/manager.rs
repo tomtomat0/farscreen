@@ -596,6 +596,10 @@ impl Sessions {
         self.forget_went_back();
         self.select(source.clone());
         let targets = self.reachable();
+        // Without a receiver nothing starts for this, and the next one makes it a wish of its own.
+        if !targets.is_empty() {
+            self.svc.engine.source_chosen(&source);
+        }
         if source == SourceSpec::Media {
             // Browsing to an empty queue must not interrupt what is on screen.
             if self.player.borrow().current().is_none() {
@@ -607,7 +611,6 @@ impl Sessions {
                 }
             }
         } else {
-            self.svc.engine.source_chosen(&source);
             // Coming back to the queue continues there.
             let position = self.position();
             self.player.borrow_mut().set_start(position);
@@ -1128,6 +1131,31 @@ impl Host for Sessions {
         self.notify();
     }
 
+    fn asks_again(&self, session: &Rc<Session>) {
+        let wish = session.desired();
+        // Together with another receiver there is still a dialog, or the picture already.
+        let shown =
+            |s: &Rc<Session>| s.desired().is_same(&wish) && (s.is_delivering() || s.is_working());
+        let others = self.all_sessions();
+        if !(others.iter()).any(|s| !Rc::ptr_eq(s, session) && shown(s)) {
+            self.svc.engine.source_chosen(&wish);
+        }
+    }
+
+    fn asks_nothing(&self) {
+        // Else the click would count for a receiver that comes back later, also after the user has stopped
+        // the share in the desktop. What only takes up its picture again needs no click.
+        let waits = |s: &Rc<Session>| {
+            s.is_working() && !s.resuming()
+                || s.is_asked()
+                // The engine asks again for it by itself.
+                || s.is_delivering() && s.desired().portal() == Some(PortalSource::New)
+        };
+        if !self.all_sessions().iter().any(waits) {
+            self.svc.engine.nothing_chosen();
+        }
+    }
+
     fn removed(&self, session: &Rc<Session>) {
         let id = session.receiver_id.clone();
         self.sessions
@@ -1145,6 +1173,8 @@ impl Host for Sessions {
         let still = self.find(&id).is_some();
         self.svc.registry.set_in_use(&id, still);
         self.settle_choice(session);
+        // It may have ended before anything started, as while its receiver asked for a code.
+        self.asks_nothing();
         if self.sessions.borrow().is_empty() {
             self.forget_went_back();
         }

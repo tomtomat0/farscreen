@@ -69,8 +69,13 @@ impl SharedStreams {
     }
 
     /// A lease on a stream for `plan`, shared with others that want the same. Dropping the task
-    /// leaves nothing behind.
-    pub fn acquire(&self, plan: LivePlan, holder: Holder) -> Task<Result<StreamLease>> {
+    /// leaves nothing behind. A `paused` one starts so, and is never shared.
+    pub fn acquire(
+        &self,
+        plan: LivePlan,
+        holder: Holder,
+        paused: bool,
+    ) -> Task<Result<StreamLease>> {
         let Some(me) = self.me.upgrade() else {
             return Box::pin(async { Err(stopping()) });
         };
@@ -82,7 +87,7 @@ impl SharedStreams {
                 let text = "This is not a stream format.";
                 return Err(FarscreenError::new(ErrorCode::Internal, text));
             }
-            let entry = me.entry_for(plan);
+            let entry = me.entry_for(plan, paused);
             let token = me.tokens.get() + 1;
             me.tokens.set(token);
             entry.holders.borrow_mut().push((token, holder.clone()));
@@ -112,12 +117,13 @@ impl SharedStreams {
         })
     }
 
-    fn entry_for(&self, plan: LivePlan) -> Rc<Entry> {
+    fn entry_for(&self, plan: LivePlan, paused: bool) -> Rc<Entry> {
         // Every receiver that gets a file played here controls its own player.
         let shareable = !matches!(plan.input, EngineInput::File(_));
         let found = (self.entries.borrow().iter())
             .find(|e| {
                 shareable
+                    && !paused
                     && e.shareable
                     && *e.key.borrow() == plan.key
                     && !e.paused.get()
@@ -134,6 +140,7 @@ impl SharedStreams {
             input: plan.input.clone(),
             video: plan.video,
             audio: plan.audio,
+            paused,
         };
         let entry = Rc::new(Entry {
             key: RefCell::new(plan.key.clone()),
@@ -143,7 +150,7 @@ impl SharedStreams {
             failed: RefCell::default(),
             started: Notify::new(),
             holders: RefCell::default(),
-            paused: Cell::new(false),
+            paused: Cell::new(paused),
             stopped: Cell::new(false),
             asked: Cell::new(false),
             end: RefCell::default(),
@@ -288,6 +295,17 @@ impl StreamLease {
         self.entry.asked.get()
     }
 
+    /// It repeats the picture at which it was paused, and nobody else watches it. Not while the desktop
+    /// asks what it shall show next: that ends with whoever wants to know.
+    pub fn is_still(&self) -> bool {
+        self.entry.paused.get() && !self.asked() && self.sole() && self.stream().is_some()
+    }
+
+    /// What the stream shows, also when that has changed since the holder last heard of it.
+    pub fn plan(&self) -> LivePlan {
+        self.entry.plan.borrow().clone()
+    }
+
     /// Switches the stream to another plan without a new one. Possible when the format stays and
     /// everybody who uses the stream wants the same change.
     pub fn retarget(&self, plan: &LivePlan) -> bool {
@@ -315,7 +333,9 @@ impl StreamLease {
         if let Some(streams) = self.streams.upgrade()
             && !file
             && (streams.entries.borrow().iter())
-                .any(|e| !Rc::ptr_eq(e, entry) && *e.key.borrow() == plan.key && !e.stopped.get())
+                // One that is paused is for nobody else, and no reason to load another stream.
+                .filter(|e| !Rc::ptr_eq(e, entry) && !e.stopped.get() && !e.paused.get())
+                .any(|e| *e.key.borrow() == plan.key)
         {
             return false;
         }
@@ -397,8 +417,8 @@ mod tests {
         let live = FakeLive::new();
         let start = live.create_answers.hold();
         let shared = SharedStreams::new(live.clone());
-        let first = tokio::task::spawn_local(shared.acquire(plan("A"), holder(1, "A")));
-        let second = tokio::task::spawn_local(shared.acquire(plan("A"), holder(1, "A")));
+        let first = tokio::task::spawn_local(shared.acquire(plan("A"), holder(1, "A"), false));
+        let second = tokio::task::spawn_local(shared.acquire(plan("A"), holder(1, "A"), false));
         settle().await;
         assert_eq!(live.streams.borrow().len(), 1);
         start.release();
@@ -420,8 +440,14 @@ mod tests {
     async fn sole_counts_receivers_not_leases() {
         let live = FakeLive::new();
         let shared = SharedStreams::new(live.clone());
-        let a = shared.acquire(plan("A"), holder(1, "A")).await.unwrap();
-        let b = shared.acquire(plan("A"), holder(2, "A")).await.unwrap();
+        let a = shared
+            .acquire(plan("A"), holder(1, "A"), false)
+            .await
+            .unwrap();
+        let b = shared
+            .acquire(plan("A"), holder(2, "A"), false)
+            .await
+            .unwrap();
         assert_eq!(live.streams.borrow().len(), 1);
         assert!(!a.sole() && !b.sole());
         drop(b);
@@ -437,7 +463,10 @@ mod tests {
     async fn a_viewer_that_joins_a_finished_stream_hears_of_its_end() {
         let live = FakeLive::new();
         let shared = SharedStreams::new(live.clone());
-        let a = shared.acquire(plan("A"), holder(1, "A")).await.unwrap();
+        let a = shared
+            .acquire(plan("A"), holder(1, "A"), false)
+            .await
+            .unwrap();
         let mut early = a.events();
         let gone = FarscreenError::new(ErrorCode::SourceGone, "The window is no longer there.");
         live.last()
@@ -451,7 +480,10 @@ mod tests {
         assert!(ended(late.recv().await));
         assert_eq!(late.recv().await.map(|_| ()), None);
         // A new viewer of the same plan gets a new stream.
-        let b = shared.acquire(plan("A"), holder(2, "A")).await.unwrap();
+        let b = shared
+            .acquire(plan("A"), holder(2, "A"), false)
+            .await
+            .unwrap();
         assert_eq!(live.streams.borrow().len(), 2);
         assert!(b.sole() && a.sole());
     }
@@ -461,7 +493,7 @@ mod tests {
         let live = FakeLive::new();
         let start = live.create_answers.hold();
         let shared = SharedStreams::new(live.clone());
-        let waiting = tokio::task::spawn_local(shared.acquire(plan("A"), holder(1, "A")));
+        let waiting = tokio::task::spawn_local(shared.acquire(plan("A"), holder(1, "A"), false));
         settle().await;
         waiting.abort();
         settle().await;

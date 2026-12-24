@@ -20,6 +20,8 @@ pub struct LiveStreamRequest {
     pub input: EngineInput,
     pub video: Option<VideoParams>,
     pub audio: Option<AudioParams>,
+    /// As in [`PipelineSpec`](crate::PipelineSpec).
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone)]

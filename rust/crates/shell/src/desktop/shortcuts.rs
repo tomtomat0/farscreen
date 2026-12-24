@@ -10,7 +10,9 @@
 //!   was started again, Farscreen asks for what the desktop has taken before, and only as far as it
 //!   still knows the names. The user is told once about the others: those that they never chose, and
 //!   those that they have removed in the desktop.
-//! - What the user chooses gets a new name when the old one is used up.
+//! - What the user chooses gets a new name when the old one is used up. When the desktop refuses it, the
+//!   keys from before go on working, and the settings go back to them.
+//! - A dialog of GNOME can be answered after Farscreen has quit. The next start takes what was allowed then.
 //! - While a dialog is open, no other request is made and its session stays: a second dialog confuses,
 //!   and an answer to a dialog without a session makes GNOME's portal crash. What the user chooses
 //!   meanwhile is asked for after the answer, which then counts only as far as it is still wanted.
@@ -23,7 +25,7 @@
 //!   and the user is told when they are gone. They work again when the desktop has some again.
 //! - The settings change without a choice of the user too: they follow the desktop, and one shortcut can
 //!   be cleared. That asks nobody.
-//! - What does not work is told once and noted, until it works.
+//! - What does not work is told once and noted, until it works. Settings say so all the time.
 
 use std::{
     collections::HashMap,
@@ -45,7 +47,7 @@ use super::{Event, START_LIMIT, tell};
 use crate::{
     error::ShellError,
     handle::ShellHandle,
-    hotkey::{Hotkey, accelerator, portal_trigger, read_trigger},
+    hotkey::{Hotkey, accelerator, is_shifted_character, portal_trigger, read_trigger},
 };
 use file::{is_told, note_gone, note_taken, note_told, note_works, noted_entry, taken};
 pub(super) use portal::Link;
@@ -53,6 +55,7 @@ use portal::{Answer, Change, Front, Kind, Known, Pressed, Refusal, Signals, Watc
 
 mod file;
 mod gnome;
+mod plasma;
 mod portal;
 
 /// How long a portal that took the shortcuts before may be missing until the user hears of it.
@@ -80,6 +83,27 @@ fn by_hand(id: u16) -> &'static str {
 }
 
 const ASK_AGAIN: &str = "choose it once more in Settings to be asked again";
+const DECLINED: &str = "it was not allowed";
+const NOT_ON_PLASMA: &str = "KDE Plasma does not pass on Shift with a digit or Plus";
+const OTHER_KEYS: &str = "choose other keys in Settings";
+
+/// KWin looks for the character that Shift makes of a key, such as `@`, and takes the digit without a word.
+fn is_dead(kind: Kind, key: &Hotkey) -> bool {
+    kind == Kind::Plasma && is_shifted_character(key)
+}
+
+/// The keys that a desktop shows, or why those of the settings do not work, and what helps.
+fn read_shown(kind: Kind, shown: &str) -> Result<Hotkey, (&'static str, String)> {
+    match read_trigger(shown) {
+        Some(key) if is_dead(kind, &key) => Err((NOT_ON_PLASMA, OTHER_KEYS.into())),
+        Some(key) => Ok(key),
+        None => {
+            let what = "the desktop may have other keys for it";
+            let detail = format!("it shows them as {shown}. Choose yours once more in Settings");
+            Err((what, detail))
+        }
+    }
+}
 
 type Keys = Vec<(u16, Hotkey)>;
 
@@ -110,10 +134,19 @@ impl Entry {
         Self { id, name, key }
     }
 
-    /// Whether the desktop shows none or other keys. One that writes them in another language is
-    /// believed.
+    /// Whether the desktop shows none or other keys, or some that cannot be read.
     fn differs(&self, shown: &str) -> bool {
-        shown.is_empty() || read_trigger(shown).is_some_and(|key| key != self.key)
+        read_trigger(shown) != Some(self.key)
+    }
+
+    /// The shortcut in what the desktop remembers, with these keys.
+    fn found(memory: &Option<Known>, id: u16, key: Hotkey) -> Option<Self> {
+        let is_it = |(name, shown): &&(String, String)| {
+            Self::id_of(name) == Some(id) && read_trigger(shown) == Some(key)
+        };
+        let (name, _) = memory.iter().flatten().find(is_it)?;
+        let name = name.clone();
+        Some(Self { id, name, key })
     }
 }
 
@@ -167,8 +200,24 @@ struct Bound {
     /// The path of the session. Empty when these are only the ones in the notes.
     path: String,
     entries: Vec<Entry>,
-    /// Those that have keys in the desktop.
+    /// Those that have the keys in the desktop that the settings show.
     working: Vec<u16>,
+    /// Those that have keys which the settings cannot show. Keys that Plasma never calls are none.
+    unread: Vec<u16>,
+}
+
+impl Bound {
+    fn has_keys(&self, id: u16) -> bool {
+        self.working.contains(&id) || self.unread.contains(&id)
+    }
+
+    /// Whether the settings say that it does not work. A desktop of another kind can have keys for it that it
+    /// does not show: Hyprland never shows any.
+    fn is_off(&self, id: u16, kind: Kind) -> bool {
+        let is_bound = self.entries.iter().any(|e| e.id == id);
+        let is_unknown = kind == Kind::Other && is_bound && !self.unread.contains(&id);
+        !self.working.contains(&id) && !is_unknown
+    }
 }
 
 /// What the shell hears about the shortcut with this id.
@@ -286,7 +335,7 @@ fn press(shell: &ShellHandle, front: &Front, key: &Activated) {
 fn press_left(shell: &ShellHandle, bound: &Option<Bound>, key: &Pressed) {
     let (name, about) = key;
     if let Some(id) = Entry::id_of(name)
-        && bound.as_ref().is_some_and(|b| b.working.contains(&id))
+        && bound.as_ref().is_some_and(|b| b.has_keys(id))
     {
         let token = token_of(about);
         tell(shell, Event::Hotkey { id, token });
@@ -299,7 +348,8 @@ impl Shortcuts {
             return Err(zbus::Error::InterfaceNotFound.into());
         };
         // The first half is for the start of the portal, which gets a name then.
-        let connected = timeout(2 * START_LIMIT, Front::connect(link, watch)).await;
+        let front = Front::connect(link, watch, &self.desk.gnome);
+        let connected = timeout(2 * START_LIMIT, front).await;
         connected.unwrap_or(Err(ashpd::Error::NoResponse))
     }
 
@@ -318,17 +368,22 @@ impl Shortcuts {
         rest.retain(|(id, _)| !chosen.contains(id));
         let had = taken(&self.desk.known, &rest);
         let (late, missing) = (rest.iter()).partition(|(id, _)| had.iter().any(|e| e.id == *id));
-        for (id, _) in self.desk.untold(missing) {
-            refuse(id);
-        }
+        let refuse_all = |desk: &Desk, keys: Keys| {
+            let untold = desk.untold(keys.clone());
+            for key in keys {
+                match untold.contains(&key) {
+                    true => refuse(key.0),
+                    false => tell(shell, Event::HotkeyOff(key.0)),
+                }
+            }
+        };
+        refuse_all(&self.desk, missing);
         let mut late = Some(late);
         let tell_at = Instant::now() + LATE;
         loop {
             tokio::select! {
                 () = sleep_until(tell_at), if late.is_some() => {
-                    for (id, _) in self.desk.untold(late.take().unwrap_or_default()) {
-                        refuse(id);
-                    }
+                    refuse_all(&self.desk, late.take().unwrap_or_default());
                 }
                 change = next_change(&mut self.watch) => {
                     if let Change::Front(Some(_)) = change {
@@ -351,8 +406,12 @@ impl Shortcuts {
         let mut keys = self.wish.keys.clone();
         keys.retain(|(id, _)| chosen.contains(id) || had.iter().any(|e| e.id == *id));
         let untold = self.desk.untold(keys.clone());
-        keys.retain(|key| chosen.contains(&key.0) || untold.contains(key));
-        for (id, _) in keys {
+        for key in keys {
+            let (id, _) = key;
+            if !chosen.contains(&id) && !untold.contains(&key) {
+                tell(shell, Event::HotkeyOff(id));
+                continue;
+            }
             let what = "the desktop's part for shortcuts keeps ending";
             let detail = "choose it once more in Settings to try again";
             tell(shell, refused(id, what, detail).1);
@@ -503,6 +562,11 @@ impl Shortcuts {
         for (_, event) in news.into_iter().filter(|(id, _)| same.contains(id)) {
             tell(shell, event);
         }
+        let kind = front.kind();
+        let is_off = |id| bound.as_ref().is_none_or(|b| b.is_off(id, kind));
+        for id in same.iter().filter(|id| is_off(**id)) {
+            tell(shell, Event::HotkeyOff(*id));
+        }
         let entries = bound.iter().flat_map(|b| &b.entries);
         for entry in entries.filter(|e| same.contains(&e.id)) {
             wish.follow(entry);
@@ -528,9 +592,8 @@ impl Shortcuts {
                 Some(key) = signals.pressed.next() => press(shell, front, &key),
                 Some((path, shown)) = signals.changed.next() => {
                     if let Some(bound) = bound.as_mut().filter(|b| b.path == path) {
-                        // GNOME and Plasma name all that the session has.
-                        let is_all = front.kind() != Kind::Other;
-                        for (_, event) in self.desk.changed(bound, &shown, is_all) {
+                        let shown = front.readable(shown).await;
+                        for (_, event) in self.desk.changed(bound, &shown, front.kind()) {
                             tell(shell, event);
                         }
                         bound.entries.iter().for_each(|entry| self.wish.follow(entry));
@@ -594,47 +657,107 @@ impl Desk {
         missing.retain(|(id, _)| !had.iter().any(|e| e.id == *id));
         let (asked, waiting): (Keys, Keys) =
             (missing.iter()).partition(|(id, _)| chosen.contains(id));
-        for (id, _) in self.untold(waiting) {
-            news.push((id, Event::HotkeyWaits(id)));
-        }
-        if asked.is_empty() && had.len() == before.entries.len() && !before.path.is_empty() {
+        // Those of a dialog that was answered after the last run.
+        let gnome = (!waiting.is_empty()).then(|| (self.gnome)()).flatten();
+        let (late, waiting) = found_in(&gnome, waiting);
+        self.wait(waiting, news);
+        if asked.is_empty()
+            && late.is_empty()
+            && had.len() == before.entries.len()
+            && !before.path.is_empty()
+        {
             // As it is already.
             let entries = before.entries.iter();
             news.extend(entries.filter(|e| chosen.contains(&e.id)).map(works));
             return Some(before);
         }
-        if asked.is_empty() && had.is_empty() {
+        if asked.is_empty() && had.is_empty() && late.is_empty() {
             return None;
         }
-        let mut started = front.start().await;
-        let memory = match started {
-            Ok(()) => self.memory(front).await,
-            Err(_) => None,
+        let started = front.start().await;
+        let (memory, kind) = match started {
+            Ok(()) => (self.memory(front).await, front.kind()),
+            Err(_) => (None, front.kind()),
         };
-        let had = self.still_there(had, &memory, news);
+        let mut had = self.still_there(had, &memory, news);
+        // It is another desktop when its settings do not have them now.
+        let (late, waiting) = found_in(&memory, late.iter().map(|e| (e.id, e.key)).collect());
+        had.extend(late);
+        self.wait(waiting, news);
+        if asked.is_empty() {
+            return self.bind_known(front, started, had, &memory, news).await;
+        }
+
+        // They worked until now, and go on when the new ones are refused.
+        let old = |e: &&Entry| {
+            let is_changed = asked.iter().any(|(id, _)| *id == e.id);
+            is_changed && before.has_keys(e.id)
+        };
+        let old: Vec<Entry> = before.entries.iter().filter(old).cloned().collect();
+        let is_there = |e: &&Entry| memory.iter().flatten().any(|(name, _)| *name == e.name);
+        let kept: Vec<Entry> = old.iter().filter(is_there).cloned().collect();
+        let (dead, asked): (Keys, Keys) = asked.iter().partition(|(_, key)| is_dead(kind, key));
+        let mut lost: Vec<Lost> = (dead.iter())
+            .map(|(id, _)| (*id, NOT_ON_PLASMA, OTHER_KEYS))
+            .collect();
+        note_told(&self.known, &dead);
+        let mut started = started;
         if !asked.is_empty() {
-            let new = asked.iter().map(|(id, key)| self.name(*id, *key, &memory));
-            let entries: Vec<Entry> = had.iter().cloned().chain(new).collect();
+            let mut entries = had.clone();
+            // Plasma forgets at the answer what it is not asked for, also when that is no.
+            if kind == Kind::Plasma {
+                entries.extend(kept.iter().cloned());
+            }
+            let first = entries.len();
+            entries.extend((asked.iter()).map(|(id, key)| self.name(*id, *key, &memory)));
             let answer = match started {
-                Ok(()) => self.ask(front, entries, had.len()).await,
+                Ok(()) => self.ask(front, entries, first).await,
                 Err(refusal) => Err(refusal),
             };
             let refusal = match answer {
-                Ok((entries, answer)) => return Some(self.accept(entries, &answer, chosen, news)),
+                Ok((entries, answer)) if first == had.len() && lost.is_empty() => {
+                    return Some(self.accept(entries, &answer, chosen, kind, news));
+                }
+                Ok((entries, answer)) => {
+                    // The old name goes now, or the new one that has got no keys.
+                    let new = entries.into_iter().zip(answer.shown).skip(first);
+                    let has_keys = |shown: &Option<String>| shown.iter().any(|s| !s.is_empty());
+                    had.extend(new.filter(|(_, shown)| has_keys(shown)).map(|(e, _)| e));
+                    Refusal::Declined
+                }
                 Err(refusal) => refusal,
             };
-            note_told(&self.known, &asked);
-            for (id, _) in asked {
-                news.push(match refusal {
-                    Refusal::Declined => refused(id, "it was not allowed", ASK_AGAIN),
-                    Refusal::Failed => refused(id, "the desktop refused it", by_hand(id)),
-                });
-            }
-            if had.is_empty() {
-                return None;
-            }
+            let lose = asked
+                .iter()
+                .filter(|(id, _)| !had.iter().any(|e| e.id == *id));
+            let lose: Keys = lose.copied().collect();
+            note_told(&self.known, &lose);
+            lost.extend(lose.iter().map(|(id, _)| match refusal {
+                Refusal::Declined => (*id, DECLINED, ASK_AGAIN),
+                Refusal::Failed => (*id, "the desktop refused it", by_hand(*id)),
+            }));
             started = front.start().await;
         }
+        let is_lost = |e: &Entry| lost.iter().any(|(id, ..)| *id == e.id);
+        had.extend(kept.into_iter().filter(is_lost));
+        if !had.is_empty() {
+            note_taken(&self.known, &had);
+        }
+        let mut rest = News::new();
+        let bound = (self.bind_known(front, started, had, &memory, &mut rest)).await;
+        news.extend(lost_news(&lost, &old, bound.as_ref(), rest));
+        bound
+    }
+
+    /// Gives the session what the desktop knows already.
+    async fn bind_known(
+        &self,
+        front: &Front,
+        started: Result<(), Refusal>,
+        had: Vec<Entry>,
+        memory: &Option<Known>,
+        news: &mut News,
+    ) -> Option<Bound> {
         if had.is_empty() {
             return None;
         }
@@ -643,7 +766,7 @@ impl Desk {
             Err(refusal) => Err(refusal),
         };
         let refusal = match answer {
-            Ok(answer) => return Some(self.accept(had, &answer, &[], news)),
+            Ok(answer) => return Some(self.accept(had, &answer, &[], front.kind(), news)),
             Err(refusal) => refusal,
         };
         let keys = had.iter().map(|e| (e.id, e.key)).collect();
@@ -654,12 +777,18 @@ impl Desk {
         }
         for (id, _) in self.untold(keys) {
             let what = match asked {
-                true => "it was not allowed",
+                true => DECLINED,
                 false => "the desktop refused it",
             };
             news.push(refused(id, what, ASK_AGAIN));
         }
         None
+    }
+
+    /// The desktop was not asked for these, as only the user may start that.
+    fn wait(&self, keys: Keys, news: &mut News) {
+        let untold = self.untold(keys).into_iter();
+        news.extend(untold.map(|(id, _)| (id, Event::HotkeyWaits(id))));
     }
 
     /// The names that the desktop knows, or `None` where it does not say.
@@ -674,9 +803,17 @@ impl Desk {
 
     /// Those that the desktop still knows. It would open a dialog for the others.
     fn still_there(&self, had: Vec<Entry>, memory: &Option<Known>, news: &mut News) -> Vec<Entry> {
-        let Some(memory) = memory else { return had };
-        let is_there = |e: &Entry| memory.iter().any(|(name, _)| *name == e.name);
-        let (there, gone): (Vec<_>, Vec<_>) = had.into_iter().partition(is_there);
+        if memory.is_none() {
+            return had;
+        }
+        let is_there = |e: &Entry| memory.iter().flatten().any(|(name, _)| *name == e.name);
+        let (mut there, gone): (Vec<_>, Vec<_>) = had.into_iter().partition(is_there);
+        // Of two dialogs GNOME takes the name in the one that was answered last.
+        let (renamed, gone): (Vec<_>, Vec<_>) = (gone.into_iter())
+            .map(|e| (Entry::found(memory, e.id, e.key), e))
+            .partition(|(found, _)| found.is_some());
+        there.extend(renamed.into_iter().filter_map(|(found, _)| found));
+        let gone: Vec<Entry> = gone.into_iter().map(|(_, e)| e).collect();
         note_gone(&self.known, &gone);
         for (id, _) in self.untold(gone.iter().map(|e| (e.id, e.key)).collect()) {
             let what = "it was removed in the settings of the desktop";
@@ -754,6 +891,7 @@ impl Desk {
         entries: Vec<Entry>,
         answer: &Answer,
         chosen: &[u16],
+        kind: Kind,
         news: &mut News,
     ) -> Bound {
         let mut bound = Bound {
@@ -776,8 +914,13 @@ impl Desk {
                 None => {}
                 Some("") => {
                     if is_news() {
-                        let what = "the desktop has no keys for it";
-                        let detail = match answer.at_once && chosen.contains(&id) {
+                        let is_chosen = chosen.contains(&id);
+                        // Plasma says yes for the others, and that this one has no keys.
+                        let what = match kind == Kind::Plasma && is_chosen && !answer.at_once {
+                            true => DECLINED,
+                            false => "the desktop shows no keys for it",
+                        };
+                        let detail = match answer.at_once && is_chosen {
                             true => "give it keys in the shortcut settings of the desktop",
                             false => ASK_AGAIN,
                         };
@@ -786,8 +929,20 @@ impl Desk {
                     bound.entries.push(entry);
                 }
                 Some(shown) => {
-                    entry.key = read_trigger(shown).unwrap_or(entry.key);
-                    bound.working.push(id);
+                    match read_shown(kind, shown) {
+                        Ok(key) => {
+                            entry.key = key;
+                            bound.working.push(id);
+                        }
+                        Err((what, detail)) => {
+                            if read_trigger(shown).is_none() {
+                                bound.unread.push(id);
+                            }
+                            if is_news() {
+                                news.push(refused(id, what, &detail));
+                            }
+                        }
+                    }
                     bound.entries.push(entry);
                 }
             }
@@ -803,9 +958,10 @@ impl Desk {
     }
 
     /// The user has changed something in the settings of the desktop, which now has these for the
-    /// session, or only what is new unless this `is_all`. GNOME leaves out one without keys.
-    fn changed(&self, bound: &mut Bound, shown: &Known, is_all: bool) -> News {
+    /// session, or on some desktops only what is new. GNOME leaves out one without keys.
+    fn changed(&self, bound: &mut Bound, shown: &Known, kind: Kind) -> News {
         let mut news = News::new();
+        let is_all = kind != Kind::Other;
         for entry in &mut bound.entries {
             let shown = shown.iter().find(|(name, _)| *name == entry.name);
             if shown.is_none() && !is_all {
@@ -813,17 +969,32 @@ impl Desk {
             }
             let shown = shown.map_or("", |(_, shown)| shown.as_str());
             let (id, worked) = (entry.id, bound.working.contains(&entry.id));
+            let had_keys = worked || bound.unread.contains(&id);
             bound.working.retain(|w| *w != id);
+            bound.unread.retain(|w| *w != id);
             if shown.is_empty() {
-                if worked {
+                if had_keys {
                     let what = "its keys were taken away in the desktop";
                     news.push(refused(id, what, ASK_AGAIN));
                     note_told(&self.known, &vec![(id, entry.key)]);
                 }
                 continue;
             }
+            let key = match read_shown(kind, shown) {
+                Ok(key) => key,
+                Err((what, detail)) => {
+                    if read_trigger(shown).is_none() {
+                        bound.unread.push(id);
+                    }
+                    let keys = vec![(id, entry.key)];
+                    if worked || !is_told(&self.known, &keys) {
+                        news.push(refused(id, what, &detail));
+                        note_told(&self.known, &keys);
+                    }
+                    continue;
+                }
+            };
             bound.working.push(id);
-            let key = read_trigger(shown).unwrap_or(entry.key);
             if key != entry.key || !worked {
                 entry.key = key;
                 note_works(&self.known, id);
@@ -833,6 +1004,44 @@ impl Desk {
         note_taken(&self.known, &bound.entries);
         news
     }
+}
+
+/// A chosen shortcut that the desktop did not give, why, and what helps.
+type Lost = (u16, &'static str, &'static str);
+
+/// Tells about them. The settings go back to the `old` keys that `bound` still has.
+fn lost_news(lost: &[Lost], old: &[Entry], bound: Option<&Bound>, rest: News) -> News {
+    let refused = lost.iter().map(|(id, what, detail)| {
+        let works = bound.is_some_and(|b| b.has_keys(*id));
+        let detail = match old.iter().any(|e| e.id == *id) {
+            true if works => "the shortcut from before goes on working",
+            true => "the shortcut from before is gone too. Choose one in Settings again",
+            false => detail,
+        };
+        refused(*id, what, detail)
+    });
+    let mut news: News = refused.collect();
+    let is_lost = |id: u16| lost.iter().any(|(lost, ..)| *lost == id);
+    news.extend(rest.into_iter().filter(|(id, _)| !is_lost(*id)));
+    let kept = bound.iter().flat_map(|b| &b.entries);
+    news.extend(kept.filter(|e| is_lost(e.id)).map(|e| {
+        let (id, keys) = (e.id, accelerator(&e.key));
+        (id, Event::HotkeyKept { id, keys })
+    }));
+    news
+}
+
+/// Those of the keys that the desktop remembers, and the others.
+fn found_in(memory: &Option<Known>, keys: Keys) -> (Vec<Entry>, Keys) {
+    let mut found = Vec::new();
+    let mut others = keys;
+    others.retain(|(id, key)| {
+        let entry = Entry::found(memory, *id, *key);
+        let is_other = entry.is_none();
+        found.extend(entry);
+        is_other
+    });
+    (found, others)
 }
 
 /// Shown in the dialog and the settings of the desktop. The ids are those of app.

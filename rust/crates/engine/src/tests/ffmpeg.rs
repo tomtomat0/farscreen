@@ -202,6 +202,7 @@ async fn a_file_that_needs_ffmpeg_plays_through_the_decoder_of_app() {
     let engine = crate::Engine::with_decoder(options(), file.factory());
     let heard = Arc::new(Mutex::new(Heard::default()));
     let spec = PipelineSpec {
+        paused: false,
         input: ffmpeg_file(0.1),
         video: None,
         audio: None,
@@ -251,6 +252,7 @@ async fn without_a_decoder_a_file_that_needs_ffmpeg_is_unsupported() {
     let engine = crate::Engine::new(options());
     let heard = Arc::new(Mutex::new(Heard::default()));
     let spec = PipelineSpec {
+        paused: false,
         input: ffmpeg_file(0.0),
         video: None,
         audio: None,
@@ -268,6 +270,7 @@ async fn a_file_that_ffmpeg_cannot_open_fails_its_start() {
     let engine = crate::Engine::with_decoder(options(), file.factory());
     let heard = Arc::new(Mutex::new(Heard::default()));
     let spec = PipelineSpec {
+        paused: false,
         input: ffmpeg_file(0.0),
         video: None,
         audio: None,

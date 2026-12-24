@@ -84,6 +84,13 @@ pub(crate) enum Event {
         id: u16,
         keys: String,
     },
+    /// The desktop refused other keys for it, and it goes on working with these.
+    HotkeyKept {
+        id: u16,
+        keys: String,
+    },
+    /// It does not work, which the user was told before.
+    HotkeyOff(u16),
 }
 
 /// What the tray shows.

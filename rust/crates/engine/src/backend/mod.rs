@@ -5,7 +5,7 @@ pub(crate) mod unit;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -108,6 +108,14 @@ impl ShareKey {
     }
 }
 
+/// How the picture of a unit begins.
+enum Start {
+    Live,
+    Black,
+    /// Paused at what the source shows now, in the size of the stream before.
+    Frozen(Option<farscreen_video::Shape>),
+}
+
 enum Out {
     Rtc {
         peer: RtcPeer,
@@ -199,6 +207,14 @@ impl Runner {
         };
         let share = share.id();
         (!self.shows(source.id())).then_some(Earlier { source, share })
+    }
+
+    /// The desktop has ended what this shows, or would go back to.
+    #[cfg(target_os = "linux")]
+    fn is_over(&self) -> bool {
+        self.shown
+            .as_ref()
+            .is_some_and(|(_, share)| share.is_over())
     }
 
     /// What to capture for the input `source_id`.
@@ -368,6 +384,7 @@ impl RealBackend {
             video,
             audio,
             output,
+            paused,
         } = spec;
         if let EngineInput::Desktop { source_id, .. } = &input
             && farscreen_video::sources::resolve(source_id).is_none()
@@ -443,7 +460,7 @@ impl RealBackend {
             unit: None,
             sound: None,
             sound_ok: false,
-            paused: false,
+            paused,
             running: false,
             told: None,
             opened_at: now,
@@ -575,9 +592,8 @@ impl RealBackend {
             Out::Pcm(_) => return Ok(()),
         };
         let paused = runner.paused;
-        let target = Target::new(id, out);
-        target.paused.store(paused, Ordering::Relaxed);
-        if let Some(key) = &share {
+        // Live ones share a unit. A paused one never does, so that nobody waits for another's pictures.
+        if let Some(key) = share.as_ref().filter(|_| !paused) {
             // While the desktop asks again, a unit repeats a picture that a new member shall not get.
             #[cfg(target_os = "linux")]
             let old = |unit: &Unit| {
@@ -586,12 +602,12 @@ impl RealBackend {
             #[cfg(windows)]
             let old = |_: &Unit| false;
             let equal = (self.units.iter_mut())
+                .filter(|(_, unit)| !unit.paused)
                 .filter(|(_, unit)| unit.share.as_ref().is_some_and(|other| key.fits(other)))
                 .filter(|(_, unit)| !old(unit))
                 .max_by_key(|(id, _)| **id);
             if let Some((unit_id, unit)) = equal {
-                unit.add(target);
-                unit.follow_pauses();
+                unit.add(Target::new(id, out));
                 unit.pipeline.request_key_frame();
                 runner.unit = Some(*unit_id);
                 #[cfg(target_os = "linux")]
@@ -603,26 +619,74 @@ impl RealBackend {
                 return Ok(());
             }
         }
+        let start = match paused {
+            true => Start::Black,
+            false => Start::Live,
+        };
+        self.begin_unit(Target::new(id, out), source, encoder, share, start)
+    }
+
+    /// A unit of its own for `target`.
+    fn begin_unit(
+        &mut self,
+        target: Arc<Target>,
+        source: PipelineSource,
+        encoder: EncoderSpec,
+        share: Option<ShareKey>,
+        start: Start,
+    ) -> Result<(), OpenError> {
+        let id = target.id;
         let unit_id = self.next_unit;
         self.next_unit += 1;
         let targets: unit::Targets = Arc::new(Mutex::new(Arc::new(vec![target])));
         let sink = unit::sink(unit_id, targets.clone(), self.post.clone());
-        let pipeline = self.video.start(encoder.spec(Some(source)), sink)?;
-        let mut unit = Unit {
+        let spec = encoder.spec(Some(source.clone()));
+        let paused = !matches!(start, Start::Live);
+        let pipeline = match start {
+            Start::Live => self.video.start(spec, sink)?,
+            Start::Black => self.video.start_paused(spec, sink)?,
+            Start::Frozen(shape) => self.video.start_frozen(spec, shape, sink)?,
+        };
+        let unit = Unit {
             pipeline,
+            source,
             targets,
             members: vec![id],
             share,
             size: None,
             delivered: false,
-            paused: false,
+            paused,
             #[cfg(target_os = "linux")]
             shared: None,
         };
-        unit.follow_pauses();
         self.units.insert(unit_id, unit);
-        runner.unit = Some(unit_id);
+        if let Some(runner) = self.runners.get_mut(&id) {
+            runner.unit = Some(unit_id);
+        }
         Ok(())
+    }
+
+    /// Whoever is paused beside others goes on alone, with the picture of this moment. The others
+    /// notice nothing of it, neither now nor when they leave.
+    fn pause_alone(&mut self, id: Id) -> Result<(), OpenError> {
+        let Some(Runner {
+            out: Out::Packets { to, .. },
+            ..
+        }) = self.runners.get(&id)
+        else {
+            return Ok(());
+        };
+        let target = Target::new(id, TargetOut::Packets(to.clone()));
+        let Some(unit) = self.unit_of(id) else {
+            return Ok(());
+        };
+        let (source, share) = (unit.source.clone(), unit.share.clone());
+        let start = Start::Frozen(unit.pipeline.shape());
+        let Some(encoder) = share.as_ref().map(|share| share.encoder) else {
+            return Ok(());
+        };
+        self.detach(id);
+        self.begin_unit(target, source, encoder, share, start)
     }
 
     /// Takes the pipeline out of its unit, and ends the unit when nobody else uses it.
@@ -637,8 +701,6 @@ impl RealBackend {
         if unit.members.is_empty() {
             // Waits for video's thread, here on the control thread.
             self.units.remove(&unit_id);
-        } else {
-            unit.follow_pauses();
         }
     }
 
@@ -733,9 +795,10 @@ impl RealBackend {
         let Some(runner) = self.runners.get_mut(&id) else {
             return Ok(());
         };
-        let shared = (runner.unit)
-            .and_then(|unit| self.units.get(&unit))
-            .is_some_and(|unit| unit.share.is_some());
+        let unit = runner.unit.and_then(|unit| self.units.get(&unit));
+        let shared = unit.is_some_and(|unit| unit.share.is_some());
+        // One that is paused is alone in its unit, and a new unit would not have its picture.
+        let alone = unit.is_some_and(|unit| !shared || unit.paused);
         let mut regroup = false;
         let mut drop_sound = false;
         let mut new_source = None;
@@ -758,10 +821,14 @@ impl RealBackend {
             && video != runner.video
         {
             runner.video = video;
-            match (video, runner.unit.and_then(|unit| self.units.get(&unit))) {
-                (Some(params), Some(unit)) if !shared => {
+            let unit = runner.unit.and_then(|unit| self.units.get_mut(&unit));
+            match (video, unit) {
+                (Some(params), Some(unit)) if alone => {
                     if let Some(encoder) = runner.encoder() {
                         unit.pipeline.configure(encoder.video);
+                        if let Some(share) = &mut unit.share {
+                            share.encoder = encoder;
+                        }
                     }
                     if let Out::Rtc { video_kbps, .. } = &mut runner.out {
                         *video_kbps = params.bitrate_kbps;
@@ -816,11 +883,7 @@ impl RealBackend {
         }
         let unit = runner.unit.and_then(|unit| self.units.get_mut(&unit));
         if let (Some(source), Some(unit), false) = (new_source, unit, regroup) {
-            #[cfg(target_os = "linux")]
-            {
-                unit.shared = None;
-            }
-            unit.pipeline.set_source(Some(source));
+            unit.show(source);
         }
         if regroup || !runner.wants_video() {
             self.detach(id);
@@ -872,14 +935,14 @@ impl RealBackend {
         let Some(unit) = runner.unit.and_then(|unit| self.units.get_mut(&unit)) else {
             return;
         };
-        if let Some(target) = unit.target(id) {
-            target.paused.store(paused, Ordering::Relaxed);
-            if !paused && unit.share.is_some() {
-                target.need_key.store(true, Ordering::Relaxed);
-                unit.pipeline.request_key_frame();
+        if paused && unit.members.len() > 1 {
+            if let Err(err) = self.pause_alone(id) {
+                self.fail(id, err.into());
             }
+            return;
         }
-        unit.follow_pauses();
+        unit.paused = paused;
+        unit.pipeline.set_paused(paused);
     }
 
     /// The user chose "something new" once more: the desktop asks again, now for the pipelines that
@@ -894,9 +957,7 @@ impl RealBackend {
         let shows = |id: &Id| self.runners.get(id).is_some_and(|r| r.shows(new));
         for unit in self.units.values_mut() {
             if unit.members.iter().any(shows) {
-                let source = PipelineSource::Capture(target);
-                unit.shared = None;
-                unit.pipeline.set_source(Some(source));
+                unit.show(PipelineSource::Capture(target));
             }
         }
     }
@@ -1025,11 +1086,18 @@ impl RealBackend {
     }
 
     /// Nobody chose anything else, so the pipelines show again what they did before, each its own. For that
-    /// the desktop does not ask. One that has only started ends with `error`. False when all have.
+    /// the desktop does not ask. One that has only started ends with `error`, and one whose picture is gone
+    /// for good says so. False when all have only started.
     #[cfg(target_os = "linux")]
     fn go_back(&mut self, unit_id: UnitId, error: impl Fn() -> FarscreenError) -> bool {
+        let members = (self.units.get(&unit_id)).map(|unit| unit.members.clone());
+        for id in members.unwrap_or_default() {
+            if self.runners.get(&id).is_some_and(Runner::is_over) {
+                self.fail(id, convert::share_ended(None));
+            }
+        }
         let Some(unit) = self.units.get_mut(&unit_id) else {
-            return false;
+            return true;
         };
         let members: Vec<_> = (unit.members.iter())
             .map(|id| (*id, self.runners.get(id).and_then(Runner::earlier)))
@@ -1038,13 +1106,12 @@ impl RealBackend {
             return false;
         };
         tracing::info!("nothing else was chosen: the pipeline shows what it did before");
-        unit.shared = None;
         if let Some(share) = &mut unit.share {
             share.source = first.source.id().to_owned();
             share.back = Some(first.share);
         }
         let source = PipelineSource::Capture(CaptureTarget::Shared(first.share));
-        unit.pipeline.set_source(Some(source));
+        unit.show(source);
         for (id, earlier) in members {
             // The others in here showed something else, or nothing yet.
             if earlier != Some(first) {
@@ -1098,10 +1165,9 @@ impl RealBackend {
                 let frames = opened.frames.clone();
                 file.opened = Some(opened);
                 // A unit that showed the file before takes the new one without a break.
-                let unit = runner.unit.and_then(|unit| self.units.get(&unit));
+                let unit = runner.unit.and_then(|unit| self.units.get_mut(&unit));
                 if let (Some(frames), Some(unit)) = (frames, unit) {
-                    unit.pipeline
-                        .set_source(Some(PipelineSource::Frames(frames)));
+                    unit.show(PipelineSource::Frames(frames));
                 }
                 if let Err(err) = self.build(id) {
                     self.fail(id, err.into());
@@ -1236,6 +1302,13 @@ impl Backend for RealBackend {
             }
             let unanswered =
                 (runner.asking).is_some_and(|since| now.duration_since(since) > ANSWER_LIMIT);
+            // The last picture would stay until somebody answers, as if it were still shared. This takes the
+            // dialog away as well.
+            #[cfg(target_os = "linux")]
+            if asking && runner.is_over() {
+                self.fail(id, convert::share_ended(None));
+                continue;
+            }
             let late =
                 !asking && !runner.running && now.duration_since(runner.opened_at) > START_LIMIT;
             #[cfg(target_os = "linux")]

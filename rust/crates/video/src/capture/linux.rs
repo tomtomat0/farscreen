@@ -3,6 +3,7 @@
 //! What all ways of capturing share is here: the newest picture, those who wait for one, and the
 //! rate. How pictures are made is up to a [`Grabber`].
 
+mod outputs;
 mod pipewire;
 pub(crate) mod portal;
 mod x11;

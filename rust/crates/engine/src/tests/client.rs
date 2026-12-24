@@ -139,6 +139,7 @@ pub(crate) fn fake() -> (Client<Fake>, Arc<Shared>, Arc<AtomicUsize>) {
 pub(crate) fn spec() -> PipelineSpec {
     let (to, _) = mpsc::channel(8);
     PipelineSpec {
+        paused: false,
         input: EngineInput::Desktop {
             source_id: "screen:0".into(),
             audio: false,

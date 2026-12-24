@@ -23,6 +23,9 @@ pub struct Desktop {
     /// Since the computer began to go to sleep, core refuses every command, also that to quit.
     #[cfg(target_os = "linux")]
     pub asleep: std::cell::Cell<bool>,
+    /// Ends the program in order from inside the shell, for when the shell cannot return any more.
+    #[cfg(target_os = "linux")]
+    pub finish: Box<dyn Fn()>,
 }
 
 impl ShellHandler for Desktop {
@@ -105,6 +108,8 @@ impl ShellHandler for Desktop {
             }
             ShellEvent::HotkeyWaits(id) => AppEvent::HotkeyWaits(id),
             ShellEvent::HotkeyWorks { id, keys } => AppEvent::HotkeyWorks { id, keys },
+            ShellEvent::HotkeyKept { id, keys } => AppEvent::HotkeyKept { id, keys },
+            ShellEvent::HotkeyOff(id) => AppEvent::HotkeyOff(id),
             ShellEvent::Problem(error) => {
                 tracing::warn!("shell: {error}");
                 return;
@@ -123,6 +128,11 @@ impl ShellHandler for Desktop {
             "ready for the end of the session after {} ms",
             waited.as_millis()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cut_off(&self) {
+        (self.finish)();
     }
 }
 

@@ -18,6 +18,7 @@ const VIDEO: VideoParams = VideoParams {
 
 fn desktop() -> PipelineSpec {
     PipelineSpec {
+        paused: false,
         input: EngineInput::Desktop {
             source_id: SCREEN.into(),
             audio: true,
@@ -402,6 +403,7 @@ async fn live_streams_can_change_their_type() {
         system_audio: true,
     };
     let request = LiveStreamRequest {
+        paused: false,
         format: live.pick_format(&[hls], &can).unwrap(),
         input: EngineInput::Audio,
         video: Some(VIDEO),

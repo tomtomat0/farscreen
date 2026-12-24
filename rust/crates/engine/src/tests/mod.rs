@@ -6,6 +6,8 @@ mod ffmpeg;
 mod geometry;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod pause;
 mod player;
 #[cfg(target_os = "linux")]
 mod portal;

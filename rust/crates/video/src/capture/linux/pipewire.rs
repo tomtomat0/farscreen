@@ -19,6 +19,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 
 use super::Picture;
+use super::outputs::transform_at;
 use crate::clock::Timestamp;
 use crate::device::Pool;
 use crate::error::{Context, Result, VideoError};
@@ -272,6 +273,20 @@ impl Turn {
         Self { mirrored, quarters }
     }
 
+    /// From the number that Wayland has for the way a monitor is turned. With a mirrored one it counts the
+    /// quarters the other way round than here.
+    fn of_output(transform: u32) -> Self {
+        let (mirrored, quarters) = (transform & 4 != 0, (transform & 3) as u8);
+        Self {
+            mirrored,
+            quarters: if mirrored {
+                (4 - quarters) % 4
+            } else {
+                quarters
+            },
+        }
+    }
+
     fn size(self, size: Size) -> Size {
         match self.quarters % 2 {
             0 => size,
@@ -383,10 +398,15 @@ impl Picture {
 ///
 /// Nothing strange can be seen in it: the memory was made for this stream, is empty at first, and only the
 /// desktop writes into it. It counts once there is something in it that does not change any more.
+///
+/// The portal learns how the monitor is turned just before the copy, so this buffer says "not at all". The
+/// compositor is asked instead.
 pub(super) struct Unfinished {
     /// Mapped all the time, so that the memory stays what it is when the desktop takes the buffer away.
     buffer: gst::MappedBuffer<gst::buffer::Readable>,
     caps: gst::Caps,
+    /// As the compositor says.
+    turn: Option<Turn>,
     /// As it was at the last look.
     seen: Option<Picture>,
     /// When to look again.
@@ -395,18 +415,22 @@ pub(super) struct Unfinished {
 
 impl Unfinished {
     /// None if it is not in memory that the desktop shares with us, which alone may be kept and read later.
-    pub fn of(sample: &gst::Sample) -> Option<Self> {
+    /// `place` is where the desktop says that the monitor is.
+    pub fn of(sample: &gst::Sample, place: Option<(i32, i32)>) -> Option<Self> {
         let buffer = sample.buffer()?;
         let shared = buffer.n_memory() == 1 && buffer.peek_memory(0).is_type(SHARED);
         #[cfg(test)]
         let shared = shared || tests::is_damaging();
-        shared.then(|| Self::hold(sample)).flatten()
+        let mut held = shared.then(|| Self::hold(sample)).flatten()?;
+        held.turn = place.and_then(transform_at).map(Turn::of_output);
+        Some(held)
     }
 
     fn hold(sample: &gst::Sample) -> Option<Self> {
         Some(Self {
             buffer: sample.buffer_owned()?.into_mapped_buffer_readable().ok()?,
             caps: sample.caps_owned()?,
+            turn: None,
             seen: None,
             next: Instant::now() + SETTLED,
         })
@@ -417,12 +441,14 @@ impl Unfinished {
         is_empty(&self.buffer)
     }
 
-    /// The picture, once it is finished. To be called at [`Self::next`].
-    pub fn look(&mut self, copier: &Copier, turn: Turn) -> Option<Picture> {
+    /// The picture, once it is finished. To be called at [`Self::next`]. `told` is what the desktop has said
+    /// with the pictures.
+    pub fn look(&mut self, copier: &Copier, told: Turn) -> Option<Picture> {
         self.next = Instant::now() + SETTLED;
         if self.is_empty() {
             return None;
         }
+        let turn = self.turn.unwrap_or(told);
         let Taken::Picture(picture) = copier.read(self.buffer.buffer(), &self.caps, turn) else {
             return None;
         };
@@ -741,6 +767,24 @@ pub(super) mod tests {
         }
     }
 
+    /// The portal passes the compositor's number on, and these are the tags that GStreamer makes of it.
+    #[test]
+    fn the_number_of_wayland_means_the_same_turn() {
+        let ways = [
+            "rotate-0",
+            "rotate-90",
+            "rotate-180",
+            "rotate-270",
+            "flip-rotate-0",
+            "flip-rotate-270",
+            "flip-rotate-180",
+            "flip-rotate-90",
+        ];
+        for (number, way) in ways.into_iter().enumerate() {
+            assert_eq!(Turn::of_output(number as u32), Turn::of(way), "{way}");
+        }
+    }
+
     #[test]
     fn times_of_another_clock_are_not_used() {
         let now = Timestamp(100_000_000);
@@ -854,7 +898,7 @@ pub(super) mod tests {
             picture.map(|picture| picture.planes.data.to_vec())
         };
         // Memory of this process is no buffer of the desktop.
-        assert!(Unfinished::of(&sample).is_none());
+        assert!(Unfinished::of(&sample, None).is_none());
 
         let mut held = Unfinished::hold(&sample).unwrap();
         for _ in 0..3 {

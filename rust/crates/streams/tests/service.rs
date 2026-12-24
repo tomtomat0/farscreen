@@ -61,6 +61,7 @@ const HLS: LiveFormat = LiveFormat::Hls {
 
 fn request(format: LiveFormat) -> LiveStreamRequest {
     LiveStreamRequest {
+        paused: false,
         format,
         input: EngineInput::Desktop {
             source_id: "screen:0:0".into(),
@@ -659,4 +660,20 @@ async fn pick_format_honours_the_order_of_the_driver_and_what_the_engine_can_mak
         Some(LiveFormat::WebRtc)
     );
     assert_eq!(env.live.pick_format(&[], &can), None);
+}
+
+/// Else the receiver would get the screen as it is while it loads.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_stream_that_starts_paused_has_its_pipeline_do_so() {
+    let env = setup(LiveOptions::default());
+    for paused in [false, true] {
+        let asked = LiveStreamRequest {
+            paused,
+            ..request(TS)
+        };
+        let pending = spawn_local(env.live.create(asked));
+        settle().await;
+        assert_eq!(env.engine.last().started_paused, paused);
+        drop(pending);
+    }
 }

@@ -4,13 +4,13 @@
 use super::{World, connect, disconnect, select, until, wait};
 use crate::SessionTimeouts;
 use crate::manager::WENT_BACK;
-use farscreen_core::testing::{capture_sources, settle};
+use farscreen_core::testing::{PipelineCall, capture_sources, settle};
 use farscreen_core::{
     ANSWER_LIMIT, EngineInput, LiveFormat, LiveStreamEvent, PipelineEvent, RtcLink, Shown,
 };
 use farscreen_model::{
-    CaptureSource, ErrorCode, FarscreenError, Notice, NoticeLevel, PortalSource, ReceiverFamily::*,
-    SessionState, SourceSpec,
+    CaptureSource, Command, ErrorCode, FarscreenError, Notice, NoticeLevel, PortalSource,
+    ReceiverFamily::*, SessionState, SourceSpec,
 };
 use std::rc::Rc;
 use std::time::Duration;
@@ -467,6 +467,294 @@ async fn after_an_accepted_change_everything_names_the_new_source() {
         answer(&w, 0, shows(wish, None)).await;
         assert_eq!(named(&w, "page"), [Some(wish); 3]);
         assert_eq!(went_back(&w), 0);
+    }
+}
+
+/// Presses the button that pauses or resumes.
+async fn pause(w: &World, id: &str, paused: bool) {
+    let receiver_id = id.into();
+    let command = match paused {
+        true => Command::SessionPause { receiver_id },
+        false => Command::SessionResume { receiver_id },
+    };
+    assert!(w.run(command).await.ok);
+}
+
+/// What pipeline `n` was told about pauses since the last look.
+fn pauses(w: &World, n: usize) -> Vec<bool> {
+    let calls = std::mem::take(&mut *w.engine.pipelines.borrow()[n].calls.borrow_mut());
+    let paused = |call| match call {
+        PipelineCall::Paused(paused) => Some(paused),
+        _ => None,
+    };
+    calls.into_iter().filter_map(paused).collect()
+}
+
+/// Whoever pauses hides something. Something new shows up unpaused, but only once the desktop shares it.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn what_is_paused_stays_paused_when_a_change_is_declined() {
+    for (before, wish, now) in [
+        (CHOSEN, EXTRA, CHOSEN),
+        (NEW, CHOSEN, CHOSEN),
+        (EXTRA, NEW, EXTRA),
+    ] {
+        for accepted in [false, true] {
+            let case = format!("{before:?} to {wish:?}, {accepted}");
+            let w = world();
+            assert!(w.run(select(portal(before))).await.ok);
+            w.connect("page", None).await;
+            pause(&w, "page", true).await;
+            assert_eq!(pauses(&w, 0).last(), Some(&true));
+            change(&w, 0, wish).await;
+            assert_eq!(
+                state(&w, "page"),
+                Some(SessionState::Paused),
+                "{case}, being asked"
+            );
+            assert!(!pauses(&w, 0).contains(&false), "{case}, being asked");
+            if accepted {
+                answer(&w, 0, shows(wish, None)).await;
+                assert_eq!(state(&w, "page"), Some(SessionState::Active), "{case}");
+                assert_eq!(pauses(&w, 0), [false], "{case}");
+                continue;
+            }
+            answer(&w, 0, shows(now, Some(wish))).await;
+            answer(&w, 0, shows(now, None)).await;
+            wait(5000).await;
+            assert_eq!(state(&w, "page"), Some(SessionState::Paused), "{case}");
+            assert!(!pauses(&w, 0).contains(&false), "{case}");
+            assert_eq!(named(&w, "page"), [Some(now); 3], "{case}");
+            pause(&w, "page", false).await;
+            assert_eq!(pauses(&w, 0), [false]);
+            assert_eq!(state(&w, "page"), Some(SessionState::Active));
+        }
+    }
+}
+
+/// The last word is that of the user, whatever the desktop says after it.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_pause_made_while_the_desktop_asks_counts() {
+    for (first, pressed) in [
+        (false, &[true][..]),
+        (true, &[false]),
+        (true, &[false, true]),
+        (true, &[true]),
+    ] {
+        for accepted in [false, true] {
+            let w = world();
+            assert!(w.run(select(portal(CHOSEN))).await.ok);
+            w.connect("page", None).await;
+            pause(&w, "page", first).await;
+            change(&w, 0, EXTRA).await;
+            for paused in pressed {
+                pause(&w, "page", *paused).await;
+            }
+            let last = *pressed.last().unwrap();
+            pauses(&w, 0);
+            answer(
+                &w,
+                0,
+                match accepted {
+                    true => shows(EXTRA, None),
+                    false => shows(CHOSEN, Some(EXTRA)),
+                },
+            )
+            .await;
+            wait(5000).await;
+            assert!(
+                !pauses(&w, 0).contains(&!last),
+                "{first} {pressed:?} {accepted}"
+            );
+            let wanted = match last {
+                true => SessionState::Paused,
+                false => SessionState::Active,
+            };
+            assert_eq!(state(&w, "page"), Some(wanted));
+        }
+    }
+}
+
+/// The dialog goes with the connection, also where the receiver is paused and would get its picture back:
+/// nobody would hear the answer, and what is sent later would go by the wrong name.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_paused_stream_is_not_kept_while_the_desktop_asks() {
+    for first in [false, true] {
+        let w = world();
+        w.add("tv", Cast);
+        assert!(w.run(select(portal(CHOSEN))).await.ok);
+        w.connect("tv", None).await;
+        if first {
+            pause(&w, "tv", true).await;
+        }
+        let real = w.live.last();
+        real.asks.set(true);
+        w.start(select(portal(EXTRA)));
+        settle().await;
+        pause(&w, "tv", true).await;
+        let asking = w.live.create_answers.hold();
+        w.conn(Cast).close(false, "gone");
+        settle().await;
+        assert!(real.stopped.get(), "the dialog is still open");
+        // The user closes the dialog that is gone by now.
+        real.events.send(LiveStreamEvent::Shows(Shown {
+            source_id: CHOSEN.id().into(),
+            instead_of: Some(EXTRA.id().into()),
+        }));
+        until("the desktop asks again", || {
+            w.live.streams.borrow().len() == 2
+        })
+        .await;
+        let next = w.live.last();
+        assert!(next.request.paused);
+        let EngineInput::Desktop { source_id, .. } = &next.request.input else {
+            panic!("{:?}", next.request.input);
+        };
+        assert_eq!(source_id, EXTRA.id());
+        asking.release();
+        until("it is paused", || {
+            state(&w, "tv") == Some(SessionState::Paused)
+        })
+        .await;
+        assert_eq!(named(&w, "tv"), [Some(EXTRA); 3]);
+        pause(&w, "tv", false).await;
+        assert_eq!(state(&w, "tv"), Some(SessionState::Active));
+        assert_eq!(
+            next.calls.borrow().last(),
+            Some(&PipelineCall::Paused(false))
+        );
+        assert_eq!(w.live.streams.borrow().len(), 2);
+    }
+}
+
+/// A change of the sound needs another pipeline, and the dialog would go with the one that waits for it.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_change_of_the_sound_waits_for_the_answer() {
+    for (accepted, now) in [(true, EXTRA), (false, CHOSEN)] {
+        let w = world();
+        w.store.change(|s| s.send_audio = false);
+        assert!(w.run(select(portal(CHOSEN))).await.ok);
+        w.connect("page", None).await;
+        change(&w, 0, EXTRA).await;
+        w.store.change(|s| s.send_audio = true);
+        wait(5000).await;
+        assert_eq!(w.engine.pipelines.borrow().len(), 1, "{now:?}");
+        assert!(!w.engine.last().stopped.get());
+        answer(&w, 0, shows(now, (!accepted).then_some(EXTRA))).await;
+        until("the sound", || w.engine.pipelines.borrow().len() == 2).await;
+        assert!(w.engine.last().audio.get().is_some());
+        assert_eq!(asked(&w, 1), now.id());
+        settle().await;
+        assert_eq!(state(&w, "page"), Some(SessionState::Active));
+        assert_eq!(named(&w, "page"), [Some(now); 3]);
+    }
+}
+
+/// Once more with a pause, which hides the screen also after the dialog.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn after_a_declined_change_the_sound_waits_for_the_end_of_the_pause() {
+    let w = world();
+    w.store.change(|s| s.send_audio = false);
+    assert!(w.run(select(portal(CHOSEN))).await.ok);
+    w.connect("page", None).await;
+    pause(&w, "page", true).await;
+    change(&w, 0, EXTRA).await;
+    w.store.change(|s| s.send_audio = true);
+    answer(&w, 0, shows(CHOSEN, Some(EXTRA))).await;
+    wait(5000).await;
+    assert_eq!(w.engine.pipelines.borrow().len(), 1);
+    assert!(!pauses(&w, 0).contains(&false));
+    assert_eq!(state(&w, "page"), Some(SessionState::Paused));
+    pause(&w, "page", false).await;
+    until("the sound", || w.engine.pipelines.borrow().len() == 2).await;
+    assert!(w.engine.last().audio.get().is_some());
+    assert!(!w.engine.last().started_paused);
+    assert_eq!(asked(&w, 1), CHOSEN.id());
+}
+
+/// The page was loaded again: the dialog went with the connection, and is still what the user wants.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_receiver_that_comes_back_while_the_desktop_asks_has_it_ask_again() {
+    let w = world();
+    let told = || std::mem::take(&mut *w.engine.chosen.borrow_mut());
+    assert!(w.run(select(portal(CHOSEN))).await.ok);
+    w.connect("page", None).await;
+    w.connect("other", None).await;
+    for n in 0..2 {
+        w.engine.pipelines.borrow()[n].asks.set(true);
+    }
+    assert!(w.run(select(portal(EXTRA))).await.ok);
+    until("both ask", || {
+        asked(&w, 0) == EXTRA.id() && asked(&w, 1) == EXTRA.id()
+    })
+    .await;
+    settle().await;
+    told();
+    // The dialog is still open for the other one, which this joins.
+    let lose = |n: usize| {
+        let pipeline = w.engine.pipelines.borrow()[n].clone();
+        pipeline.events.send(PipelineEvent::Link(RtcLink::Closed));
+    };
+    lose(0);
+    until("another start", || w.engine.pipelines.borrow().len() == 3).await;
+    assert!(told().is_empty());
+    settle().await;
+    // A page that is loaded again closes its connection, here both at once.
+    for page in w.driver(Browser).connections.take() {
+        page.close(false, "gone");
+    }
+    // What showed the dialog has to end first, or it would open another one.
+    settle().await;
+    assert!(told().is_empty());
+    until("starts with one dialog", || {
+        w.engine.pipelines.borrow().len() == 5
+    })
+    .await;
+    assert_eq!([asked(&w, 3), asked(&w, 4)], [EXTRA.id(); 2]);
+    assert_eq!(told(), [portal(EXTRA)]);
+}
+
+/// A receiver may ask for a code first. Whoever gives up then has not chosen anything for a later start.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_choice_ends_with_the_last_receiver_that_waits_for_it() {
+    let w = world();
+    let held = w.engine.start_answers.hold();
+    let pending = w.start(connect("page", Some(portal(CHOSEN))));
+    until("a start", || w.engine.pipelines.borrow().len() == 1).await;
+    assert!(w.engine.waits.get());
+    assert!(w.run(disconnect("page")).await.ok);
+    until("the session ended", || w.sessions.list().is_empty()).await;
+    assert!(!w.engine.waits.get());
+    drop((held, pending));
+}
+
+/// A receiver that needs no picture, or never gets there, has no use for the click. Another one that comes
+/// back by itself must not take it: the user may have stopped the share in the desktop meanwhile.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_choice_does_not_wait_for_a_receiver_that_comes_back() {
+    for speaker in [true, false] {
+        let w = world();
+        w.connect("page", Some(portal(CHOSEN))).await;
+        (w.engine.last().events).send(stopped(ErrorCode::Internal, "The picture stopped."));
+        until("it is taken up again", || {
+            state(&w, "page") == Some(SessionState::Reconnecting)
+        })
+        .await;
+        let id = match speaker {
+            true => {
+                w.add("speaker", Airplay);
+                "speaker"
+            }
+            false => {
+                w.browser
+                    .connect_answers
+                    .fail(ErrorCode::Unreachable, "It is off.");
+                "other"
+            }
+        };
+        let done = w.run(connect(id, Some(portal(CHOSEN)))).await;
+        assert_eq!(done.ok, speaker);
+        settle().await;
+        assert!(!w.engine.waits.get(), "{speaker}");
     }
 }
 

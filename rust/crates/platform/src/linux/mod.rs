@@ -58,7 +58,7 @@ pub(crate) fn real_seams(app: &AppInfo) -> Seams {
             // Others may have a keyboard of their own for the remote, without Caps Lock.
             (is("GNOME") || is("KDE")).then(|| CapsLock {
                 lights: caps::LIGHTS.into(),
-                options: if is("KDE") {
+                kde: if is("KDE") {
                     keyboard_files()
                 } else {
                     Vec::new()

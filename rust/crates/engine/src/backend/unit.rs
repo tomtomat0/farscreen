@@ -1,5 +1,5 @@
 //! One video pipeline and the outputs it feeds. `Packets` outputs with equal settings share a
-//! unit; every WebRTC connection and every Mirror has one of its own (3.2, rule 1).
+//! unit while they are live; every WebRTC connection and every Mirror has one of its own (3.2, rule 1).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8,7 +8,7 @@ use farscreen_core::{EncodedPicture, H264Config, MediaPacket, MediaTime, VideoWr
 use farscreen_rtc::rtc::MediaSender;
 use farscreen_rtc::rtc::VideoFrame;
 use farscreen_rtc::rtc::h264::H264Framing;
-use farscreen_video::{Timestamp, VideoEvent};
+use farscreen_video::{PipelineSource, Timestamp, VideoEvent};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
@@ -33,11 +33,7 @@ pub(crate) type MirrorWriter = Arc<Mutex<Box<dyn VideoWriter>>>;
 pub(crate) struct Target {
     pub id: Id,
     pub out: TargetOut,
-    /// This consumer is paused. Alone or with every other member paused, video freezes the
-    /// picture and the repeats still go out; beside a live member it gets nothing.
-    pub paused: AtomicBool,
-    /// Drops pictures up to the next key frame: after a full queue, when joining late, and after
-    /// pictures were held back for a pause.
+    /// Drops pictures up to the next key frame: after a full queue, and when joining late.
     pub need_key: AtomicBool,
     /// Serializes the final Packets write with removal from a shared unit.
     attached: Mutex<bool>,
@@ -50,7 +46,6 @@ impl Target {
         Arc::new(Self {
             id,
             out,
-            paused: AtomicBool::new(false),
             need_key: AtomicBool::new(true),
             attached: Mutex::new(true),
             delivered: AtomicU64::new(0),
@@ -58,13 +53,7 @@ impl Target {
         })
     }
 
-    /// `frozen`: every member is paused, so what comes is the frozen picture for all.
-    fn deliver(&self, picture: &EncodedPicture, time: Timestamp, frozen: bool) {
-        if self.paused.load(Ordering::Relaxed) && !frozen {
-            // Live pictures of the others; a decoder needs a key frame after the gap.
-            self.need_key.store(true, Ordering::Relaxed);
-            return;
-        }
+    fn deliver(&self, picture: &EncodedPicture, time: Timestamp) {
         if self.need_key.load(Ordering::Relaxed) {
             if !picture.key {
                 return;
@@ -103,14 +92,6 @@ impl Target {
     }
 }
 
-/// Hands one picture to every target of a unit.
-pub(crate) fn deliver_all(list: &[Arc<Target>], picture: &EncodedPicture, time: Timestamp) {
-    let frozen = list.iter().all(|t| t.paused.load(Ordering::Relaxed));
-    for target in list {
-        target.deliver(picture, time, frozen);
-    }
-}
-
 /// The targets of a unit, published for the video thread: the lock is held only to clone.
 pub(crate) type Targets = Arc<Mutex<Arc<Vec<Arc<Target>>>>>;
 
@@ -125,12 +106,15 @@ fn remove_target(targets: &Targets, id: Id) {
 
 pub(crate) struct Unit {
     pub pipeline: farscreen_video::Pipeline,
+    /// What `pipeline` shows.
+    pub source: PipelineSource,
     pub targets: Targets,
     pub members: Vec<Id>,
     /// Set for units that `Packets` outputs share.
     pub share: Option<crate::backend::ShareKey>,
     pub size: Option<(u32, u32)>,
     pub delivered: bool,
+    /// Repeats the picture of the pause, for one member: whoever is live never shares it.
     pub paused: bool,
     /// What the desktop shares for it. None while it asks, and for every other source.
     #[cfg(target_os = "linux")]
@@ -151,22 +135,14 @@ impl Unit {
         remove_target(&self.targets, id);
     }
 
-    pub(crate) fn target(&self, id: Id) -> Option<Arc<Target>> {
-        self.targets.lock().iter().find(|t| t.id == id).cloned()
-    }
-
-    /// Freezes the picture when every consumer is paused, and only then.
-    pub(crate) fn follow_pauses(&mut self) {
-        let list = self.targets.lock().clone();
-        let all = !list.is_empty() && list.iter().all(|t| t.paused.load(Ordering::Relaxed));
-        if all != self.paused {
-            self.paused = all;
-            self.pipeline.set_paused(all);
-            // Members that were held back beside a live one get pictures again.
-            if list.iter().any(|t| t.need_key.load(Ordering::Relaxed)) {
-                self.pipeline.request_key_frame();
-            }
+    /// Another source for every member.
+    pub(crate) fn show(&mut self, source: PipelineSource) {
+        #[cfg(target_os = "linux")]
+        {
+            self.shared = None;
         }
+        self.source = source.clone();
+        self.pipeline.set_source(Some(source));
     }
 }
 
@@ -202,7 +178,9 @@ pub(crate) fn sink(
                 encoded: MediaTime(access.encoded.0),
             };
             let list = targets.lock().clone();
-            deliver_all(&list, &picture, access.time);
+            for target in list.iter() {
+                target.deliver(&picture, access.time);
+            }
             if first && picture.key {
                 first = false;
                 post.job(move |backend| backend.unit_delivered(unit));
@@ -258,7 +236,9 @@ mod tests {
     }
 
     fn send(list: &[Arc<Target>], key: bool) {
-        deliver_all(list, &picture(key), Timestamp::now());
+        for target in list {
+            target.deliver(&picture(key), Timestamp::now());
+        }
     }
 
     #[test]
@@ -279,47 +259,5 @@ mod tests {
         send(&list, true);
         send(&list, false);
         assert_eq!(arrived(&mut received), [true, false]);
-    }
-
-    /// A consumer alone in its unit: pausing freezes the picture and the stream goes on with the
-    /// repeats, as video's `set_paused` says and as the TypeScript's frozen snapshot did.
-    #[test]
-    fn a_paused_consumer_alone_gets_the_frozen_picture() {
-        let (a, mut from_a) = target(1);
-        let list = [a.clone()];
-        send(&list, true);
-        a.paused.store(true, Ordering::Relaxed);
-        send(&list, false);
-        send(&list, false);
-        a.paused.store(false, Ordering::Relaxed);
-        send(&list, false);
-        assert_eq!(arrived(&mut from_a), [true, false, false, false]);
-    }
-
-    /// Beside a live consumer a paused one gets nothing, and when its pictures flow again,
-    /// whether by resuming or because the unit froze for everybody, they begin with a key frame.
-    #[test]
-    fn a_paused_consumer_beside_a_live_one_comes_back_at_a_key_frame() {
-        let (a, mut from_a) = target(1);
-        let (b, mut from_b) = target(2);
-        let list = [a.clone(), b.clone()];
-        send(&list, true);
-        a.paused.store(true, Ordering::Relaxed);
-        send(&list, false);
-        a.paused.store(false, Ordering::Relaxed);
-        send(&list, false);
-        send(&list, true);
-        assert_eq!(arrived(&mut from_a), [true, true]);
-        assert_eq!(arrived(&mut from_b), [true, false, false, true]);
-
-        a.paused.store(true, Ordering::Relaxed);
-        send(&list, false);
-        // Now both are paused: video freezes and repeats for both.
-        b.paused.store(true, Ordering::Relaxed);
-        send(&list, false);
-        send(&list, true);
-        send(&list, false);
-        assert_eq!(arrived(&mut from_a), [true, false]);
-        assert_eq!(arrived(&mut from_b), [false, false, true, false]);
     }
 }

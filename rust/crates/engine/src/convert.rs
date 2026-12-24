@@ -79,6 +79,11 @@ const DECLINED: &str = "Sharing the screen was declined in your desktop's dialog
 const NEEDS_DIALOG: &str = "Your desktop would have to ask you again what to share. Choose a device \
                             to be asked.";
 
+/// Nothing else helps where only the desktop itself can start that part.
+#[cfg(target_os = "linux")]
+const ASLEEP: &str = "The part of your desktop that shares the screen (xdg-desktop-portal) does not work \
+                      right now. Log out and in again.";
+
 #[cfg(target_os = "linux")]
 const INTERRUPTED: &str = "The connection to the picture of your desktop was interrupted.";
 
@@ -121,16 +126,17 @@ pub(crate) fn share_ended(failure: Option<&VideoError>) -> FarscreenError {
             error @ (VideoError::Refused
             | VideoError::NeedsDialog
             | VideoError::Missing(_)
+            | VideoError::Asleep
             | VideoError::CaptureUnsupported),
         ) => return video_error(error.clone()),
         Some(error @ VideoError::Interrupted(_)) => {
             return internal(INTERRUPTED).with_source(error.clone());
         }
-        Some(error) => {
+        Some(error) if !matches!(error, VideoError::SourceGone) => {
             let text = "Your desktop did not share the screen. Try again.";
             return FarscreenError::new(ErrorCode::Unsupported, text).with_source(error.clone());
         }
-        None => "Your desktop stopped sharing, or the window that you shared was closed.",
+        _ => "Your desktop stopped sharing, or the window that you shared was closed.",
     };
     FarscreenError::new(ErrorCode::SourceGone, text)
 }
@@ -151,6 +157,8 @@ pub(crate) fn video_error(error: VideoError) -> FarscreenError {
         VideoError::Refused => (ErrorCode::SourceGone, DECLINED),
         #[cfg(target_os = "linux")]
         VideoError::NeedsDialog => (ErrorCode::SourceGone, NEEDS_DIALOG),
+        #[cfg(target_os = "linux")]
+        VideoError::Asleep => (ErrorCode::Unsupported, ASLEEP),
         #[cfg(target_os = "linux")]
         VideoError::Missing(what) => return missing(what).with_source(error),
         _ => (ErrorCode::Internal, "The capture failed."),
@@ -403,6 +411,16 @@ mod tests {
                 "ask you again",
             ),
             (None, ErrorCode::SourceGone, "stopped sharing"),
+            (
+                Some(VideoError::SourceGone),
+                ErrorCode::SourceGone,
+                "stopped sharing",
+            ),
+            (
+                Some(VideoError::Asleep),
+                ErrorCode::Unsupported,
+                "Log out and in again",
+            ),
             (
                 Some(VideoError::Interrupted("PipeWire has closed it".into())),
                 ErrorCode::Internal,

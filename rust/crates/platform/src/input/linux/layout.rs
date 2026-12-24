@@ -4,23 +4,33 @@
 use super::caps;
 use super::chars::char_key;
 use super::events::{Event, Keysym};
-use crate::linux::bus::{PORTAL, PORTAL_PATH};
+use crate::linux::bus::{Bus, PORTAL, PORTAL_PATH, has_owner};
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use zbus::zvariant::OwnedValue;
 use zbus::{Connection, Proxy};
 
+const SETTINGS: &str = "org.freedesktop.portal.Settings";
 const SOURCES: &str = "org.gnome.desktop.input-sources";
+/// GNOME writes down which layout is active only while this runs.
+const IBUS: &str = "org.freedesktop.IBus";
 /// So many characters are named, after that the user knows.
 const NAMED: usize = 12;
 /// Input waits at most this long for the layout.
-const LIMIT: Duration = Duration::from_secs(1);
+pub(super) const LIMIT: Duration = Duration::from_secs(1);
 /// After that, nobody asks for so long.
 const PAUSE: Duration = Duration::from_secs(30);
 /// GNOME holds nothing, Shift or AltGr for the first three levels of a key. For the others, such as
 /// Shift with AltGr, it presses the key alone, which types another character.
 const LEVELS: u32 = 3;
+
+/// The kind of a layout, `xkb` or an input method, and its name.
+type Source = (String, String);
+type Values = HashMap<String, OwnedValue>;
 
 /// As GNOME writes it: `de+nodeadkeys`, and options such as `eurosign:e`.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,14 +41,14 @@ struct Layout {
 
 /// The symbols that a layout has. False where GNOME presses the right key without all that must be held,
 /// which types another character.
-type Keys = HashMap<Keysym, bool>;
+pub(super) type Keys = HashMap<Keysym, bool>;
 
 /// What is known about the layout that the desktop uses now.
 #[derive(Default)]
 struct Active {
     /// One of these. `None` is an input method, whose layout only it knows.
     among: Vec<Option<Layout>>,
-    /// GNOME writes it down when the user switches, and has not done so since the list changed.
+    /// GNOME would write it down when the user switches, and has not done so since the list changed.
     unsettled: bool,
     /// The light of Caps Lock tells which layout is active, not what it is made for.
     light_is_layout: bool,
@@ -55,8 +65,103 @@ enum Outcome {
     Missing,
 }
 
+/// Watches the list of layouts. GNOME writes down which one was used last only when the user switches. One
+/// that was removed and added again since still comes first there then, while another one is active.
+pub(crate) struct Watch {
+    /// Layouts from that list that were removed since GNOME wrote it.
+    removed: Arc<Mutex<Vec<Source>>>,
+    /// Ends the watching when it is dropped.
+    _end: oneshot::Sender<()>,
+}
+
+impl Watch {
+    pub fn start(bus: Bus) -> Self {
+        let removed = Arc::<Mutex<Vec<Source>>>::default();
+        let (end, ended) = oneshot::channel();
+        let watch = {
+            let removed = removed.clone();
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let Ok(runtime) = runtime else { return };
+                runtime.block_on(async {
+                    tokio::select! {
+                        _ = ended => {}
+                        end = watch(&bus, &removed) => {
+                            tracing::debug!("no longer watching the keyboard layouts: {end:?}");
+                        }
+                    }
+                });
+            }
+        };
+        let name = "farscreen-layouts".into();
+        if let Err(e) = std::thread::Builder::new().name(name).spawn(watch) {
+            tracing::warn!("could not watch the keyboard layouts: {e}");
+        }
+        Self { removed, _end: end }
+    }
+
+    fn has_removed(&self, source: &Source) -> bool {
+        let removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
+        removed.contains(source)
+    }
+}
+
+async fn watch(bus: &Bus, removed: &Mutex<Vec<Source>>) -> zbus::Result<()> {
+    let bus = bus.connect().await?;
+    let settings = Proxy::new(&bus, PORTAL, PORTAL_PATH, SETTINGS).await?;
+    // Before the first look, so that nothing is missed.
+    let mut changes = settings
+        .receive_signal_with_args("SettingChanged", &[(0, SOURCES)])
+        .await?;
+    let now = read(&settings).await.unwrap_or_default();
+    let mut used = sources(now.get("mru-sources"));
+    let note = |used: &[Source], there: &[Source]| {
+        let mut removed = removed.lock().unwrap_or_else(PoisonError::into_inner);
+        for source in used {
+            if !there.contains(source) && !removed.contains(source) {
+                removed.push(source.clone());
+            }
+        }
+    };
+    note(&used, &sources(now.get("sources")));
+    while let Some(change) = changes.next().await {
+        let body = change.body();
+        let Ok((_, key, value)) = body.deserialize::<(String, String, OwnedValue)>() else {
+            continue;
+        };
+        match key.as_str() {
+            "sources" => note(&used, &sources(Some(&value))),
+            "mru-sources" => {
+                used = sources(Some(&value));
+                removed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clear();
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn read(settings: &Proxy<'_>) -> Option<Values> {
+    let all: zbus::Result<HashMap<String, Values>> =
+        settings.call("ReadAll", &(vec![SOURCES],)).await;
+    all.ok()?.remove(SOURCES)
+}
+
+fn sources(value: Option<&OwnedValue>) -> Vec<Source> {
+    let value = value.and_then(|value| value.try_clone().ok());
+    value
+        .and_then(|value| value.try_into().ok())
+        .unwrap_or_default()
+}
+
 pub(crate) struct Keyboard {
     bus: Connection,
+    watch: Arc<Watch>,
     active: Active,
     /// `None` for a layout that cannot be read.
     known: Vec<(Layout, Option<Keys>)>,
@@ -65,9 +170,10 @@ pub(crate) struct Keyboard {
 }
 
 impl Keyboard {
-    pub fn new(bus: Connection) -> Self {
+    pub fn new(bus: Connection, watch: Arc<Watch>) -> Self {
         Self {
             bus,
+            watch,
             active: Active::default(),
             known: Vec::new(),
             silent: None,
@@ -112,7 +218,7 @@ impl Keyboard {
             matches!(outcome, Outcome::Typed | Outcome::Perhaps)
         });
         let unsure = if self.active.unsettled {
-            "because Farscreen cannot see which keyboard layout is active (switching it once usually helps)"
+            "because Farscreen cannot see which keyboard layout is active (switching to another one and back usually helps)"
         } else {
             "because Farscreen cannot see which keyboard layout is active"
         };
@@ -186,45 +292,40 @@ impl Keyboard {
     }
 
     async fn active(&self) -> Option<Active> {
-        let (name, path) = (PORTAL, PORTAL_PATH);
-        let settings = "org.freedesktop.portal.Settings";
-        let settings = Proxy::new(&self.bus, name, path, settings).await.ok()?;
-        type All = HashMap<String, HashMap<String, OwnedValue>>;
-        let all: All = settings.call("ReadAll", &(vec![SOURCES],)).await.ok()?;
-        let all = all.get(SOURCES)?;
+        let settings = Proxy::new(&self.bus, PORTAL, PORTAL_PATH, SETTINGS).await;
+        let all = read(&settings.ok()?).await?;
         let value = |key: &str| all.get(key).and_then(|v| v.try_clone().ok());
-        let list = |key: &str| -> Vec<(String, String)> {
-            value(key)
-                .and_then(|v| v.try_into().ok())
-                .unwrap_or_default()
-        };
         let options = value("xkb-options").and_then(|v| v.try_into().ok());
         let options: Vec<String> = options.unwrap_or_default();
         let options = options.join(",");
-        let sources = list("sources");
+        let there = sources(all.get("sources"));
         let per_window = value("per-window").and_then(|v| bool::try_from(v).ok());
-        let (sources, unsettled) = if sources.len() < 2 {
-            (sources, false)
+        let (among, unsettled) = if there.len() < 2 {
+            (there, false)
         } else if per_window == Some(true) {
             // Each window has its own then, and nobody says which.
-            (sources, false)
+            (there, false)
+        } else if let Ok(false) = has_owner(&self.bus, IBUS).await {
+            // What GNOME wrote may be from another time, and switching does not help.
+            (there, false)
         } else {
             // The one that was used last comes first. GNOME writes this list only when the user
             // switches, so one that lacks a layout is from before a change of the layouts, and that
             // may have changed the active one as well. Those that were removed since stay in it.
-            let used = list("mru-sources");
-            let settled = sources.iter().all(|source| used.contains(source));
-            match used.into_iter().find(|source| sources.contains(source)) {
+            let used = sources(all.get("mru-sources"));
+            let settled = |s| used.contains(s) && !self.watch.has_removed(s);
+            let settled = there.iter().all(settled);
+            match used.into_iter().find(|source| there.contains(source)) {
                 Some(active) if settled => (vec![active], false),
-                _ => (sources, true),
+                _ => (there, true),
             }
         };
-        let layout = |(kind, name): (String, String)| {
+        let layout = |(kind, name): Source| {
             let options = options.clone();
             (kind == "xkb").then_some(Layout { name, options })
         };
         Some(Active {
-            among: sources.into_iter().map(layout).collect(),
+            among: among.into_iter().map(layout).collect(),
             unsettled,
             light_is_layout: caps::light_is_layout(&options),
         })
@@ -259,9 +360,29 @@ fn function(library: Pointer, name: &CStr) -> Option<Pointer> {
     (!found.is_null()).then_some(found)
 }
 
-/// The symbols of a layout. GNOME takes the first key that has one, even where a later one would do, and
-/// never looks at the last key.
+/// What a keymap is made of. Several layouts and their variants have commas between them.
+#[derive(Default)]
+pub(super) struct Names {
+    pub model: String,
+    pub layouts: String,
+    pub variants: String,
+    pub options: String,
+}
+
 fn keys(layout: &Layout) -> Option<Keys> {
+    let (name, variant) = layout.name.split_once('+').unwrap_or((&layout.name, ""));
+    let names = Names {
+        layouts: name.into(),
+        variants: variant.into(),
+        options: layout.options.clone(),
+        ..Names::default()
+    };
+    symbols(&names, 0)
+}
+
+/// The symbols of the layout with this number. GNOME takes the first key that has one, even where a later
+/// one would do, and never looks at the last key. KWin neither.
+pub(super) fn symbols(names: &Names, layout: u32) -> Option<Keys> {
     // SAFETY: a library without side effects, which is never closed.
     let library = unsafe { libc::dlopen(c"libxkbcommon.so.0".as_ptr(), libc::RTLD_NOW) };
     if library.is_null() {
@@ -289,15 +410,14 @@ fn keys(layout: &Layout) -> Option<Keys> {
             as unsafe extern "C" fn(Pointer, u32, u32, u32, *mut *const Keysym) -> c_int
     );
 
-    let (name, variant) = layout.name.split_once('+').unwrap_or((&layout.name, ""));
-    let name = CString::new(name).ok()?;
-    let variant = CString::new(variant).ok()?;
-    let options = CString::new(layout.options.as_str()).ok()?;
+    let text = |text: &str| CString::new(text).ok();
+    let (model, layouts) = (text(&names.model)?, text(&names.layouts)?);
+    let (variants, options) = (text(&names.variants)?, text(&names.options)?);
     let rules = Rules {
         rules: std::ptr::null(),
-        model: std::ptr::null(),
-        layout: name.as_ptr(),
-        variant: variant.as_ptr(),
+        model: model.as_ptr(),
+        layout: layouts.as_ptr(),
+        variant: variants.as_ptr(),
         options: options.as_ptr(),
     };
     let mut found = Keys::new();
@@ -311,9 +431,9 @@ fn keys(layout: &Layout) -> Option<Keys> {
         let keymap = new_keymap(context, &rules, 0);
         if !keymap.is_null() {
             for key in first(keymap)..last(keymap) {
-                for level in 0..levels(keymap, key, 0) {
+                for level in 0..levels(keymap, key, layout) {
                     let mut list = std::ptr::null();
-                    let count = symbols(keymap, key, 0, level, &mut list);
+                    let count = symbols(keymap, key, layout, level, &mut list);
                     if count > 0 && !list.is_null() {
                         for &symbol in std::slice::from_raw_parts(list, count as usize) {
                             found.entry(symbol).or_insert(level < LEVELS);

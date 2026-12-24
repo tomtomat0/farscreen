@@ -28,11 +28,21 @@ pub(crate) struct Grabs {
     /// The keys that they were when they were asked for.
     asked: RefCell<Vec<Held>>,
     held: RefCell<Vec<Held>>,
+    /// The ids of those that were refused the last time.
+    refused: RefCell<Vec<u16>>,
     /// Key and time of the last release, see `pressed`.
     released: Cell<(Keycode, u32)>,
 }
 
 type Plan = Vec<(u16, Result<Held, ShellError>)>;
+
+/// What the user does not know yet about the hotkeys.
+#[derive(Default)]
+pub(crate) struct GrabNews {
+    pub refused: Vec<(u16, ShellError)>,
+    /// They were refused the last time and work now.
+    pub works: Vec<(u16, Hotkey)>,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Held {
@@ -61,13 +71,12 @@ impl Held {
 }
 
 impl Grabs {
-    /// Returns the ones that were refused.
     pub fn replace(
         &self,
         x: &RustConnection,
         root: Window,
         hotkeys: Vec<(u16, Hotkey)>,
-    ) -> Vec<(u16, ShellError)> {
+    ) -> GrabNews {
         let plan = Self::plan(x, &hotkeys);
         self.wanted.replace(hotkeys);
         self.carry_out(x, root, plan)
@@ -76,11 +85,11 @@ impl Grabs {
     /// The keyboard layout changed, and with it perhaps the place of the keys. The X server also says
     /// so when somebody types on another keyboard than before; the hotkeys then stay as they are, as
     /// a press would be lost while they are given back and asked for again.
-    pub fn layout_changed(&self, x: &RustConnection, root: Window) -> Vec<(u16, ShellError)> {
+    pub fn layout_changed(&self, x: &RustConnection, root: Window) -> GrabNews {
         let plan = Self::plan(x, &self.wanted.borrow());
         let keys: Vec<_> = plan.iter().filter_map(|(_, p)| p.as_ref().ok()).collect();
         if keys.iter().copied().eq(self.asked.borrow().iter()) {
-            return Vec::new();
+            return GrabNews::default();
         }
         self.carry_out(x, root, plan)
     }
@@ -110,7 +119,7 @@ impl Grabs {
         hotkeys.iter().map(|(id, k)| (*id, place(*id, k))).collect()
     }
 
-    fn carry_out(&self, x: &RustConnection, root: Window, plan: Plan) -> Vec<(u16, ShellError)> {
+    fn carry_out(&self, x: &RustConnection, root: Window, plan: Plan) -> GrabNews {
         for held in self.held.take() {
             for state in held.states() {
                 let _ = x.ungrab_key(held.code, root, state);
@@ -129,7 +138,10 @@ impl Grabs {
             }
         }
         let _ = x.flush();
-        refused
+        let before = (self.refused).replace(refused.iter().map(|(id, _)| *id).collect());
+        let mut works = self.wanted.borrow().clone();
+        works.retain(|(id, _)| before.contains(id) && !self.refused.borrow().contains(id));
+        GrabNews { refused, works }
     }
 
     /// The app's id when the event is the press of a hotkey. A held key repeats itself as release
@@ -371,6 +383,8 @@ pub(crate) fn read_trigger(text: &str) -> Option<Hotkey> {
     let text = match text.find('<') {
         Some(at) => {
             let gtk = text[at..].split_whitespace().next()?;
+            // Some languages put quotation marks around it.
+            let gtk = gtk.trim_end_matches(|c: char| !c.is_ascii());
             gtk.replace("<Primary>", "<Control>")
                 .replace('<', "")
                 .replace('>', "+")
@@ -415,6 +429,70 @@ pub(crate) fn read_trigger(text: &str) -> Option<Hotkey> {
     };
     let name = name.or_else(by_xkb).unwrap_or(key);
     parse(&format!("{held}{name}"))
+}
+
+/// The keys as the number that Qt has for them, or `None` for some that the settings do not take.
+pub(crate) fn read_qt(number: u32) -> Option<Hotkey> {
+    const KEYPAD: u32 = 0x2000_0000;
+    let modifiers = [
+        (0x0200_0000, SHIFT),
+        (0x0400_0000, CONTROL),
+        (0x0800_0000, ALT),
+        (0x1000_0000, SUPER),
+    ];
+    let held = modifiers.iter().filter(|(bit, _)| number & bit != 0);
+    let modifiers = held.fold(0, |all, (_, modifier)| all | modifier);
+    let key = number & 0x01ff_ffff;
+    let name = match (key, number & KEYPAD != 0) {
+        (0x30..=0x39, true) => {
+            return Some(Hotkey {
+                modifiers,
+                key: NUMPAD0 + key - 0x30,
+            });
+        }
+        (0x2a, true) => "nummult",
+        (0x2b, true) => "numadd",
+        (0x2d, true) => "numsub",
+        (0x2e, true) => "numdec",
+        (0x2f, true) => "numdiv",
+        (0x30..=0x39 | 0x41..=0x5a, _) => return Some(Hotkey { modifiers, key }),
+        (0x0100_0030..=0x0100_0047, _) => {
+            let key = F1 + key - 0x0100_0030;
+            return Some(Hotkey { modifiers, key });
+        }
+        (0x20, _) => "space",
+        (0x2b, _) => "plus",
+        (0x0100_0000, _) => "escape",
+        (0x0100_0001 | 0x0100_0002, _) => "tab",
+        (0x0100_0003, _) => "backspace",
+        (0x0100_0004 | 0x0100_0005, _) => "enter",
+        (0x0100_0006, _) => "insert",
+        (0x0100_0007, _) => "delete",
+        (0x0100_0009, _) => "printscreen",
+        (0x0100_0010, _) => "home",
+        (0x0100_0011, _) => "end",
+        (0x0100_0012, _) => "left",
+        (0x0100_0013, _) => "up",
+        (0x0100_0014, _) => "right",
+        (0x0100_0015, _) => "down",
+        (0x0100_0016, _) => "pageup",
+        (0x0100_0017, _) => "pagedown",
+        (0x0100_0070, _) => "volumedown",
+        (0x0100_0071, _) => "volumemute",
+        (0x0100_0072, _) => "volumeup",
+        (0x0100_0080 | 0x0100_0086, _) => "mediaplaypause",
+        (0x0100_0081, _) => "mediastop",
+        (0x0100_0082, _) => "mediaprevioustrack",
+        (0x0100_0083, _) => "medianexttrack",
+        _ => return None,
+    };
+    let key = named_key(name)?;
+    Some(Hotkey { modifiers, key })
+}
+
+/// Shift with a key that is another character then, which depends on the keyboard layout. Letters are none.
+pub(crate) fn is_shifted_character(hotkey: &Hotkey) -> bool {
+    hotkey.modifiers & SHIFT != 0 && matches!(hotkey.key, 0x30..=0x39 | 0xbb)
 }
 
 #[cfg(test)]
@@ -469,6 +547,10 @@ mod tests {
                 "Press <Control><Alt>Page_Up",
                 Some("CommandOrControl+Alt+PageUp"),
             ),
+            (
+                "Натиснете „<Control><Alt>g“",
+                Some("CommandOrControl+Alt+G"),
+            ),
             ("Press AudioPlay", Some("MediaPlayPause")),
             ("Press F9", Some("F9")),
             ("Ctrl+Shift+F", Some("CommandOrControl+Shift+F")),
@@ -481,6 +563,25 @@ mod tests {
             let read = read_trigger(shown);
             assert_eq!(read.map(|k| accelerator(&k)).as_deref(), keys, "{shown}");
         }
+    }
+
+    #[test]
+    fn the_numbers_of_qt_are_read() {
+        for (number, keys) in [
+            (0x0c00_004f, "CommandOrControl+Alt+O"),
+            (0x1200_0035, "Shift+Super+5"),
+            (0x0100_0038, "F9"),
+            (0x0400_002b, "CommandOrControl+Plus"),
+            (0x2400_002b, "CommandOrControl+numadd"),
+            (0x2800_0037, "Alt+num7"),
+            (0x0500_0017, "CommandOrControl+PageDown"),
+            (0x0100_0083, "MediaNextTrack"),
+        ] {
+            let read = read_qt(number).map(|key| accelerator(&key));
+            assert_eq!(read.as_deref(), Some(keys));
+            assert_eq!(read_trigger(keys), read_qt(number), "{keys}");
+        }
+        assert_eq!(read_qt(0x0400_0040), None); // Ctrl+@
     }
 
     #[test]

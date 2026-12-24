@@ -20,13 +20,15 @@ use crate::encoder::{Profile, RateControl};
 use crate::error::{Result, VideoError};
 use crate::faults::{Faults, Spot};
 use crate::feed::FrameFeed;
+use crate::geometry::Size;
 use crate::h264::{StreamConfig, annex_b_to_avcc};
+use crate::ladder::Ladder;
 use crate::media::Runtime;
 use crate::outlet::Outlet;
 use crate::pacing::Pacing;
 use crate::signal::{PreciseTimer, Signal};
 use crate::warm::Warm;
-use crate::worker::{Command, Worker};
+use crate::worker::{Command, Taken, Worker};
 
 /// How long stopping may take. Opening an encoder, which cannot be interrupted, takes up to two
 /// seconds on a busy computer.
@@ -187,6 +189,16 @@ pub(crate) struct Counters {
     pub capture_failure: Mutex<Option<VideoError>>,
     /// See [`Pipeline::is_asking`].
     pub asking: AtomicBool,
+    /// See [`Pipeline::shape`].
+    pub shape: Mutex<Option<Shape>>,
+}
+
+/// The size of the pictures of a pipeline and how it came about: the shape that the source had, and a
+/// reduction for a low bitrate.
+#[derive(Debug, Clone)]
+pub struct Shape {
+    pub(crate) full: Size,
+    pub(crate) ladder: Ladder,
 }
 
 pub(crate) type Sink = Arc<Outlet<VideoEvent>>;
@@ -290,7 +302,56 @@ impl VideoEngine {
         spec: PipelineSpec,
         sink: impl FnMut(VideoEvent) + Send + 'static,
     ) -> Result<Pipeline> {
+        self.launch(spec, sink, false, None, None)
+    }
+
+    /// The same, and paused before anything is sent: black in the shape of the source, until
+    /// [`Pipeline::set_paused`].
+    pub fn start_paused(
+        &self,
+        spec: PipelineSpec,
+        sink: impl FnMut(VideoEvent) + Send + 'static,
+    ) -> Result<Pipeline> {
+        self.launch(spec, sink, true, None, None)
+    }
+
+    /// The same, but it shows what a running pipeline captures of that source at this moment. Black
+    /// where none does. With the `shape` of that pipeline its stream goes on in the same size, although the
+    /// source may have another one by now.
+    pub fn start_frozen(
+        &self,
+        spec: PipelineSpec,
+        shape: Option<Shape>,
+        sink: impl FnMut(VideoEvent) + Send + 'static,
+    ) -> Result<Pipeline> {
+        let target = spec.source.as_ref().and_then(PipelineSource::target);
+        let now = target.and_then(|target| self.newest(target));
+        self.launch(spec, sink, true, now, shape)
+    }
+
+    /// The newest picture that a capture of exactly this has.
+    fn newest(&self, target: CaptureTarget) -> Option<Taken> {
+        let pool = self.shared.pool.lock();
+        let cells = pool.captures.iter().filter(|((_, of), _)| *of == target);
+        // One that is just being opened has no picture yet.
+        let open = cells.filter_map(|(_, cell)| cell.try_lock()?.upgrade());
+        open.filter_map(|capture| Some((capture.latest()?, Arc::clone(capture.device()))))
+            .max_by_key(|(picture, _)| picture.arrived)
+    }
+
+    fn launch(
+        &self,
+        spec: PipelineSpec,
+        sink: impl FnMut(VideoEvent) + Send + 'static,
+        paused: bool,
+        begin_with: Option<Taken>,
+        shape: Option<Shape>,
+    ) -> Result<Pipeline> {
         let (commands, inbox) = crossbeam_channel::unbounded();
+        if paused {
+            // There before the thread takes its first look.
+            let _ = commands.send(Command::Paused(true));
+        }
         let signal = Arc::new(Signal::new()?);
         let counters = Arc::new(Counters::default());
         let sink = Arc::new(Outlet::new(Box::new(sink)));
@@ -303,7 +364,8 @@ impl VideoEngine {
             PreciseTimer::new()?,
             Arc::clone(&sink),
             Arc::clone(&counters),
-        );
+        )
+        .showing(begin_with, shape);
         let thread = std::thread::Builder::new()
             .name("farscreen-video".into())
             .spawn(move || {
@@ -471,6 +533,11 @@ impl Pipeline {
     /// The desktop asks the user what to show, which can take a minute. Always false on Windows.
     pub fn is_asking(&self) -> bool {
         self.counters.asking.load(Ordering::Relaxed)
+    }
+
+    /// For [`VideoEngine::start_frozen`]. None before the first picture of the source.
+    pub fn shape(&self) -> Option<Shape> {
+        self.counters.shape.lock().clone()
     }
 
     pub fn stats(&self) -> Stats {

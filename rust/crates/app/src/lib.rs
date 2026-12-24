@@ -173,22 +173,26 @@ pub fn run() -> i32 {
         return 0;
     }
 
-    let code = run_threads(profile, lock, starts);
+    let log = Rc::new(log);
+    let code = run_threads(profile, lock, starts, log.clone());
     drop(log);
     code
 }
 
 /// Starts the core thread, then the shell on this one, and waits for both to end.
-fn run_threads(profile: Profile, lock: LockFile, starts: Starts) -> i32 {
+#[cfg_attr(windows, allow(unused_variables))]
+fn run_threads(profile: Profile, lock: LockFile, starts: Starts, log: Rc<Option<Log>>) -> i32 {
     let (to_core, inbox) = mpsc::channel(INBOX);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let shell_cell = Arc::new(OnceLock::new());
     let watchdog = WatchdogSlot::default();
+    let (running, core_ended) = std::sync::mpsc::channel();
     let core = {
         let (profile, to_core) = (profile.clone(), to_core.clone());
         let ends = CoreEnds {
             shell: shell_cell.clone(),
             watchdog: watchdog.clone(),
+            _running: running,
         };
         std::thread::Builder::new()
             .name("farscreen-core".into())
@@ -231,6 +235,19 @@ fn run_threads(profile: Profile, lock: LockFile, starts: Starts) -> i32 {
             shell: shell_cell.clone(),
             #[cfg(target_os = "linux")]
             asleep: std::cell::Cell::new(false),
+            // What follows below, for when the shell does not return.
+            #[cfg(target_os = "linux")]
+            finish: {
+                let (to_core, watchdog) = (to_core.clone(), watchdog.clone());
+                Box::new(move || {
+                    quit_core(&to_core, &watchdog);
+                    let _ = core_ended.recv();
+                    if let Some(log) = &*log {
+                        log.flush();
+                    }
+                    system::end_process(0);
+                })
+            },
         };
         match Shell::new(options, desktop) {
             Ok(shell) => {
@@ -252,10 +269,7 @@ fn run_threads(profile: Profile, lock: LockFile, starts: Starts) -> i32 {
                 code = 1;
             }
         }
-        watchdog.arm(WATCHDOG, expired);
-        #[cfg(target_os = "linux")]
-        linux::finish_despite_signals();
-        let _ = to_core.blocking_send(ToCore::Quit);
+        quit_core(&to_core, &watchdog);
     }
     let joined = core.join();
     watchdog.disarm();
@@ -264,6 +278,14 @@ fn run_threads(profile: Profile, lock: LockFile, starts: Starts) -> i32 {
         code = 1;
     }
     code
+}
+
+/// The shell is gone, and the services follow it.
+fn quit_core(to_core: &mpsc::Sender<ToCore>, watchdog: &WatchdogSlot) {
+    watchdog.arm(WATCHDOG, expired);
+    #[cfg(target_os = "linux")]
+    linux::finish_despite_signals();
+    let _ = to_core.blocking_send(ToCore::Quit);
 }
 
 /// The watchdog of the shutdown (2.7), one for main and core: main holds it until the core thread
@@ -310,6 +332,8 @@ fn start_watchdog(after: Duration, expired: impl FnOnce() + Send + 'static) -> O
 struct CoreEnds {
     shell: Arc<OnceLock<ShellHandle>>,
     watchdog: WatchdogSlot,
+    /// Nothing is sent: it goes away with the core thread.
+    _running: std::sync::mpsc::Sender<()>,
 }
 
 impl Drop for CoreEnds {

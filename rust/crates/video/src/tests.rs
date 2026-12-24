@@ -18,7 +18,7 @@ use crate::{
 };
 
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 #[cfg(windows)]
 mod windows;
 
@@ -447,6 +447,57 @@ fn a_paused_stream_never_shows_the_live_screen() {
     assert!(largest(frozen).unwrap() > 2 * black);
     assert_eq!(ids(frozen), 1);
     pipeline.stop();
+}
+
+/// It takes over from a paused one, whose picture is gone. Its size is right from the start: another one
+/// makes some receivers load the stream again.
+#[test]
+#[ignore = "opens a window"]
+fn a_pipeline_that_starts_paused_is_black_in_the_shape_of_its_source() {
+    let engine = VideoEngine::new();
+    let window = NoiseWindow::open();
+    let log = Log::default();
+    let sink = Arc::clone(&log);
+    let pipeline = engine
+        .start_paused(spec(Some(window.target())), move |event| {
+            sink.lock().push((Instant::now(), event));
+        })
+        .unwrap();
+    pause(2500);
+    let largest = |from: usize| {
+        let frames = frames(&log);
+        frames[from..].iter().map(|f| f.annex_b().len()).max()
+    };
+    let black = largest(0).unwrap();
+    assert!(black < 8000, "{black} bytes");
+    pipeline.set_paused(false);
+    let live = frames(&log).len();
+    pause(1500);
+    assert!(largest(live).unwrap() > 2 * black);
+    assert_eq!(started(&log).len(), 1);
+    pipeline.stop();
+}
+
+/// Whoever pauses beside others goes on with a picture that was made smaller for the bitrate, as the full
+/// size would be a new format for the receiver.
+#[test]
+#[ignore = "opens a window"]
+fn a_frozen_pipeline_goes_on_in_the_size_of_the_one_before() {
+    let engine = VideoEngine::new();
+    let window = NoiseWindow::open();
+    let mut poor = spec(Some(window.target()));
+    poor.video.bitrate_kbps = 40;
+    let (live, _) = start(&engine, poor.clone());
+    let full = live.stats().width;
+    // The last step, after which nothing changes any more.
+    assert!(within(20_000, || live.stats().width * 2 < full));
+    let size = live.stats();
+    let frozen = engine.start_frozen(poor, live.shape(), |_| ()).unwrap();
+    assert!(within(5000, || frozen.stats().frames > 0));
+    assert_eq!(
+        (frozen.stats().width, frozen.stats().height),
+        (size.width, size.height)
+    );
 }
 
 /// Intel's encoder accepts a new format after its bitrate was changed, and then fails at the first

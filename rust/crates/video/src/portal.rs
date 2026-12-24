@@ -72,13 +72,19 @@ pub fn set_token_file(path: impl Into<PathBuf>) {
 /// Every other start, as after [`VideoError::Interrupted`], only goes on with what was shared before: it
 /// ends with
 /// [`VideoError::NeedsDialog`] where the desktop would have to ask, and with
-/// [`VideoError::SourceGone`] where the user has stopped sharing in the desktop meanwhile.
+/// [`VideoError::SourceGone`] where the user has stopped sharing in the desktop meanwhile. Only the last
+/// call counts, for one start.
 pub fn may_ask(choice: Choice) {
     crate::capture::portal::may_ask(choice);
 }
 
-/// Makes the next start of [`Choice::New`] open the dialog, also within the seconds that a session
-/// is kept for a pipeline that starts over, and also while another pipeline shows what was chosen
+/// The user has chosen something else, or given up what [`may_ask`] was called for.
+pub fn nothing_chosen() {
+    crate::capture::portal::nothing_chosen();
+}
+
+/// After [`may_ask`], makes the next start of [`Choice::New`] open the dialog also within the seconds that
+/// a session is kept for a pipeline that starts over, and also while another pipeline shows what was chosen
 /// before. For when somebody wants to choose something else. What a pipeline shows is left alone;
 /// [`Pipeline::set_source`](crate::Pipeline::set_source) with the same source makes it ask too.
 pub fn ask_again() {

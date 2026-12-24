@@ -78,8 +78,14 @@ pub enum ShellEvent {
     /// yet. That starts when the user chooses it.
     HotkeyWaits(u16),
     /// A Wayland desktop has taken the hotkey with these keys, written as in the settings. The user may
-    /// have picked others there than those that were asked for.
+    /// have picked others there than those that were asked for. On X11 only after a `HotkeyRefused`, when the
+    /// hotkey works after all.
     HotkeyWorks { id: u16, keys: String },
+    /// After a `HotkeyRefused` on Wayland: the hotkey goes on working with these keys from before.
+    HotkeyKept { id: u16, keys: String },
+    /// The hotkey does not work with its keys on Wayland, which the user was told before, perhaps in an
+    /// earlier run.
+    HotkeyOff(u16),
     /// Something did not work; the shell goes on.
     Problem(ShellError),
 }
@@ -108,6 +114,11 @@ pub trait ShellHandler: 'static {
     /// behind [`Shell::run`] may never run. In the second it does. On Linux it runs as long as the
     /// session waits for this process. Called at most once.
     fn end_session(&self);
+
+    /// Linux only, and only after [`end_session`](Self::end_session): the display is gone, and GTK ends the
+    /// process as soon as this returns, so nothing behind [`Shell::run`] would run any more. May block, and
+    /// need not return.
+    fn cut_off(&self) {}
 }
 
 pub struct ShellOptions {

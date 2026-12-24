@@ -23,7 +23,7 @@ use crate::{
     desktop::{self, Desktop, Event, Look, Note},
     display::{self, Link, Source},
     error::{Result, ShellError},
-    hotkey::{Grabs, Hotkey},
+    hotkey::{GrabNews, Grabs, Hotkey, accelerator},
     icon::{Picture, tray_image},
     instance::{Listening, listener},
     menu::{Action, tray_menu},
@@ -286,13 +286,21 @@ impl Inner {
         self.end_session();
     }
 
+    /// The display is gone, and GTK ends the process as soon as this returns.
+    pub fn cut_off(&self) {
+        tracing::warn!("the display is gone, and GTK ends");
+        self.end_session();
+        self.handler.cut_off();
+    }
+
     fn x_event(&self, event: &XEvent) {
         let Link::X11 { x, root } = &self.system.link else {
             return;
         };
         match event {
             XEvent::MappingNotify(e) if e.request != Mapping::POINTER => {
-                for (id, error) in self.system.grabs.layout_changed(x, *root) {
+                let news = self.system.grabs.layout_changed(x, *root);
+                for (id, error) in self.grabbed(news) {
                     self.handler.event(ShellEvent::HotkeyRefused { id, error });
                 }
             }
@@ -302,6 +310,15 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// Tells what works again, and returns the ones that were refused.
+    fn grabbed(&self, news: GrabNews) -> Vec<(u16, ShellError)> {
+        for (id, key) in news.works {
+            let keys = accelerator(&key);
+            self.handler.event(ShellEvent::HotkeyWorks { id, keys });
+        }
+        news.refused
     }
 
     fn asked_by_copy(self: &Rc<Self>) {
@@ -374,6 +391,10 @@ impl Inner {
             Event::HotkeyWorks { id, keys } => {
                 self.handler.event(ShellEvent::HotkeyWorks { id, keys });
             }
+            Event::HotkeyKept { id, keys } => {
+                self.handler.event(ShellEvent::HotkeyKept { id, keys });
+            }
+            Event::HotkeyOff(id) => self.handler.event(ShellEvent::HotkeyOff(id)),
         }
     }
 
@@ -473,10 +494,10 @@ impl Inner {
     ) -> Vec<(u16, ShellError)> {
         match &self.system.link {
             Link::X11 { x, root } => {
-                let refused = self.system.grabs.replace(x, *root, hotkeys);
+                let news = self.system.grabs.replace(x, *root, hotkeys);
                 // Events that came with the answers would not wake the main loop up.
                 self.read_display();
-                refused
+                self.grabbed(news)
             }
             Link::Wayland(_) => {
                 if let Some(desktop) = &*self.system.desktop.borrow() {

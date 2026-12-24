@@ -6,6 +6,7 @@ use std::{
     collections::HashMap,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use ashpd::desktop::{
@@ -16,7 +17,7 @@ use ashpd::desktop::{
     },
 };
 use futures_util::{Stream, StreamExt};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use zbus::{
     Address, Connection, MatchRule, Message, MessageStream, Proxy,
     fdo::DBusProxy,
@@ -26,10 +27,10 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
-use super::{AT_ONCE, Entry};
+use super::{AT_ONCE, Entry, Memory, plasma};
 use crate::{
     desktop::{APP_ID, LIMIT, START_LIMIT},
-    hotkey::portal_trigger,
+    hotkey::{portal_trigger, read_trigger},
 };
 
 pub(super) const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -39,6 +40,10 @@ pub(super) const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
 pub(super) const BACK_ENDS: &str = "org.freedesktop.impl.portal.desktop";
 pub(super) const BACK_SHORTCUTS: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
 pub(super) const BACK_SESSION: &str = "org.freedesktop.impl.portal.Session";
+
+/// Between two looks at what GNOME remembers, and how many. It may answer before it has written them.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
+const LOOKS: u32 = 10;
 
 /// The session bus.
 #[derive(Clone)]
@@ -277,6 +282,18 @@ impl Running {
     }
 }
 
+/// Whether the keys are in this sentence, and not only as a part of others: `F1` is not in `F12`.
+pub(super) fn has_keys(shown: &str, keys: &str) -> bool {
+    !keys.is_empty()
+        && shown.match_indices(keys).any(|(at, _)| {
+            let before = shown[..at].chars().next_back();
+            let after = shown[at + keys.len()..].chars().next();
+            // No word of a language has these signs, but letters can follow without a space.
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || "_>".contains(c))
+                && !after.is_some_and(|c| c.is_ascii_digit() || c == '_')
+        })
+}
+
 type Shown = Vec<(String, HashMap<String, OwnedValue>)>;
 
 /// What the front end tells.
@@ -293,6 +310,7 @@ pub(super) struct Front {
     portal: GlobalShortcuts,
     link: Link,
     running: Arc<Running>,
+    gnome: Memory,
     /// Its name on the bus.
     pub owner: Option<String>,
     /// It took the name of the program.
@@ -327,7 +345,11 @@ fn failed(e: ashpd::Error) -> Refusal {
 impl Front {
     /// Over a connection of its own: the front end takes the name of the program only with the first
     /// call, and forgets it when it ends.
-    pub async fn connect(link: &Link, watch: &Watch) -> ashpd::Result<(Self, Signals)> {
+    pub async fn connect(
+        link: &Link,
+        watch: &Watch,
+        gnome: &Memory,
+    ) -> ashpd::Result<(Self, Signals)> {
         let bus = zbus::connection::Builder::address(link.address.clone())?;
         let bus = bus.build().await?;
         // Portals show and remember this name. It fails with older portals and without an installed
@@ -370,6 +392,7 @@ impl Front {
             portal,
             link: link.clone(),
             running: watch.running.clone(),
+            gnome: gnome.clone(),
             owner: owner.ok().map(|name| name.to_string()),
             named,
             open: Mutex::default(),
@@ -449,7 +472,8 @@ impl Front {
         match timeout(START_LIMIT, list).await {
             Ok(Ok(list)) => {
                 let keys = |s: &Shortcut| (s.id().to_owned(), s.trigger_description().to_owned());
-                Some(list.shortcuts().iter().map(keys).collect())
+                let known = list.shortcuts().iter().map(keys).collect();
+                Some(self.readable(known).await)
             }
             Ok(Err(e)) => {
                 tracing::debug!(%e, "the desktop does not tell which shortcuts it knows");
@@ -457,6 +481,46 @@ impl Front {
             }
             Err(_) => None,
         }
+    }
+
+    /// Plasma names the keys in the language of the desktop, and GNOME puts them into a sentence, which
+    /// can go on after them. Those that cannot be read are looked up where the desktop has them.
+    pub async fn readable(&self, mut shown: Known) -> Known {
+        // It has them under the name of the program.
+        if !self.named {
+            return shown;
+        }
+        for (name, keys) in &mut shown {
+            if keys.is_empty() || read_trigger(keys).is_some() {
+                continue;
+            }
+            let read = match self.kind() {
+                Kind::Plasma => (timeout(LIMIT, plasma::keys(&self.link.bus, name)).await)
+                    .ok()
+                    .flatten(),
+                Kind::Gnome => self.in_gnome(name, keys).await,
+                Kind::Other => None,
+            };
+            if let Some(read) = read {
+                *keys = read;
+            }
+        }
+        shown
+    }
+
+    /// The keys in this sentence, as GNOME remembers them. It may still have the ones from before.
+    async fn in_gnome(&self, name: &str, shown: &str) -> Option<String> {
+        for look in 0..LOOKS {
+            if look > 0 {
+                sleep(LOOK_AGAIN).await;
+            }
+            let known = (self.gnome)()?;
+            let known = known.into_iter().find(|(known, _)| known == name);
+            if let Some((_, keys)) = known.filter(|(_, keys)| has_keys(shown, keys)) {
+                return Some(keys);
+            }
+        }
+        None
     }
 
     /// Gives the shortcuts to the session, and waits for the user where the desktop asks, which
@@ -484,9 +548,12 @@ impl Front {
         })?;
         // GNOME leaves out one that has no keys. Plasma 5.27 leaves out all of them, for every program.
         let nothing = (self.kind() == Kind::Gnome).then(String::new);
+        let taken = taken.shortcuts().iter();
+        let taken = taken.map(|s| (s.id().to_owned(), s.trigger_description().to_owned()));
+        let taken = self.readable(taken.collect()).await;
         let shown = |e: &Entry| {
-            let taken = taken.shortcuts().iter().find(|s| s.id() == e.name);
-            let shown = taken.map(|s| s.trigger_description().to_owned());
+            let taken = taken.iter().find(|(name, _)| *name == e.name);
+            let shown = taken.map(|(_, shown)| shown.clone());
             shown.or_else(|| nothing.clone())
         };
         Ok(Answer {

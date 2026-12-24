@@ -198,7 +198,7 @@ fn every_picture() -> &'static str {
 }
 
 /// Decodes with ffmpeg. One picture after the other, as three planes without gaps.
-fn decode(units: &[AccessUnit]) -> Vec<Vec<u8>> {
+pub(crate) fn decode(units: &[AccessUnit]) -> Vec<Vec<u8>> {
     let mut ffmpeg = Command::new("ffmpeg")
         .args([
             "-v",

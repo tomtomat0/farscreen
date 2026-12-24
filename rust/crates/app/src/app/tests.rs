@@ -328,6 +328,92 @@ async fn what_was_said_about_a_shortcut_goes_when_it_works() {
     assert_eq!(w.app.base.store.settings().panel_shortcut, keys);
 }
 
+/// The settings go back to the keys that work, and the reason names those that were refused.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn a_refused_change_brings_the_old_shortcut_back() {
+    let w = world();
+    let (old, new) = ("CommandOrControl+Alt+J", "CommandOrControl+Alt+Y");
+    let idle = || w.app.base.state.snapshot().idle_shortcuts.clone();
+    let panel = [SettingsKey::PanelShortcut];
+    let choose = |keys: &str| {
+        let patch = SettingsPatch(serde_json::json!({ "panelShortcut": keys }));
+        w.app.base.store.update_settings(patch).unwrap();
+        w.app.chosen_shortcuts(&panel)
+    };
+    w.app.event(AppEvent::HotkeyWaits(PANEL_HOTKEY));
+    assert_eq!(idle().as_deref(), Some(&panel[..]));
+    assert_eq!(choose(old), [PANEL_HOTKEY]);
+    assert_eq!(idle(), None, "nobody knows yet");
+    w.app.event(AppEvent::HotkeyOff(PANEL_HOTKEY));
+    assert_eq!(idle().as_deref(), Some(&panel[..]));
+    w.app.event(AppEvent::HotkeyWorks {
+        id: PANEL_HOTKEY,
+        keys: old.into(),
+    });
+    assert_eq!(idle(), None);
+
+    assert_eq!(choose(new), [PANEL_HOTKEY]);
+    w.app.event(AppEvent::HotkeyRefused {
+        id: PANEL_HOTKEY,
+        reason: Some("it was not allowed.".into()),
+    });
+    w.app.event(AppEvent::HotkeyKept {
+        id: PANEL_HOTKEY,
+        keys: old.into(),
+    });
+    assert_eq!(w.app.base.store.settings().panel_shortcut, old);
+    // The settings have followed, which is no choice and leaves the reason.
+    assert!(w.app.chosen_shortcuts(&panel).is_empty());
+    assert_eq!(
+        newest_notice(&w),
+        "Ctrl+Alt+Y cannot open Farscreen: it was not allowed."
+    );
+    assert_eq!(idle(), None);
+
+    // Its keys from before did not work either. They can be chosen all the same.
+    w.app.event(AppEvent::HotkeyOff(PANEL_HOTKEY));
+    assert!(w.app.chosen_shortcuts(&panel).is_empty(), "only followed");
+    let patch = SettingsPatch(serde_json::json!({ "panelShortcut": old }));
+    assert_eq!(w.app.repeated_shortcuts(&patch), [PANEL_HOTKEY]);
+    // One that works after all takes the reason away, too.
+    w.app.event(AppEvent::HotkeyWorks {
+        id: PANEL_HOTKEY,
+        keys: old.into(),
+    });
+    assert_eq!(idle(), None);
+    assert!(w.app.base.notices.list().is_empty());
+}
+
+/// Hyprland never says that a shortcut has keys there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "local")]
+async fn a_press_proves_that_a_shortcut_works() {
+    let w = world();
+    let idle = || w.app.base.state.snapshot().idle_shortcuts.clone();
+    let refused = |id| AppEvent::HotkeyRefused {
+        id,
+        reason: Some("the desktop shows no keys for it.".into()),
+    };
+    w.app.event(refused(PANEL_HOTKEY));
+    w.app.event(refused(STOP_HOTKEY));
+    w.app.event(AppEvent::Hotkey(PANEL_HOTKEY));
+    assert_eq!(idle(), Some(vec![SettingsKey::StopShortcut]));
+    assert_eq!(w.app.base.notices.list().len(), 1);
+    w.app.event(AppEvent::Hotkey(STOP_HOTKEY));
+    assert_eq!(idle(), None);
+    assert!(w.app.base.notices.list().is_empty());
+
+    // The keys from before say nothing about those that were refused.
+    w.app.event(refused(PANEL_HOTKEY));
+    w.app.event(AppEvent::HotkeyKept {
+        id: PANEL_HOTKEY,
+        keys: "CommandOrControl+Alt+J".into(),
+    });
+    w.app.event(AppEvent::Hotkey(PANEL_HOTKEY));
+    assert_eq!(w.app.base.notices.list().len(), 1);
+}
+
 /// Choosing the same shortcut again is how somebody asks a Wayland desktop for it.
 #[tokio::test(flavor = "local")]
 async fn a_shortcut_that_is_chosen_again_is_noticed() {

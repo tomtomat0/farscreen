@@ -38,7 +38,7 @@ pub(crate) struct Load {
     pub bytes: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Ladder {
     step: usize,
     /// Start of the measuring window and the bytes counted by then.

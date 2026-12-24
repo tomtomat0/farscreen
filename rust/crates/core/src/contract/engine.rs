@@ -210,6 +210,8 @@ pub struct PipelineSpec {
     pub video: Option<VideoParams>,
     pub audio: Option<AudioParams>,
     pub output: PipelineOutput,
+    /// Starts as after `set_paused`: black and silent, never with what is on the screen now.
+    pub paused: bool,
 }
 
 /// `None` leaves that part as it is.
@@ -357,6 +359,8 @@ pub trait EngineClient {
     /// with what is shared already or fails with `SourceGone`. "Something new" opens the dialog
     /// again in any case: at its next start, and at once in pipelines that show it.
     fn source_chosen(&self, _source: &SourceSpec) {}
+    /// Nothing starts any more for what the user picked last, so that does not count for a later start.
+    fn nothing_chosen(&self) {}
     /// Keeps previews of these sources up to date. Replaces the list given before.
     fn set_preview_sources(&self, sources: &[String], every: Duration, max_width: u32);
     /// The JPEG and its version.

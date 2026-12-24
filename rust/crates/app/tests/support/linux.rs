@@ -2,6 +2,8 @@
 //! a bus where the test plays logind. Nothing of the desktop of whoever runs the tests is touched.
 
 use std::io::{BufRead, BufReader, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -156,6 +158,103 @@ impl Desktop {
             let sent = x.xtest_fake_input(kind, key, 0, root, 0, 0, 0).unwrap();
             sent.check().unwrap();
         }
+    }
+}
+
+/// A Wayland compositor that shows nothing, with the folder of the user session.
+pub struct Compositor {
+    server: Option<Helper>,
+    socket: String,
+    folder: TempFolder,
+}
+
+impl Compositor {
+    /// `None` where sway is not installed or does not run; then nothing is tested.
+    pub fn start() -> Option<Self> {
+        let folder = TempFolder::new();
+        let config = folder.path().join("config");
+        std::fs::write(&config, "xwayland disable\n").unwrap();
+        let mut command = Command::new("sway");
+        command
+            .arg("--config")
+            .arg(config)
+            .env("WLR_BACKENDS", "headless")
+            .env("WLR_RENDERER", "pixman")
+            .env("WLR_LIBINPUT_NO_DEVICES", "1")
+            .env("XDG_RUNTIME_DIR", folder.path())
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let Ok(mut server) = Helper::start(&mut command) else {
+            eprintln!("not tested: there is no sway");
+            return None;
+        };
+        let socket = || {
+            let names = std::fs::read_dir(folder.path()).unwrap().flatten();
+            let mut names = names.map(|entry| entry.file_name().into_string().unwrap());
+            names.find(|name| name.starts_with("wayland-") && !name.ends_with(".lock"))
+        };
+        let end = Instant::now() + Duration::from_secs(10);
+        while socket().is_none() {
+            if Instant::now() > end || server.0.try_wait().unwrap().is_some() {
+                eprintln!("not tested: sway does not run here");
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(Self {
+            socket: socket()?,
+            server: Some(server),
+            folder,
+        })
+    }
+
+    /// See [`Desktop::environment`].
+    pub fn environment(&self, command: &mut Command) {
+        let nowhere = "unix:path=/nonexistent";
+        command
+            .env("WAYLAND_DISPLAY", &self.socket)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_RUNTIME_DIR", self.folder.path())
+            .env("DBUS_SESSION_BUS_ADDRESS", nowhere)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", nowhere)
+            .env("PULSE_SERVER", "unix:/nonexistent")
+            .env_remove("DISPLAY");
+    }
+
+    /// It crashes.
+    pub fn end(&mut self) {
+        self.server = None;
+    }
+
+    /// The connections of a process to it, the oldest one first. They can be ended one by one, which is
+    /// what the order in which the kernel closes them at a crash looks like from there.
+    pub fn connections(&self, pid: u32) -> Vec<UnixStream> {
+        let all = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap();
+        let mut numbers: Vec<i32> = all
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .collect();
+        numbers.sort_unstable();
+        // SAFETY: plain calls. What they return belongs to nobody else yet.
+        let process = unsafe {
+            let process = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+            assert!(process >= 0, "{}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(process as i32)
+        };
+        let wanted = self.folder.path().join(&self.socket);
+        let copy = |number: &i32| {
+            // SAFETY: as above.
+            let copy = unsafe {
+                let copy = libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), *number, 0);
+                (copy >= 0).then(|| OwnedFd::from_raw_fd(copy as i32))?
+            };
+            let stream = UnixStream::from(copy);
+            let peer = stream.peer_addr().ok()?;
+            (peer.as_pathname() == Some(&wanted)).then_some(stream)
+        };
+        numbers.iter().filter_map(copy).collect()
     }
 }
 

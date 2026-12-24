@@ -61,6 +61,17 @@ impl Other {
             .grab_key(false, self.root, any, code, asynchronous, asynchronous);
         asked.unwrap().check().is_ok()
     }
+
+    fn give_back(&self, code: u8) {
+        let asked = self.x.ungrab_key(code, self.root, ModMask::from(0u16));
+        asked.unwrap().check().unwrap();
+    }
+
+    /// Another keyboard layout has something else on this key.
+    fn remap(&self, code: u8, keysym: u32) {
+        let asked = self.x.change_keyboard_mapping(1, code, 1, &[keysym]);
+        asked.unwrap().check().unwrap();
+    }
 }
 
 #[test]
@@ -107,6 +118,20 @@ fn hotkeys_are_replaced_refused_and_told() {
     assert_eq!(running.settle(), ["refused 1"]);
     other.press(&all);
     assert_eq!(running.next(), "Hotkey(2)");
+
+    // That it works after all is told once, also when only the other one was chosen.
+    other.give_back(F10);
+    running.shell.set_hotkeys(vec![(1, b), (2, a)]);
+    assert_eq!(running.settle(), ["1 works with F10"]);
+    running.shell.set_hotkeys(vec![(1, b), (2, a)]);
+    assert!(running.settle().is_empty());
+    let (f10, f24) = (0xffc7, 0xffd5);
+    other.remap(F10, f24);
+    assert_eq!(running.settle(), ["refused 1"]);
+    other.remap(F10, f10);
+    assert_eq!(running.settle(), ["1 works with F10"]);
+    other.press(&[F10]);
+    assert_eq!(running.next(), "Hotkey(1)");
     running.shell.quit();
     running.ended();
     assert!(other.grab(K));

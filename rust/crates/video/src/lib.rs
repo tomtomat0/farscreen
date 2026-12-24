@@ -80,7 +80,7 @@ pub use pacing::Pacing;
 #[cfg(windows)]
 pub use pipeline::GraphicsDevice;
 pub use pipeline::{
-    AccessUnit, EncoderChoice, Pipeline, PipelineSource, PipelineSpec, Stats, VideoEngine,
+    AccessUnit, EncoderChoice, Pipeline, PipelineSource, PipelineSpec, Shape, Stats, VideoEngine,
     VideoEvent, VideoParams,
 };
 pub use sources::Snapshot;

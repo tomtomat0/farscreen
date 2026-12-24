@@ -26,6 +26,11 @@ pub enum VideoError {
     #[cfg(target_os = "linux")]
     #[error("{0} has to be installed")]
     Missing(&'static str),
+    /// The portal is there, but offers nothing, also after it was asked to start its part for this desktop.
+    /// GNOME's portal stays like that after that part has crashed.
+    #[cfg(target_os = "linux")]
+    #[error("the desktop's part of the portal does not work")]
+    Asleep,
     /// Somebody said no in the desktop's own dialog.
     #[cfg(target_os = "linux")]
     #[error("sharing the screen was not allowed")]

@@ -68,6 +68,7 @@ impl ShellHandler for App {
             ShellEvent::Problem(e) if e.to_string().contains("assets/tray") => return,
             ShellEvent::Problem(e) => format!("problem {e}"),
             ShellEvent::HotkeyRefused { id, .. } => format!("refused {id}"),
+            ShellEvent::HotkeyWorks { id, keys } => format!("{id} works with {keys}"),
             ShellEvent::Painted { window, .. } => format!("painted {window:?}"),
             ShellEvent::BrowserGone { .. } => "gone".into(),
             _ => format!("{event:?}"),

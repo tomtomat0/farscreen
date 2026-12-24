@@ -4,10 +4,11 @@
 //! allowed it before. A refusal, or the user ending it, ends remote input until it is switched off and
 //! on again, so that nobody at a phone can make the desktop ask again and again.
 
-use super::caps::{self, CapsLock};
+use super::caps::CapsLock;
 use super::chars::char_key;
 use super::events::{Event, events};
-use super::layout::{Keyboard, said};
+use super::kwin::Kwin;
+use super::layout::{Keyboard, Watch};
 use crate::input::map::Step;
 use crate::input::worker::{Reports, Sink};
 use crate::linux::bus::{Bus, PORTAL, portal_version, watch_owner};
@@ -128,8 +129,8 @@ struct Settings {
     system: Bus,
     /// Keeps the permission. Only the user may read the file.
     token: Option<PathBuf>,
-    /// The desktop is GNOME, which does not say when it cannot type a character as it is.
-    gnome: bool,
+    /// On GNOME, which does not say when it cannot type a character as it is.
+    layouts: Option<Arc<Watch>>,
     /// Where to see whether Caps Lock is on. Only for desktops that apply it to what they type here.
     caps_lock: Option<CapsLock>,
     timing: PortalTiming,
@@ -148,12 +149,13 @@ impl PortalSink {
         caps_lock: Option<CapsLock>,
         timing: PortalTiming,
     ) -> Self {
+        let layouts = gnome.then(|| Arc::new(Watch::start(session.clone())));
         Self {
             settings: Settings {
                 session,
                 system,
                 token,
-                gnome,
+                layouts,
                 caps_lock,
                 timing,
             },
@@ -446,16 +448,15 @@ async fn serve(
             },
         };
         let caps_lock = settings.caps_lock.as_ref().filter(|_| is_text(&events));
-        let caps_lock = caps_lock.is_some_and(CapsLock::is_on);
+        let caps_lock = caps_lock.filter(|caps_lock| caps_lock.is_on());
         if let Some(keyboard) = &mut link.keyboard {
-            for text in keyboard.take_out(&mut events, caps_lock).await {
+            for text in keyboard.take_out(&mut events, caps_lock.is_some()).await {
                 report(reports, text.into());
             }
-        } else if caps_lock {
-            let lost = caps::turn(&mut events);
-            if !lost.is_empty() {
-                report(reports, said(caps::NOT_TYPED, &lost).into());
-            }
+        } else if let Some(caps_lock) = caps_lock
+            && let Some(text) = link.kwin.turn(&mut events, &caps_lock.kde).await
+        {
+            report(reports, text.into());
         }
         for event in events {
             if let Err(e) = link.send(event, settings.timing.event).await {
@@ -504,6 +505,7 @@ struct Link {
     /// The desktop gave a token.
     restorable: bool,
     keyboard: Option<Keyboard>,
+    kwin: Kwin,
 }
 
 impl Link {
@@ -562,7 +564,8 @@ impl Link {
         Ok(Self {
             devices: answer.devices(),
             restorable: answer.restore_token().is_some(),
-            keyboard: settings.gnome.then(|| Keyboard::new(bus)),
+            keyboard: (settings.layouts.clone()).map(|watch| Keyboard::new(bus.clone(), watch)),
+            kwin: Kwin::new(bus),
             portal,
             session,
             closed,

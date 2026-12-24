@@ -27,6 +27,7 @@ async fn pcm_with_an_unusable_sound_output_does_not_report_running() {
     });
     let result = engine
         .start(PipelineSpec {
+            paused: false,
             input: EngineInput::File(FileInput {
                 path,
                 ffmpeg: None,
@@ -474,6 +475,7 @@ async fn actions_sent_after_a_switch_reach_the_new_file() {
     });
     let heard = Arc::new(Mutex::new(Heard::default()));
     let spec = PipelineSpec {
+        paused: false,
         input: file(&a),
         video: None,
         audio: None,

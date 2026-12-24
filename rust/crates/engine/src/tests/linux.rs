@@ -38,8 +38,8 @@ pub(super) mod window {
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{
-        AtomEnum, ChangeGCAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask,
-        MapState, PropMode, Rectangle, WindowClass,
+        AtomEnum, ChangeGCAux, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+        CreateWindowAux, EventMask, MapState, PropMode, Rectangle, WindowClass,
     };
     use x11rb::rust_connection::RustConnection;
     use x11rb::wrapper::ConnectionExt as _;
@@ -129,6 +129,16 @@ pub(super) mod window {
             self.conn.get_input_focus().unwrap().reply().unwrap();
         }
 
+        /// What is new shows the colour with which the window was opened.
+        pub fn resize(&mut self, width: u16, height: u16) {
+            self.size = (width, height);
+            let size = ConfigureWindowAux::new()
+                .width(u32::from(width))
+                .height(u32::from(height));
+            self.conn.configure_window(self.id, &size).unwrap();
+            self.conn.get_input_focus().unwrap().reply().unwrap();
+        }
+
         /// How often the window was asked to draw itself since the last call.
         pub fn repaints(&self) -> usize {
             self.conn.get_input_focus().unwrap().reply().unwrap();
@@ -205,7 +215,7 @@ fn every_picture() -> &'static str {
 }
 
 /// The lightness of every picture of a stream.
-fn lightness(h264: Vec<u8>) -> Vec<u8> {
+pub(super) fn lightness(h264: Vec<u8>) -> Vec<u8> {
     let every = every_picture();
     let arguments = format!(
         "-f h264 -i pipe:0 -vf scale=1:1:flags=area -pix_fmt gray {every} passthrough -f rawvideo pipe:1"
@@ -371,7 +381,9 @@ fn sound_params() -> Option<AudioParams> {
 }
 
 /// Pictures as one stream, and sound as a file with ADTS headers.
-fn collect(from: &mut mpsc::Receiver<MediaPacket>) -> (Vec<u8>, Vec<u8>, Vec<EncodedPicture>) {
+pub(super) fn collect(
+    from: &mut mpsc::Receiver<MediaPacket>,
+) -> (Vec<u8>, Vec<u8>, Vec<EncodedPicture>) {
     let (mut video, mut sound, mut pictures) = (Vec::new(), Vec::new(), Vec::new());
     while let Ok(packet) = from.try_recv() {
         match packet {
@@ -451,6 +463,7 @@ async fn a_mirror_shows_the_window_and_plays_the_tone() {
     let engine = engine();
     let (shown, heard, alone) = (Shown::default(), Heard::default(), Heard::default());
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::Desktop {
             source_id: moving.window.source(),
             audio: true,
@@ -470,6 +483,7 @@ async fn a_mirror_shows_the_window_and_plays_the_tone() {
     assert!(events.iter().any(with_sound));
     // A speaker beside it hears the same.
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::Audio,
         video: None,
         audio: None,
@@ -705,16 +719,17 @@ fn file(path: PathBuf, has_video: bool) -> EngineInput {
 #[ignore = "needs ffmpeg and an H.264 encoder"]
 async fn a_film_plays_with_ffmpeg() {
     let folder = TempFolder::new();
-    // Every second of the film is lighter than the one before.
+    // Every second of the film is lighter than the one before. Its last picture is dark again.
     let path = film(
         &folder,
         "film.mkv",
-        "-f lavfi -i color=black:s=320x180:r=25:d=6,format=gray,geq=lum=floor(T)*40+20 \
+        "-f lavfi -i color=black:s=320x180:r=25:d=6,format=gray,geq=lum=if(eq(N\\,149)\\,100\\,floor(T)*40+20) \
          -f lavfi -i sine=f=1000:r=48000:d=6 -af volume=6 -c:v mpeg4 -q:v 2 -c:a flac",
     );
     let engine = engine();
     let (to, mut from) = mpsc::channel(4096);
     let spec = PipelineSpec {
+        paused: false,
         input: file(path, true),
         video: Some(video()),
         audio: sound_params(),
@@ -726,15 +741,26 @@ async fn a_film_plays_with_ffmpeg() {
     let (mut opened, took) = start(&engine, spec).await;
     println!("started in {took:?}");
     play_through(&mut opened).await;
-    let (h264, adts, _) = collect(&mut from);
-    let light = lightness(h264);
-    let mut steps = light.clone();
-    steps.dedup_by(|a, b| a.abs_diff(*b) <= 8);
-    println!("lightness: {steps:?}");
-    // The first two seconds, then from the fourth on, then the beginning again.
-    assert_eq!(steps.len(), 5, "{steps:?}");
+    // The player tells that it plays while its picture is still being encoded. It stops here, so that the
+    // picture stays until it has arrived.
+    opened.handle.player(PlayerAction::Pause);
+    let limit = Instant::now() + Duration::from_secs(5);
+    let (mut h264, adts, _) = collect(&mut from);
+    let steps = loop {
+        let mut steps = lightness(h264.clone());
+        steps.dedup_by(|a, b| a.abs_diff(*b) <= 8);
+        println!("lightness: {steps:?}");
+        if steps.len() >= 6 || Instant::now() > limit {
+            break steps;
+        }
+        sleep(20).await;
+        h264.extend(collect(&mut from).0);
+    };
+    // The first two seconds, then from the fourth on with the last picture, then the beginning again.
+    assert_eq!(steps.len(), 6, "{steps:?}");
     assert!(steps[0] < steps[1] && steps[1] + 60 < steps[2] && steps[2] < steps[3]);
-    assert!(steps[4].abs_diff(steps[0]) <= 8);
+    assert!(steps[1] < steps[4] && steps[4] < steps[2]);
+    assert!(steps[5].abs_diff(steps[0]) <= 8);
     assert!(adts.len() > 10_000);
     drop(opened);
     engine.stop_all().await;
@@ -751,6 +777,7 @@ async fn a_song_plays_with_ffmpeg() {
         let engine = engine();
         let heard = Heard::default();
         let spec = PipelineSpec {
+            paused: false,
             input: file(path, false),
             video: None,
             audio: None,
@@ -782,6 +809,7 @@ async fn a_broken_file_is_an_error() {
     std::fs::write(&path, vec![7u8; 100_000]).unwrap();
     let engine = engine();
     let spec = PipelineSpec {
+        paused: false,
         input: file(path, false),
         video: None,
         audio: None,
@@ -802,6 +830,7 @@ async fn a_broken_file_is_an_error() {
     // One with a picture does not even open.
     let (to, _from) = mpsc::channel(4);
     let spec = PipelineSpec {
+        paused: false,
         input: file(folder.path().join("broken.mkv"), true),
         video: Some(video()),
         audio: None,

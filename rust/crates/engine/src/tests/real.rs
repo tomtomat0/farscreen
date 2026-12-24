@@ -65,6 +65,7 @@ pub(super) fn video() -> VideoParams {
 pub(super) fn packets(source: &str) -> (PipelineSpec, mpsc::Receiver<MediaPacket>) {
     let (to, from) = mpsc::channel(256);
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::Desktop {
             source_id: source.into(),
             audio: false,
@@ -138,6 +139,7 @@ async fn file_video_packets_start_with_annex_b_and_parameter_sets() {
     let engine = engine();
     let (to, mut received) = mpsc::channel(64);
     let spec = PipelineSpec {
+        paused: false,
         input: video_fixture(),
         video: Some(video()),
         audio: None,
@@ -185,6 +187,7 @@ async fn file_video_packets_start_with_annex_b_and_parameter_sets() {
 async fn file_video_rtc_offers_h264_and_only_a_loopback_candidate() {
     let engine = engine();
     let spec = PipelineSpec {
+        paused: false,
         input: video_fixture(),
         video: Some(video()),
         audio: None,
@@ -227,8 +230,8 @@ async fn file_video_rtc_offers_h264_and_only_a_loopback_candidate() {
     handle.stop().await;
 }
 
-/// Two equal `Packets` share one encoder; pausing one leaves the other running, and the one that
-/// comes back begins with a key frame.
+/// Two equal `Packets` share one encoder. Pausing one leaves the other running, and gives the paused
+/// one an encoder of its own that begins with a key frame.
 #[tokio::test(flavor = "local")]
 #[ignore = "needs a screen and an encoder"]
 async fn equal_packets_share_an_encoder() {
@@ -255,28 +258,56 @@ async fn equal_packets_share_an_encoder() {
     assert!(ka >= 1 && kb >= 1);
 
     first.handle.set_paused(true);
-    sleep(300).await;
-    count(&mut a);
-    sleep(1000).await;
+    let units = engine.client.inspect(|backend| backend.units()).await;
+    let units: Vec<_> = (units.unwrap().iter())
+        .map(|unit| (unit.1.len(), unit.3))
+        .collect();
+    assert_eq!(units, [(1, false), (1, true)], "members, paused");
+    while a.try_recv().is_ok() {}
+    sleep(2000).await;
+    let alone = a.try_recv().unwrap();
+    assert!(matches!(
+        alone,
+        MediaPacket::Picture(EncodedPicture { key: true, .. })
+    ));
     let (pa, _) = count(&mut a);
     let (pb, _) = count(&mut b);
-    println!("while A is paused, 1 s: A {pa}, B {pb}");
-    assert_eq!(pa, 0);
-    assert!(pb >= 5);
+    println!("while A is paused, 2 s: A {pa}, B {pb}");
+    assert!(pa >= 5 && pb >= 10);
 
     first.handle.set_paused(false);
     sleep(1000).await;
-    let first_back = a.try_recv().unwrap();
-    assert!(matches!(
-        first_back,
-        MediaPacket::Picture(EncodedPicture { key: true, .. })
-    ));
+    assert!(count(&mut a).0 >= 5);
 
     let began = Instant::now();
     drop(first);
     drop(second);
     println!("dropping both on the core thread: {:?}", began.elapsed());
     assert!(began.elapsed() < Duration::from_millis(5));
+    engine.stop_all().await;
+}
+
+/// Beside a live one it would get no picture, and whoever starts it waits for the first.
+#[tokio::test(flavor = "local")]
+#[ignore = "needs a screen and an encoder"]
+async fn what_starts_paused_has_an_encoder_of_its_own() {
+    let engine = engine();
+    let source = primary();
+    let (spec, mut live) = packets(&source);
+    let (_first, _) = start(&engine, spec).await;
+    let (spec, mut black) = packets(&source);
+    let spec = PipelineSpec {
+        paused: true,
+        ..spec
+    };
+    let second = tokio::time::timeout(Duration::from_secs(10), engine.start(spec)).await;
+    let second = second.unwrap().unwrap();
+    let units = engine.client.inspect(|backend| backend.units()).await;
+    let paused: Vec<_> = units.unwrap().iter().map(|unit| unit.3).collect();
+    assert_eq!(paused, [false, true]);
+    second.handle.set_paused(false);
+    sleep(1000).await;
+    assert!(count(&mut live).0 > 0 && count(&mut black).0 > 0);
     engine.stop_all().await;
 }
 
@@ -288,6 +319,7 @@ async fn two_webrtc_outputs_have_two_encoders_and_pause_alone() {
     let engine = engine();
     let source = primary();
     let spec = || PipelineSpec {
+        paused: false,
         input: EngineInput::Desktop {
             source_id: source.clone(),
             audio: false,
@@ -398,6 +430,7 @@ async fn pcm_and_mirror_deliver() {
     let engine = engine();
     let sound = Arc::new(Counts::default());
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::Audio,
         video: None,
         audio: None,
@@ -408,6 +441,7 @@ async fn pcm_and_mirror_deliver() {
 
     let mirror = Arc::new(Counts::default());
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::Desktop {
             source_id: primary(),
             audio: true,
@@ -459,6 +493,7 @@ async fn a_file_plays_into_packets() {
     let engine = engine();
     let (to, mut from) = mpsc::channel(256);
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::File(FileInput {
             path,
             ffmpeg: None,
@@ -525,6 +560,7 @@ async fn every_output_runs_a_minute() {
     let (spec, mut packets_from) = packets(&source);
     let (packets_out, _) = start(&engine, spec).await;
     let rtc = PipelineSpec {
+        paused: false,
         input: EngineInput::Desktop {
             source_id: source.clone(),
             audio: true,
@@ -539,6 +575,7 @@ async fn every_output_runs_a_minute() {
     let (rtc_out, _) = start(&engine, rtc).await;
     let sound = Arc::new(Counts::default());
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::Audio,
         video: None,
         audio: None,
@@ -547,6 +584,7 @@ async fn every_output_runs_a_minute() {
     let (pcm_out, _) = start(&engine, spec).await;
     let mirror = Arc::new(Counts::default());
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::Desktop {
             source_id: source,
             audio: false,
@@ -738,6 +776,7 @@ async fn a_new_input_flushes_once_and_counts_on() {
     let engine = engine();
     let sound = Arc::new(Counts::default());
     let spec = PipelineSpec {
+        paused: false,
         input: EngineInput::Audio,
         video: None,
         audio: None,
@@ -820,6 +859,7 @@ async fn a_mirror_keeps_its_writer_through_pause_and_a_new_input() {
         audio: false,
     };
     let spec = PipelineSpec {
+        paused: false,
         input: desktop(),
         video: Some(video()),
         audio: None,

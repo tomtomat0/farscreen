@@ -42,8 +42,8 @@ pub enum CaptureTarget {
     /// What somebody picks in the desktop's own dialog, where Wayland shows the windows. Two
     /// pipelines with the same choice show the same thing.
     Portal(Choice),
-    /// What the desktop shares already, see [`Share::target`]. The name of a choice does not tell two
-    /// shares apart when the user has chosen something new in between.
+    /// What the desktop shares already, and nothing once that has ended, see [`Share`]. The name of a
+    /// choice does not tell two shares apart when the user has chosen something new in between.
     Shared(ShareId),
 }
 

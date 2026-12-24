@@ -126,8 +126,14 @@ impl EngineClient for Engine {
     }
 
     #[cfg(target_os = "linux")]
+    fn nothing_chosen(&self) {
+        farscreen_video::portal::nothing_chosen();
+    }
+
+    #[cfg(target_os = "linux")]
     fn source_chosen(&self, source: &SourceSpec) {
         let Some(portal) = source.portal() else {
+            farscreen_video::portal::nothing_chosen();
             return;
         };
         farscreen_video::portal::may_ask(match portal {

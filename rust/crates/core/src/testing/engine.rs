@@ -37,6 +37,8 @@ pub struct FakeEngine {
     pub preview_sources: RefCell<Vec<String>>,
     /// What the user picked.
     pub chosen: RefCell<Vec<SourceSpec>>,
+    /// Something may still start for that.
+    pub waits: Cell<bool>,
     asked: Cell<bool>,
     refusing: Cell<bool>,
     jpegs: RefCell<BTreeMap<String, (Bytes, u64)>>,
@@ -55,6 +57,7 @@ impl FakeEngine {
             }),
             preview_sources: RefCell::default(),
             chosen: RefCell::default(),
+            waits: Cell::new(false),
             asked: Cell::new(false),
             refusing: Cell::new(false),
             jpegs: RefCell::default(),
@@ -117,6 +120,7 @@ impl EngineClient for FakeEngine {
                 video: Cell::new(spec.video),
                 audio: Cell::new(spec.audio),
                 output: RefCell::new(spec.output),
+                started_paused: spec.paused,
                 calls: RefCell::default(),
                 stopped: Cell::new(false),
                 asks: Cell::new(false),
@@ -131,6 +135,10 @@ impl EngineClient for FakeEngine {
     }
     fn source_chosen(&self, source: &SourceSpec) {
         self.chosen.borrow_mut().push(source.clone());
+        self.waits.set(true);
+    }
+    fn nothing_chosen(&self) {
+        self.waits.set(false);
     }
 
     fn set_preview_sources(&self, sources: &[String], _every: Duration, _max_width: u32) {
@@ -164,6 +172,7 @@ pub struct FakePipeline {
     pub audio: Cell<Option<AudioParams>>,
     /// The test writes media through it.
     pub output: RefCell<PipelineOutput>,
+    pub started_paused: bool,
     pub calls: RefCell<Vec<PipelineCall>>,
     pub stopped: Cell<bool>,
     /// The desktop's dialog stays open after a change of the input, and the test sends the answer.

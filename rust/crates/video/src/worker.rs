@@ -23,7 +23,7 @@ use crate::ladder::{Ladder, Load};
 use crate::media::{DeviceManager, Runtime, device_manager};
 use crate::pacing::{Moment, Pacer, Pacing};
 use crate::pipeline::{
-    AccessUnit, Counters, EncoderChoice, PipelineSource, PipelineSpec, Sink, VideoEngine,
+    AccessUnit, Counters, EncoderChoice, PipelineSource, PipelineSpec, Shape, Sink, VideoEngine,
     VideoEvent, VideoParams,
 };
 use crate::recovery::{Plan, Recovery, Situation};
@@ -34,6 +34,10 @@ use crate::warm::Kit;
 const BLANK: Size = Size::new(1280, 720);
 /// How long to wait for a new source's first picture before showing black.
 const FIRST_PICTURE: Duration = Duration::from_millis(1500);
+/// The same after somebody has agreed to show something else: from then on the picture before goes by the
+/// wrong name. Desktops usually need a fraction of this.
+#[cfg(target_os = "linux")]
+const CHOSEN_PICTURE: Duration = Duration::from_millis(500);
 /// How long a source must keep its new size before the stream follows it. Recorders and TVs
 /// restart their decoder for that, so they wait longer.
 const SETTLE_CONSTANT: Duration = Duration::from_millis(1500);
@@ -93,6 +97,9 @@ struct Keepsake {
     time: Timestamp,
 }
 
+/// The picture of a running capture, and the device it is on.
+pub(crate) type Taken = (Arc<Picture>, Arc<Device>);
+
 pub(crate) struct Worker {
     engine: VideoEngine,
     spec: PipelineSpec,
@@ -124,6 +131,8 @@ pub(crate) struct Worker {
     suspended: bool,
     /// Kept until a picture has been sent from it, which covers a failure while reopening.
     keepsake: Option<Keepsake>,
+    /// What a pipeline that starts paused shows, if not black.
+    begin_with: Option<Taken>,
     /// A paused picture of a feed. Not tied to any graphics device, so it is not in the route.
     frozen_fed: Option<Arc<Fed>>,
     /// The last picture of a feed that was sent, and one that could not be read.
@@ -148,6 +157,9 @@ pub(crate) struct Worker {
     /// The desktop shares the source of now, and that has been reported.
     #[cfg(target_os = "linux")]
     source_shared: bool,
+    /// A picture that is paused comes from the source before, and goes once the desktop shares this one.
+    #[cfg(target_os = "linux")]
+    outdated: bool,
     /// The user has ended the source or did not allow it, and is not asked again.
     dismissed: bool,
     blocked_since: Option<Timestamp>,
@@ -190,6 +202,7 @@ impl Worker {
             held: false,
             suspended: false,
             keepsake: None,
+            begin_with: None,
             frozen_fed: None,
             fed_sent: None,
             unusable: None,
@@ -206,11 +219,24 @@ impl Worker {
             source_closed: false,
             #[cfg(target_os = "linux")]
             source_shared: false,
+            #[cfg(target_os = "linux")]
+            outdated: false,
             dismissed: false,
             blocked_since: None,
             starved_since: None,
             rate_checked: now,
         }
+    }
+
+    /// For a start that is paused.
+    pub fn showing(mut self, begin_with: Option<Taken>, shape: Option<Shape>) -> Self {
+        self.begin_with = begin_with;
+        if let Some(Shape { full, ladder }) = shape {
+            self.locked = Some(full);
+            self.ladder = ladder;
+            self.ladder.restart();
+        }
+        self
     }
 
     pub fn run(mut self) {
@@ -299,11 +325,22 @@ impl Worker {
     fn handle(&mut self, command: Command, route: &mut Option<Route>) {
         match command {
             Command::Source(source) => {
+                #[cfg(target_os = "linux")]
+                let before = self.target();
                 self.spec.source = source;
                 self.drift = None;
                 self.dismissed = false;
                 if let Some(route) = route {
                     self.attach_source(route);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    // Not when it comes back to what it showed.
+                    let asks = |route: &Route| {
+                        (route.capture.as_ref()).is_some_and(|s| s.capture.is_asking())
+                    };
+                    self.outdated = matches!(self.target(), Some(CaptureTarget::Portal(_)))
+                        && (self.target() != before || route.as_ref().is_some_and(asks));
                 }
             }
             Command::Video(video) => self.configure(video, route.as_mut()),
@@ -387,6 +424,10 @@ impl Worker {
     /// Keeps a copy of the current picture while paused; holding the original would leave the
     /// capture, which others may share, with one buffer less. A fed picture is kept as it is.
     fn freeze(&mut self, route: Option<&mut Route>) {
+        #[cfg(target_os = "linux")]
+        {
+            self.outdated = false;
+        }
         self.frozen_fed = None;
         let mut captured = false;
         if let Some(route) = route {
@@ -552,6 +593,8 @@ impl Worker {
         let picture = self.picture(route, now)?;
         if let Some(picture) = &picture {
             let full = self.layout(picture, now);
+            let ladder = self.ladder.clone();
+            *self.counters.shape.lock() = self.locked.map(|full| Shape { full, ladder });
             self.open_encoder(route, self.ladder.size(full))?;
         }
         let step = match &route.capture {
@@ -644,6 +687,20 @@ impl Worker {
     /// The picture to show now; None while a new source has not delivered its first one, and
     /// when the newest fed picture cannot be read.
     fn picture(&mut self, route: &mut Route, now: Timestamp) -> Result<Option<Arc<Picture>>> {
+        let patience = FIRST_PICTURE;
+        // At a start there is no other picture that could stay.
+        #[cfg(target_os = "linux")]
+        let patience = match self.target().and_then(CaptureTarget::choice) {
+            Some(_) if route.still.is_some() => CHOSEN_PICTURE,
+            _ => patience,
+        };
+        #[cfg(target_os = "linux")]
+        if self.outdated && self.source_shared && now.since(self.source_since) >= patience {
+            self.outdated = false;
+            route.frozen = None;
+            self.frozen_fed = None;
+            self.keepsake = None;
+        }
         if let Some(frozen) = &route.frozen {
             return Ok(Some(Arc::clone(frozen)));
         }
@@ -669,23 +726,23 @@ impl Worker {
         if self.unusable.is_some() && route.still.is_some() {
             return Ok(None);
         }
-        // Paused without a picture to show: black, never what is on the screen now.
-        if !self.paused {
-            let latest = match &route.capture {
-                Some(subscription) => subscription.capture.latest(),
-                None => None,
-            };
-            if latest.is_some() {
-                return Ok(latest);
-            }
-            // A black flash, or a stream that starts in the wrong size, would look broken.
-            let waiting = route.capture.is_some() || route.feed.is_some();
-            if waiting && now.since(self.source_since) < FIRST_PICTURE {
-                return Ok(None);
-            }
+        let latest = (route.capture.as_ref()).and_then(|s| s.capture.latest());
+        if !self.paused && latest.is_some() {
+            return Ok(latest);
         }
+        // A black flash, or a stream that starts in the wrong size, would look broken.
+        let waiting = match self.paused {
+            true => route.capture.is_some() && latest.is_none() && route.still.is_none(),
+            false => route.capture.is_some() || route.feed.is_some(),
+        };
+        if waiting && now.since(self.source_since) < patience {
+            return Ok(None);
+        }
+        // Paused without a picture to show: black, never what is on the screen now. Only its size, so that
+        // the stream need not change when it goes on.
         if route.blank.is_none() {
-            route.blank = Some(Arc::new(Picture::black(&route.device, BLANK)?));
+            let size = latest.map_or(BLANK, |picture| picture.size);
+            route.blank = Some(Arc::new(Picture::black(&route.device, size)?));
         }
         Ok(route.blank.clone())
     }
@@ -780,6 +837,16 @@ impl Worker {
             _timer: info.is_hardware().then(FineTimer::start),
         };
         self.shown = None;
+        if let Some((picture, on)) = self.begin_with.take()
+            && self.paused
+        {
+            // Through ordinary memory, as this pipeline may use another graphics card.
+            let (size, time) = (picture.size, picture.time);
+            match picture.read(&on) {
+                Ok(pixels) => self.keepsake = Some(Keepsake { size, pixels, time }),
+                Err(err) => tracing::warn!(%err, "cannot take over the paused picture"),
+            }
+        }
         if self.paused
             && let Some(Keepsake { size, pixels, time }) = &self.keepsake
         {

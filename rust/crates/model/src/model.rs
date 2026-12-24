@@ -1,4 +1,4 @@
-use crate::{ErrorCode, Settings, json};
+use crate::{ErrorCode, Settings, SettingsKey, json};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -582,6 +582,10 @@ pub struct AppState {
     /// The tray panel stays open when it loses focus.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub panel_pinned: Option<bool>,
+    /// Linux: the shortcuts that do not work with the keys in the settings, as the desktop did not give
+    /// them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_shortcuts: Option<Vec<SettingsKey>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateInfo>,
 }

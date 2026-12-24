@@ -17,6 +17,7 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use parking_lot::MutexGuard;
 
+use super::super::outputs::tests::{SOCKET, compositor};
 use super::super::pipewire::tests::{DAMAGED, MARKED};
 use super::*;
 use crate::capture::{Capture, CaptureTarget};
@@ -67,6 +68,8 @@ struct Manners {
     early: Option<(Duration, u32)>,
     /// Its part for the desktop has crashed and starts with the next session.
     asleep: bool,
+    /// Not even then.
+    broken: bool,
     /// It is there, but does not get to answering.
     busy: bool,
     /// Before it says what it offers.
@@ -77,6 +80,8 @@ struct Manners {
     bad_token: Option<&'static str>,
     /// Where PipeWire is, if anywhere.
     pipewire: Option<PathBuf>,
+    /// Where on the desktop the chosen monitor is, if it says so.
+    place: Option<(i32, i32)>,
 }
 
 struct Desktop {
@@ -349,7 +354,7 @@ async fn reply(
         "CreateSession" => {
             bus.reply(&header, &request).await.unwrap();
             let mut manners = manners.lock();
-            manners.asleep = false;
+            manners.asleep = manners.broken;
             let session = format!(
                 "{PORTAL_PATH}/session/{own}/{}",
                 text(&options, "session_handle_token")
@@ -384,12 +389,17 @@ async fn reply(
         }
         "Start" => {
             let _ = tell.send("start".into());
+            *QUESTION.lock() = Some((sender.clone(), request.to_string()));
             bus.reply(&header, &request).await.unwrap();
+            let place = manners.lock().place;
             answer = match manners.lock().answer {
                 Answer::None => None,
                 Answer::No(code) => Some((code, HashMap::new())),
                 Answer::Yes(node, token) => {
-                    let about = HashMap::from([("source_type", Value::from(1u32))]);
+                    let mut about = HashMap::from([("source_type", Value::from(1u32))]);
+                    if let Some(place) = place {
+                        about.insert("position", Value::from(place));
+                    }
                     let streams = Value::from(vec![(node, about)]);
                     let token = Value::from(token);
                     let results = HashMap::from([("streams", streams), ("restore_token", token)]);
@@ -432,18 +442,34 @@ async fn reply(
     }
 }
 
+/// Who asked for something last, and the request that is answered.
+static QUESTION: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// Who chose in a session last, and its path.
 static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 impl Desktop {
     /// "Stop sharing" in the desktop's panel.
     fn end_session(&self) {
-        let (owner, session) = LAST.lock().clone().unwrap();
+        self.end(LAST.lock().clone().unwrap());
+    }
+
+    /// The same for a session that is not the last one.
+    fn end(&self, (owner, session): (String, String)) {
         let details = (HashMap::<&str, Value<'_>>::new(),);
         let to = Some(owner.as_str());
         let sending = self
             .bus
             .emit_signal(to, session.as_str(), SESSION, "Closed", &details);
+        self.runtime.as_ref().unwrap().block_on(sending).unwrap();
+    }
+
+    /// The user picks this node in the dialog that is open.
+    fn yes(&self, node: u32) {
+        let (owner, request) = QUESTION.lock().clone().unwrap();
+        let streams = Value::from(vec![(node, HashMap::<&str, Value<'_>>::new())]);
+        let answer = (0u32, HashMap::from([("streams", streams)]));
+        let to = Some(owner.as_str());
+        let sending = (self.bus).emit_signal(to, request.as_str(), REQUEST, "Response", &answer);
         self.runtime.as_ref().unwrap().block_on(sending).unwrap();
     }
 }
@@ -685,6 +711,23 @@ fn a_portal_that_offers_nothing_is_woken_up() {
     desktop.hears("select 3 token - persist 2 cursor 2");
     desktop.hears("start");
     assert!(matches!(end(&capture), Some(VideoError::Refused)));
+}
+
+/// GNOME's portal goes on offering nothing after its other part alone has crashed.
+#[test]
+fn a_portal_that_stays_without_an_offer_is_told_apart() {
+    let desktop = Desktop::new();
+    let broken = Manners {
+        asleep: true,
+        broken: true,
+        ..Manners::default()
+    };
+    *desktop.manners.lock() = broken;
+    for choice in Choice::ALL {
+        let failure = end(&open(choice));
+        assert!(matches!(failure, Some(VideoError::Asleep)), "{failure:?}");
+    }
+    desktop.hears("session closed");
 }
 
 #[test]
@@ -1048,9 +1091,71 @@ fn an_empty_picture_is_not_better_than_a_damaged_one() {
     std::thread::sleep(Duration::from_millis(200));
     drop(marking);
     source.show(64, 48, [0; 4]);
+    assert!(within(3000, || capture.latest().is_some()));
+    // Not even for a moment before.
     let red = Some((Size::new(64, 48), [0, 0, 255]));
-    assert!(within(3000, || seen(&capture) == red));
     assert!(!within(700, || seen(&capture) != red));
+}
+
+/// The screen may really be black, and then nothing better comes.
+#[test]
+#[ignore = "needs PipeWire"]
+fn an_empty_picture_is_shown_when_the_damaged_one_stays_empty() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+    let marking = Marking::begin();
+    let before = MARKED.load(Ordering::Acquire);
+    let capture = open(Choice::Last);
+    let black = |capture| seen(capture) == Some((Size::new(64, 48), [0; 3]));
+    assert!(within(8000, || {
+        source.show(64, 48, [0; 4]);
+        std::thread::sleep(Duration::from_millis(20));
+        MARKED.load(Ordering::Acquire) > before
+    }));
+    std::thread::sleep(Duration::from_millis(200));
+    drop(marking);
+    source.show(64, 48, [0; 4]);
+    assert!(within(3000, || black(&capture)));
+}
+
+/// Like every picture of a turned monitor, the damaged one is as it is on the monitor, but it does not say
+/// so. The portal says which monitor it is, and the compositor how that is turned.
+#[test]
+#[ignore = "needs PipeWire"]
+fn a_damaged_picture_is_turned_as_the_compositor_says() {
+    struct Compositor(PathBuf);
+    impl Drop for Compositor {
+        fn drop(&mut self) {
+            *SOCKET.lock() = None;
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    let node = desktop.node("screen");
+    let compositor = Compositor(compositor(&[(0, 0, 2), (1280, 0, 3)], true));
+    *SOCKET.lock() = Some(compositor.0.clone());
+    // The last one is not known to the compositor.
+    let wide = Size::new(64, 48);
+    for (place, size) in [
+        ((1280, 0), Size::new(48, 64)),
+        ((0, 0), wide),
+        ((5, 5), wide),
+    ] {
+        desktop.answers(Answer::Yes(node, "one"));
+        desktop.manners.lock().place = Some(place);
+        let _marking = Marking::begin();
+        let capture = open(Choice::New);
+        assert!(within(8000, || {
+            source.show(64, 48, RED);
+            std::thread::sleep(Duration::from_millis(400));
+            capture.latest().is_some()
+        }));
+        assert_eq!(seen(&capture), Some((size, [0, 0, 255])), "at {place:?}");
+        drop(capture);
+        crate::portal::ask_again();
+    }
 }
 
 #[test]
@@ -1218,4 +1323,171 @@ fn a_pipeline_sends_what_is_shared_and_makes_thumbnails() {
     assert!(within(5000, || closed(&log) == 1));
     assert!(pipeline.capture_failure().is_none());
     pipeline.stop();
+}
+
+/// The session of the first capture, while the desktop asks about something else.
+struct Asked {
+    capture: Arc<Capture>,
+    share: Share,
+    session: (String, String),
+}
+
+impl Asked {
+    fn after(desktop: &Desktop, source: &Producer, first: Choice, second: Choice) -> Self {
+        desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+        let shown = open(first);
+        assert!(is_followed(source, &shown, Size::new(64, 48), RED));
+        desktop.hears("select 3 token - persist 2 cursor 2");
+        desktop.hears("start");
+        let session = LAST.lock().clone().unwrap();
+        let share = shown.share().unwrap();
+        desktop.answers(Answer::None);
+        if second == Choice::New {
+            crate::portal::ask_again();
+        }
+        let capture = open(second);
+        assert!(desktop.heard.recv_timeout(Duration::from_secs(5)).is_ok());
+        desktop.hears("start");
+        drop(shown);
+        Self {
+            capture,
+            share,
+            session,
+        }
+    }
+}
+
+fn go_back(share: &Share) -> Option<Arc<Capture>> {
+    let device = Device::open(adapter_of(None, &[]).unwrap()).unwrap();
+    match Capture::start(Arc::new(device), CaptureTarget::Shared(share.id())) {
+        Ok(capture) => Some(capture),
+        Err(VideoError::SourceGone) => None,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+/// Neither with the permission that is kept, nor because of a click from before.
+#[test]
+#[ignore = "needs PipeWire"]
+fn what_was_stopped_while_the_desktop_asks_is_never_shared_again() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    for second in [Choice::Virtual, Choice::New] {
+        for clicked in [true, false] {
+            if clicked {
+                // For nothing: the user clicks something else before anything starts.
+                crate::portal::may_ask(Choice::Last);
+            }
+            let asked = Asked::after(&desktop, &source, Choice::New, second);
+            if clicked {
+                // This time the click is newer than what it would share.
+                crate::portal::may_ask(Choice::Last);
+            }
+            desktop.end(asked.session.clone());
+            desktop.hears("session closed");
+            assert!(within(1000, || asked.share.is_over()));
+            assert!(asked.capture.is_asking(), "the dialog stays");
+            drop(asked.capture);
+            desktop.hears("request closed");
+            desktop.hears("session closed");
+            assert!(go_back(&asked.share).is_none(), "{second:?} {clicked}");
+            // Nor does a receiver that was away get it back.
+            assert!(end(&open_again(Choice::Last)).is_none());
+            desktop.hears_nothing(200);
+        }
+    }
+    // The next click is another matter.
+    desktop.answers(Answer::None);
+    let _capture = open(Choice::Last);
+    desktop.hears("select 3 token one persist 2 cursor 2");
+}
+
+/// Going back is no start, so it leaves a wish to the start that it was made for.
+#[test]
+#[ignore = "needs PipeWire"]
+fn going_back_takes_what_is_still_shared_and_no_wish() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    let asked = Asked::after(&desktop, &source, Choice::New, Choice::Virtual);
+    crate::portal::may_ask(Choice::New);
+    drop(asked.capture);
+    desktop.hears("request closed");
+    desktop.hears("session closed");
+    let shown = go_back(&asked.share).expect("it is shared all the time");
+    assert!(is_followed(&source, &shown, Size::new(64, 48), GREEN));
+    desktop.hears_nothing(200);
+    assert!(take_wish(Choice::New));
+}
+
+/// The middle of what a pipeline sends in the end, by its brightness: 63 is red and 16 black.
+fn brightness(log: &Log) -> u8 {
+    let log = log.lock();
+    let units = log.iter().filter_map(|event| match event {
+        VideoEvent::Frame(unit) => Some(unit.clone()),
+        _ => None,
+    });
+    let units: Vec<_> = units.collect();
+    let (width, height) = (units[0].width as usize, units[0].height as usize);
+    crate::tests::linux::decode(&units).last().unwrap()[width * (height + 1) / 2]
+}
+
+fn is_near(a: u8, b: u8) -> bool {
+    a.abs_diff(b) < 6
+}
+
+/// How often the desktop has shared something for a pipeline.
+fn shared(log: &Log) -> usize {
+    let log = log.lock();
+    let shared = log
+        .iter()
+        .filter(|e| matches!(e, VideoEvent::SourceShared(..)));
+    shared.count()
+}
+
+/// GNOME's extra screen came without any picture once. What was sent before must not go on by its name.
+#[test]
+#[ignore = "needs PipeWire"]
+fn the_picture_before_does_not_stay_once_something_else_was_chosen() {
+    let desktop = Desktop::with_pipewire();
+    let source = Producer::new(&desktop, "screen");
+    let _silent = Producer::new(&desktop, "silent");
+    for (pacing, paused) in [
+        (Pacing::Live, false),
+        (Pacing::Constant, false),
+        (Pacing::Live, true),
+    ] {
+        desktop.answers(Answer::Yes(desktop.node("screen"), "one"));
+        let engine = VideoEngine::new();
+        let log = Log::default();
+        let sink = Arc::clone(&log);
+        crate::portal::may_ask(Choice::Last);
+        let spec = PipelineSpec {
+            pacing,
+            ..spec(Choice::Last)
+        };
+        let pipeline = engine.start(spec, move |event| sink.lock().push(event));
+        let pipeline = pipeline.unwrap();
+        assert!(within(8000, || {
+            source.show(64, 48, RED);
+            std::thread::sleep(Duration::from_millis(20));
+            pipeline.stats().frames > 5 && is_near(brightness(&log), 63)
+        }));
+        pipeline.set_paused(paused);
+        desktop.answers(Answer::None);
+        crate::portal::may_ask(Choice::Virtual);
+        pipeline.set_source(Some(CaptureTarget::Portal(Choice::Virtual).into()));
+        assert!(within(3000, || pipeline.is_asking()));
+        std::thread::sleep(Duration::from_millis(700));
+        let during = brightness(&log);
+        assert!(is_near(during, 63), "it stays during the dialog: {during}");
+        // The user says yes, but no picture comes.
+        desktop.yes(desktop.node("silent"));
+        assert!(within(5000, || shared(&log) == 2));
+        std::thread::sleep(Duration::from_millis(800));
+        let after = brightness(&log);
+        assert!(is_near(after, 16), "{pacing:?} {paused}: {after}");
+        pipeline.stop();
+        // The next round is asked again.
+        let_go(Choice::Virtual);
+    }
 }

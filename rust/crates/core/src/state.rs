@@ -63,6 +63,7 @@ pub fn empty_state(version: &str) -> AppState {
         scanning: false,
         bluetooth: None,
         panel_pinned: None,
+        idle_shortcuts: None,
         update: None,
     }
 }

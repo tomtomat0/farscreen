@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use super::pipewire::{Copier, Stream, Taken, Unfinished, check_installed, lost};
-use super::{Board, Grabber};
+use super::{Board, Grabber, Picture};
 use crate::capture::next_id;
 use crate::clock::Timestamp;
 use crate::error::{Result, VideoError, catch};
@@ -57,11 +57,13 @@ const KEEP: Duration = Duration::from_secs(10);
 const IDLE_STEP: Duration = Duration::from_secs(1);
 /// The first picture usually comes at once. A window that is minimised may have none for long.
 const LATE: Duration = Duration::from_secs(5);
+/// How long an empty picture is held back while another one may still be drawn.
+const EMPTY: Duration = Duration::from_secs(1);
 /// How soon to look again when every buffer is in use.
 const RETRY_BUFFER: Duration = Duration::from_millis(4);
 
 /// How long a wish of the user counts. The receiver may first want a code that is typed in.
-const WISH: Duration = Duration::from_secs(180);
+const WISH_COUNTS: Duration = Duration::from_secs(180);
 /// How long the desktop may take to share again without a question. After that it has opened its
 /// dialog all the same, as for a window that is closed now.
 const UNASKED: Duration = Duration::from_secs(4);
@@ -84,10 +86,12 @@ const WHAT: &str = "ask the desktop to share the screen";
 /// The sessions of this process.
 static CASTS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
-/// What the user chose to send and nothing has started yet, and since when.
-static WISHES: Mutex<Vec<(Choice, Instant)>> = Mutex::new(Vec::new());
-/// The user stopped sharing in the desktop while no pipeline was there to hear it. Without the extra
-/// screen, then the extra screen.
+/// What the user chose to send last, if nothing has started for that yet, and since when. There is only one,
+/// so that no click from before counts for a start that nobody wished for. The end of a share takes it
+/// away too: a click from before that must not bring back what the user has just stopped.
+static WISH: Mutex<Option<(Choice, Instant)>> = Mutex::new(None);
+/// The desktop has ended a share, and nobody has started one since. Without the extra screen, then the
+/// extra screen.
 static STOPPED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
 
 fn stopped(choice: Choice) -> &'static AtomicBool {
@@ -96,31 +100,27 @@ fn stopped(choice: Choice) -> &'static AtomicBool {
 
 /// See [`crate::portal::may_ask`].
 pub(crate) fn may_ask(choice: Choice) {
-    stopped(choice).store(false, Ordering::Release);
-    let shared = (CASTS.lock().iter()).any(|e| e.users > 0 && e.is_usable(choice));
-    // Whoever starts now joins in, and the wish would be left for a start that nobody wished for.
-    if !shared {
-        wish(choice);
-    }
+    // Whoever starts now joins in, and the wish would be left for a start that nobody wished for. Not so
+    // something new, see `let_go`.
+    let shared =
+        choice != Choice::New && (CASTS.lock().iter()).any(|e| e.users > 0 && e.is_usable(choice));
+    *WISH.lock() = (!shared).then(|| (choice, Instant::now()));
 }
 
-fn wish(choice: Choice) {
-    let mut wishes = WISHES.lock();
-    wishes.retain(|(other, _)| *other != choice);
-    wishes.push((choice, Instant::now()));
+/// See [`crate::portal::nothing_chosen`].
+pub(crate) fn nothing_chosen() {
+    *WISH.lock() = None;
 }
 
 fn take_wish(choice: Choice) -> bool {
-    let mut wishes = WISHES.lock();
-    wishes.retain(|(_, since)| since.elapsed() < WISH);
-    let before = wishes.len();
-    wishes.retain(|(other, _)| *other != choice);
-    wishes.len() < before
+    let mut wish = WISH.lock();
+    wish.take_if(|(wanted, since)| *wanted == choice || since.elapsed() >= WISH_COUNTS)
+        .is_some_and(|(_, since)| since.elapsed() < WISH_COUNTS)
 }
 
 #[cfg(test)]
 pub(crate) fn forget_wishes() {
-    WISHES.lock().clear();
+    nothing_chosen();
     for stopped in &STOPPED {
         stopped.store(false, Ordering::Release);
     }
@@ -219,16 +219,9 @@ pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
             if let Err(err) = &result {
                 tracing::info!(%err, ?choice, "sharing the screen ended");
             }
-            let ended = matches!(result, Err(VideoError::SourceGone));
             own.board.close(result.err());
             // Nobody will come for its last picture.
-            CASTS.lock().retain(|entry| {
-                let idle = entry.users == 0 && Arc::ptr_eq(&entry.cast, &own);
-                if idle && ended {
-                    stopped(choice).store(true, Ordering::Release);
-                }
-                !idle
-            });
+            (CASTS.lock()).retain(|e| e.users > 0 || !Arc::ptr_eq(&e.cast, &own));
         })
         .map_err(|err| VideoError::Thread(err.to_string()))?;
     // One that has ended is of no use to anybody new.
@@ -244,23 +237,18 @@ pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
     Ok((board, Portal { cast }))
 }
 
-/// Goes on with a session, also when something else was chosen since. If it has ended, this is like any
-/// start that the user did not ask for.
+/// Goes on with a session, also when something else was chosen since. One that has ended is not opened anew,
+/// whatever is allowed: whoever comes back to it has not asked for that, and perhaps the user has ended it.
 pub(super) fn go_on(id: ShareId) -> Result<(Arc<Board>, Portal)> {
     let mut casts = CASTS.lock();
     let open = |entry: &&mut Entry| entry.id == id.0 && !entry.cast.board.is_closed();
-    if let Some(entry) = casts.iter_mut().find(open) {
-        return Ok(entry.join());
-    }
-    drop(casts);
-    start(id.choice())
+    let entry = casts.iter_mut().find(open);
+    entry.map(Entry::join).ok_or(VideoError::SourceGone)
 }
 
 /// Whoever starts from now on gets a session of its own, with a dialog, and one that a stopped pipeline left
 /// behind ends. See [`crate::portal::ask_again`].
 pub(crate) fn let_go(choice: Choice) {
-    stopped(choice).store(false, Ordering::Release);
-    wish(choice);
     let mut casts = CASTS.lock();
     casts.retain(|entry| {
         if entry.choice != choice {
@@ -302,7 +290,7 @@ impl Grabber for Portal {
 pub struct ShareId(u64, Choice);
 
 impl ShareId {
-    /// What stands for it later on: what was new is what was chosen last then.
+    /// The name for it later on: what was new is what was chosen last then.
     pub(crate) fn choice(self) -> Choice {
         match self.1 {
             Choice::New => Choice::Last,
@@ -321,6 +309,11 @@ pub struct Share {
 impl Share {
     pub fn id(&self) -> ShareId {
         self.id
+    }
+
+    /// The desktop shares it no more: nobody can come back to it.
+    pub fn is_over(&self) -> bool {
+        self.cast.board.is_closed()
     }
 }
 
@@ -426,7 +419,7 @@ async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
         answer = talk.answer() => answer,
     };
     let shared = async {
-        let (node, remote) = answer.map_err(|err| refused(err, choice))?;
+        let (node, place, remote) = answer.map_err(|err| refused(err, choice))?;
         let line = remote.try_clone().map_err(failed)?;
         let mut lost = pin!(lost(line));
         let stream = tokio::select! {
@@ -435,10 +428,21 @@ async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
             () = &mut lost => return Err(interrupted()),
             stream = open(remote, node, choice, Arc::clone(&cast.wake)) => stream?,
         };
+        if wished {
+            stopped(choice).store(false, Ordering::Release);
+        }
         cast.board.asking.store(false, Ordering::Release);
         cast.board.listeners.wake();
         tracing::info!(?choice, node, "the desktop shares the screen");
-        show(cast, &stream, &mut talk.closed, lost).await
+        let end = show(cast, &stream, place, &mut talk.closed, lost).await;
+        if matches!(end, Err(VideoError::SourceGone)) {
+            // Before anybody can hear of it and start again.
+            stopped(choice).store(true, Ordering::Release);
+            nothing_chosen();
+            // Taking down the stream needs a moment, in which nobody may come back to it.
+            cast.board.close(None);
+        }
+        end
     };
     let end = shared.await;
     talk.close().await;
@@ -505,10 +509,12 @@ async fn open(remote: OwnedFd, node: u32, choice: Choice, wake: Arc<Notify>) -> 
     }
 }
 
-/// Puts pictures on the board until the session ends or nobody wants it any more.
+/// Puts pictures on the board until the session ends or nobody wants it any more. `place` is where the
+/// desktop says that the shared monitor is.
 async fn show(
     cast: &Arc<Cast>,
     stream: &Stream,
+    place: Option<(i32, i32)>,
     closed: &mut Closed,
     mut lost: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<()> {
@@ -518,6 +524,8 @@ async fn show(
     let mut size = None;
     // Used only while there is nothing better.
     let mut unfinished: Option<Unfinished> = None;
+    // An empty picture that came meanwhile, and until when it is held back.
+    let mut empty: Option<(Picture, Instant)> = None;
     let mut late = Some(Instant::now() + LATE);
     loop {
         if size.is_none() && late.is_some_and(|late| Instant::now() > late) {
@@ -540,8 +548,14 @@ async fn show(
                     waiting = None;
                     // Something may be drawn in the unfinished one, while the portal says of an empty one
                     // that it is good, see there.
-                    if unfinished.is_some() && !picture.is_empty() {
-                        unfinished = None;
+                    if unfinished.is_some() && picture.is_empty() {
+                        if size.is_none() {
+                            let until = empty.map_or(Instant::now() + EMPTY, |(_, until)| until);
+                            empty = Some((picture, until));
+                            continue;
+                        }
+                    } else {
+                        (unfinished, empty) = (None, None);
                     }
                     if size.replace(picture.size) != Some(picture.size) {
                         tracing::debug!(size = ?picture.size, "the size of the source");
@@ -561,7 +575,7 @@ async fn show(
                     let sample = waiting.take();
                     // Holding more than one could leave the desktop without buffers.
                     if size.is_none() && unfinished.as_ref().is_none_or(Unfinished::is_empty) {
-                        unfinished = sample.as_ref().and_then(Unfinished::of);
+                        unfinished = (sample.as_ref()).and_then(|s| Unfinished::of(s, place));
                     }
                     continue;
                 }
@@ -574,7 +588,12 @@ async fn show(
             && let Some(picture) = held.look(&copier, stream.turn())
         {
             tracing::info!("no good picture has come, so one that was marked as damaged is used");
-            unfinished = None;
+            (unfinished, empty) = (None, None);
+            size = Some(picture.size);
+            cast.board.show(picture);
+        }
+        // The screen may really be black.
+        if let Some((picture, _)) = empty.take_if(|(_, until)| Instant::now() >= *until) {
             size = Some(picture.size);
             cast.board.show(picture);
         }
@@ -589,6 +608,7 @@ async fn show(
         let next = (due > now).then(|| due.since(now));
         let first = late.filter(|_| size.is_none()).into_iter();
         let first = first.chain(unfinished.as_ref().map(|held| held.next));
+        let first = first.chain(empty.as_ref().map(|(_, until)| *until));
         let first = first.map(|at| at.saturating_duration_since(Instant::now()));
         let next = rest.into_iter().chain(next).chain(first).min();
         tokio::select! {
@@ -683,9 +703,9 @@ impl Talk {
         })
     }
 
-    /// Opens the dialog if the desktop needs one, and waits for the answer: the node, and a
-    /// connection to PipeWire that may see it.
-    async fn answer(&mut self) -> Result<(u32, OwnedFd), ashpd::Error> {
+    /// Opens the dialog if the desktop needs one, and waits for the answer: the node, where on the desktop it
+    /// is if that is known, and a connection to PipeWire that may see it.
+    async fn answer(&mut self) -> Result<(u32, Option<(i32, i32)>, OwnedFd), ashpd::Error> {
         // Not `Screencast::start`, which keeps to itself what is needed to close the dialog.
         let mut answers = self.request.receive_signal("Response").await?;
         let options = HashMap::from([("handle_token", Value::from(self.handle.as_str()))]);
@@ -709,7 +729,7 @@ impl Talk {
         let remote = self
             .portal
             .open_pipe_wire_remote(&*self.session, Default::default());
-        Ok((node, remote.await?))
+        Ok((node, stream.position(), remote.await?))
     }
 
     /// Closes the dialog.
@@ -750,6 +770,7 @@ async fn meet(choice: Choice) -> Result<(Screencast, Offer)> {
     }
     match offer.has(choice) {
         true => Ok((portal, offer)),
+        false if offer.is_empty() => Err(VideoError::Asleep),
         false => Err(VideoError::CaptureUnsupported),
     }
 }

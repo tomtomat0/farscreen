@@ -1,7 +1,7 @@
 //! What tells a Linux program to end or to stop, and what it does without a desktop. The copies with
 //! the real shell run on an X server of the test's own.
 
-use super::support::linux::{Desktop, Login, is_private, signal, wait_until};
+use super::support::linux::{Compositor, Desktop, Login, is_private, signal, wait_until};
 use super::support::{EXE, Farscreen, QUIT_LIMIT, START_LIMIT, log, not_first_run};
 use farscreen_core::testing::TempFolder;
 use serde_json::{Value, json};
@@ -254,6 +254,40 @@ fn the_end_of_the_display_ends_the_program_in_order() {
     let mut app = with_shell(&desktop, data.path(), 4897, &["--hidden"]);
     desktop.end_display();
     ended_in_order(&mut app, data.path());
+}
+
+/// GTK has a connection of its own and ends the process when that ends. At a crash of the compositor either
+/// one may end first.
+#[test]
+fn the_end_of_the_compositor_ends_the_program_in_order() {
+    // Which one of the connections ends, or all of them.
+    for first in [Some(1), Some(0), None] {
+        let Some(mut compositor) = Compositor::start() else {
+            return;
+        };
+        let data = TempFolder::new();
+        not_first_run(data.path());
+        // The panel starts GTK.
+        let mut app = Farscreen::start_with(data.path(), 4905, &["--show-panel"], |c| {
+            compositor.environment(c);
+        });
+        app.report("ready", START_LIMIT);
+        app.until("listening", START_LIMIT, listens);
+        let pid = app.child.id();
+        wait_until("GTK", || compositor.connections(pid).len() > 1);
+        // The window opens.
+        app.watch(Duration::from_secs(1));
+        match first {
+            Some(first) => {
+                let connection = &compositor.connections(pid)[first];
+                connection.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            None => compositor.end(),
+        }
+        ended_in_order(&mut app, data.path());
+        let log = log(data.path());
+        assert!(log.contains("the display is gone"), "{log}");
+    }
 }
 
 /// A panic on the core thread ends the program, tray included, instead of leaving an icon whose

@@ -3,6 +3,7 @@
 pub(crate) mod caps;
 pub(crate) mod chars;
 pub(crate) mod events;
+mod kwin;
 mod layout;
 pub(crate) mod portal;
 pub(crate) mod x11;
