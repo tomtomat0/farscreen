@@ -892,7 +892,8 @@ impl Session {
             if returns {
                 st.before = None;
             }
-            st.wish_shown = returns || st.wish_shown && st.desired.is_same(&source);
+            let same = st.desired.is_same(&source) && source.portal() != Some(PortalSource::New);
+            st.wish_shown = returns || st.wish_shown && same;
             // Of a file, that says nothing about a screen.
             st.only_sound &= asks(&st.desired);
             st.desired = source;
@@ -904,6 +905,28 @@ impl Session {
             }
         }
         self.apply();
+    }
+
+    /// "Something new" was chosen once more for a picture that is there. The engine asks by itself, but until
+    /// the answer it is a change like any other: a receiver that comes back must not get the old picture live.
+    pub fn asks_anew(&self) {
+        let mut state = self.st.borrow_mut();
+        let st = &mut *state;
+        let is_new = |s: Option<PortalSource>| s == Some(PortalSource::New);
+        if st.closed || !st.wish_shown || !is_new(st.desired.portal()) {
+            return;
+        }
+        let Some(d) = st.delivery.as_ref() else {
+            return;
+        };
+        if !d.kind.plan().is_some_and(|plan| is_new(plan.portal())) {
+            return;
+        }
+        if let Kind::Stream { lease, .. } = &d.kind {
+            lease.asks_anew();
+        }
+        st.before = Some(st.desired.clone());
+        (st.wish_shown, st.asked, st.unpause) = (false, true, st.paused);
     }
 
     /// Works towards the current wish again, after a change of settings or a lost connection.

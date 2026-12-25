@@ -616,6 +616,11 @@ impl Sessions {
         // Those that show it already change with the engine, but not one that took it up again
         // without the dialog.
         let new = source.portal() == Some(PortalSource::New);
+        if new {
+            (targets.iter())
+                .filter(|s| !s.failed() && !s.resuming())
+                .for_each(|s| s.asks_anew());
+        }
         let tasks = (targets.iter())
             .filter(|s| !s.desired().is_same(&source) || s.failed() || new && s.resuming())
             .map(|s| Self::show(s, source.clone()))

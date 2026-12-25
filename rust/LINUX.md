@@ -94,6 +94,9 @@ while the dialog is open, also after a refusal: the capture that waits for the d
 encoder repeats one. Not so where others fetch the same stream.
 After a yes the old picture goes within half a second, also when no new one comes. A receiver that was paused beside
 others during the dialog then loads a stream of its own, which is black.
+"Choose another" once more has the same name as what is sent. The engine asks by itself then, and sessions note
+that the question is open (`asks_anew`), so that it is a change like any other: also for a pause, and for a receiver
+that comes back meanwhile.
 "Choose another" counts once: when its last session has ended, `screen:portal` is selected again.
 One portal session per id is kept while a
 pipeline uses it and ten seconds longer, so that a recovery never asks again. A pipeline that waits for a
@@ -112,7 +115,8 @@ for as long as that portal does not run, and only a session starts it, so 0 is n
 
 While any dialog is open, the end of the session or of the portal ends the wait, as no answer would come.
 Whatever only says goodbye to a service (the portal, the screen saver) carries `NoAutoStart`: D-Bus would start one
-that has gone, in the middle of the end of the desktop.
+that has gone, in the middle of the end of the desktop. For the same reason the shortcuts give a front end that has
+gone eleven seconds to come by itself (`AWAY`) before they start it with a question.
 
 The portal can stand still for more than a minute without a crash. That is `VideoError::NoAnswer`, told as "does not
 answer right now", and what the portal offers then counts as not known yet, not as missing. The file dialog and

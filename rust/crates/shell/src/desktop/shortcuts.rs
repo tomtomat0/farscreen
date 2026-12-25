@@ -43,7 +43,7 @@ use ashpd::desktop::global_shortcuts::Activated;
 use futures_util::StreamExt;
 use tokio::{
     sync::mpsc,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout},
 };
 use zbus::zvariant::OwnedValue;
 
@@ -70,6 +70,9 @@ const LATE: Duration = Duration::from_secs(60);
 /// Between the end of a portal and the first question to the next one, which that may start. Twice as long
 /// after each further one that ends early.
 const SETTLE: Duration = Duration::from_secs(1);
+/// How long a front end that has gone may stay away after that until a question starts it again. At the end of
+/// the desktop it would start in the middle of that, and hold up the next one.
+const AWAY: Duration = Duration::from_secs(10);
 /// After so many portals that ended early, one after the other, the next one is left alone.
 const TRIES: u32 = 5;
 
@@ -498,7 +501,7 @@ impl Shortcuts {
             };
             // The dialog can still be open, and an answer to it would find no session.
             let (left, asks) = (front.path(), front.asks(false));
-            let is_front = matches!(change, Change::Front(_));
+            let mut is_front = matches!(change, Change::Front(_));
             // It takes the keys from the next one only in GNOME.
             let stays = is_front && asks && front.kind() == Kind::Gnome;
             if let (true, Some(watch), Some(left)) = (stays, &mut self.watch, left.clone())
@@ -509,7 +512,9 @@ impl Shortcuts {
             self.ends = (self.ends + 1).min(TRIES);
             let gives_up = self.ends == TRIES;
             if !gives_up {
-                sleep(SETTLE * (1 << (self.ends - 1))).await;
+                let gone = matches!(change, Change::Front(None));
+                let pause = SETTLE * (1 << (self.ends - 1));
+                is_front |= self.settle(shell, &bound, gone, pause).await?;
             }
             if let (true, false, Some(watch), Some(left)) = (is_front, asks, &self.watch, left) {
                 watch.end_session(&left).await;
@@ -520,6 +525,40 @@ impl Shortcuts {
             // The next request starts the next back end.
             bound = None;
         }
+    }
+
+    /// Lets what has ended come again by itself for the time of `pause`, and longer if the front end has `gone`.
+    /// Returns whether the front end is another one now, or none.
+    async fn settle(
+        &mut self,
+        shell: &ShellHandle,
+        bound: &Option<Bound>,
+        mut gone: bool,
+        pause: Duration,
+    ) -> Result<bool, Ended> {
+        let mut is_other = gone;
+        for (limit, is_away) in [(pause, false), (AWAY, true)] {
+            let end = Instant::now() + limit;
+            while !is_away || gone {
+                tokio::select! {
+                    () = sleep_until(end) => break,
+                    change = next_change(&mut self.watch) => match change {
+                        Change::Front(owner) => {
+                            gone = owner.is_none();
+                            is_other = true;
+                        }
+                        Change::Left(key) => press_left(shell, bound, &key),
+                        Change::BackEnded | Change::BackCame => {}
+                    },
+                    // Whoever chooses something is there, and so is the desktop.
+                    newer = self.wanted.recv(), if is_away => {
+                        self.desk.hear(&mut self.wish, newer.ok_or(Ended)?);
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(is_other)
     }
 
     /// Asks the desktop for what is wished, and goes on serving meanwhile, as the answer may take for

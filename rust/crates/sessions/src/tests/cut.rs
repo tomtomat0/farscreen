@@ -106,6 +106,7 @@ async fn a_paused_device_has_its_old_picture_again_while_the_dialog_is_open() {
             (NEW, EXTRA, CHOSEN),
             (EXTRA, CHOSEN, EXTRA),
             (EXTRA, NEW, EXTRA),
+            (NEW, NEW, CHOSEN),
         ] {
             for (accepted, cuts) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
                 let case = format!("{family:?} {before:?} to {wish:?} {accepted} {cuts}");
@@ -273,6 +274,80 @@ async fn a_live_device_goes_on_with_what_it_showed_after_a_refusal() {
             // It is no wish of the user, so that nothing is asked for it.
             assert_eq!(dialogs(&w, CHOSEN), chosen, "{case}");
         }
+    }
+}
+
+/// "Choose another" once more has the same name as what is sent. Whoever comes back then waits for the answer,
+/// too, and does not get the source from before live again, which may be the one that shall go.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn choosing_anew_once_more_is_not_what_was_sent_already() {
+    for family in [Cast, Dlna, Airplay, Browser] {
+        for accepted in [false, true] {
+            let case = format!("{family:?} {accepted}");
+            let w = world();
+            *w.airplay.formats.borrow_mut() = vec![LiveFormat::AirplayMirror { audio: false }];
+            w.add("tv", family);
+            assert!(w.run(select(portal(NEW))).await.ok);
+            w.connect("page", None).await;
+            w.connect("tv", None).await;
+            let chosen = dialogs(&w, NEW);
+            open_dialog(&w, NEW).await;
+            let held = match family {
+                Cast | Dlna => w.live.create_answers.hold(),
+                _ => w.engine.start_answers.hold(),
+            };
+            cut(&w, family).await;
+            assert_eq!(state(&w, "tv"), Some(SessionState::Connecting), "{case}");
+            let wants = match family {
+                Cast | Dlna => captures(&w, w.live.streams.borrow().len() - 1),
+                _ => match w.engine.last().input.borrow().clone() {
+                    EngineInput::Desktop { source_id, .. } => source_id,
+                    other => panic!("{other:?}"),
+                },
+            };
+            assert_eq!(wants, NEW.id(), "{case}");
+            assert_eq!(dialogs(&w, NEW), chosen + 1, "{case}");
+            if accepted {
+                held.release();
+                answer(&w, &[], shows(NEW, None)).await;
+            } else {
+                held.fail(ErrorCode::SourceGone, DECLINED);
+                settle().await;
+                answer(&w, &[], shows(CHOSEN, Some(NEW))).await;
+            }
+            wait(60_000).await;
+            let now = if accepted { NEW } else { CHOSEN };
+            assert_eq!(state(&w, "tv"), Some(SessionState::Active), "{case}");
+            assert_eq!(named(&w, "tv"), [Some(now); 3], "{case}");
+            assert_eq!(dialogs(&w, NEW), chosen + 1, "{case}");
+        }
+    }
+}
+
+/// What is paused goes on with something new only after the yes, and a refusal leaves the pause.
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn choosing_anew_once_more_ends_a_pause_only_with_the_yes() {
+    for accepted in [false, true] {
+        let w = world();
+        assert!(w.run(select(portal(NEW))).await.ok);
+        w.connect("page", None).await;
+        pause(&w, "page", true).await;
+        open_dialog(&w, NEW).await;
+        assert_eq!(state(&w, "page"), Some(SessionState::Paused));
+        let (now, declined) = if accepted {
+            (NEW, None)
+        } else {
+            (CHOSEN, Some(NEW))
+        };
+        answer(&w, &[], shows(now, declined)).await;
+        wait(1000).await;
+        let wanted = if accepted {
+            SessionState::Active
+        } else {
+            SessionState::Paused
+        };
+        assert_eq!(state(&w, "page"), Some(wanted), "{accepted}");
+        assert_eq!(named(&w, "page"), [Some(now); 3], "{accepted}");
     }
 }
 

@@ -11,6 +11,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
 };
+use tokio::time::sleep;
 use zbus::{
     Connection, Proxy, fdo, interface,
     message::Header,
@@ -2466,5 +2467,36 @@ async fn a_portal_that_is_gone_does_not_start_for_a_farewell() {
     let asked = asked.await.unwrap();
     let asked = asked.get_property::<u32>("version");
     let _ = timeout(Duration::from_secs(1), asked).await;
+    assert!(started.exists());
+}
+
+/// Nor for the shortcuts, which go on with the next one as soon as it is there. Who chooses one is there, too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_portal_that_is_gone_has_time_to_come_by_itself() {
+    let Some(mut s) = Scene::start("away", gnome(ONE, TWO), BOTH, &[F, H]).await else {
+        return;
+    };
+    s.hears().await;
+    let started = s.file.with_file_name("started");
+    let service = format!(
+        "[D-BUS Service]\nName={PORTAL}\nExec=/usr/bin/touch {}\n",
+        started.display()
+    );
+    std::fs::write(s.file.with_file_name("portal.service"), service).unwrap();
+    let bus = s.bus.connect().await;
+    let daemon = zbus::fdo::DBusProxy::new(&bus).await.unwrap();
+    daemon.reload_config().await.unwrap();
+
+    s.end_portal().await;
+    sleep(4 * SETTLE).await;
+    assert!(!started.exists());
+    s.portal = s.mock.start(&s.bus).await;
+    assert_eq!(s.hears().await, [works(1, F), works(2, H)]);
+    assert_eq!(s.press(F).await.len(), 1);
+
+    s.end_portal().await;
+    sleep(4 * SETTLE).await;
+    assert!(!started.exists());
+    s.choose(&[K, H], &[1], None).await;
     assert!(started.exists());
 }

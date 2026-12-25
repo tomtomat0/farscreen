@@ -295,6 +295,11 @@ impl StreamLease {
         self.entry.asked.get()
     }
 
+    /// The desktop asks for something new in place of the same.
+    pub fn asks_anew(&self) {
+        self.entry.asked.set(true);
+    }
+
     /// It repeats the picture at which it was paused, and nobody else watches it.
     pub fn is_still(&self) -> bool {
         self.entry.paused.get() && self.sole() && self.stream().is_some()
