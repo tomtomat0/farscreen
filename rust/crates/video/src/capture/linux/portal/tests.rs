@@ -821,6 +821,19 @@ fn nobody_starts_the_portal_again_to_say_goodbye() {
     assert!(within(5000, || started.exists()));
 }
 
+/// Nor to see what it offers, which is what it did before.
+#[test]
+fn a_look_does_not_start_a_portal_that_has_gone() {
+    let desktop = Desktop::new();
+    assert!(within(3000, || offer().is_some()));
+    let before = offer().unwrap();
+    assert!(before.is_some());
+    let started = desktop.portal_ends();
+    crate::portal::tests::look_again();
+    assert_eq!(offer(), Some(before));
+    assert!(!started.exists());
+}
+
 /// The dialog of wlroots is open before "Start".
 #[test]
 fn the_end_of_the_portal_ends_an_early_dialog_too() {

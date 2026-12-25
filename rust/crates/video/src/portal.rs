@@ -11,6 +11,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ashpd::zbus::fdo::DBusProxy;
 use ashpd::zbus::zvariant::OwnedValue;
 use ashpd::zbus::{self, Connection, Proxy, connection};
 use parking_lot::{Condvar, Mutex};
@@ -337,11 +338,26 @@ pub(crate) fn offer() -> Option<Option<Offer>> {
 
 /// The body of the thread.
 fn look_now() {
+    let before = {
+        let look = LOOK.lock();
+        let offer = look.known.as_ref().and_then(|known| known.offer);
+        offer.filter(|offer| !offer.is_empty())
+    };
     let ask = || -> Result<Offer> {
         const WHAT: &str = "ask the portal what it offers";
         let runtime = runtime()?;
         let offer = runtime.block_on(async {
             let bus = connect().await?;
+            // One that has gone may do so with the whole desktop, and must not start again for this. Whoever
+            // wants to share starts it.
+            if let Some(before) = before
+                && !DBusProxy::new(&bus)
+                    .await?
+                    .name_has_owner(PORTAL.try_into()?)
+                    .await?
+            {
+                return Ok(before);
+            }
             look(&bus).await
         });
         match offer {
@@ -382,6 +398,11 @@ pub(crate) mod tests {
 
     /// The address of the bus with the portal of a test, in place of the session's.
     pub(crate) static BUS: Mutex<Option<String>> = Mutex::new(None);
+
+    /// As if the last answer was too old, and waits for the next one.
+    pub(crate) fn look_again() {
+        look_now();
+    }
 
     /// Of a portal that shares these kinds of sources.
     pub(crate) fn offer_of(sources: u32) -> Offer {
