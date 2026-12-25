@@ -25,6 +25,7 @@ use ashpd::desktop::screencast::{
 };
 use ashpd::desktop::{PersistMode, Response, ResponseError, Session};
 use ashpd::enumflags2::BitFlags;
+use ashpd::zbus::fdo::DBusProxy;
 use ashpd::zbus::proxy::MethodFlags;
 use ashpd::zbus::zvariant::serialized::Context;
 use ashpd::zbus::zvariant::{LE, ObjectPath, Value, to_bytes};
@@ -74,6 +75,11 @@ const UNASKED: Duration = Duration::from_secs(4);
 /// belongs to GNOME 46 crashes when a dialog is withdrawn, and takes a moment to come back.
 const RETRIES: u32 = 4;
 const RETRY: Duration = Duration::from_millis(500);
+
+/// How long a portal that has gone may stay away until a start that nobody wished for starts it. It mostly goes
+/// with the whole desktop, and would come back in the middle of that. How often to look meanwhile.
+const AWAY: Duration = Duration::from_secs(10);
+const AWAY_STEP: Duration = Duration::from_millis(200);
 
 /// How long a stream that has answered is left alone before it is asked again whether it still works.
 const ASK: Duration = Duration::from_secs(5);
@@ -409,7 +415,12 @@ async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
         biased;
         // The portal ends what has begun when the connection goes away.
         () = cast.stopped() => return Ok(()),
-        prepared = Talk::prepare(choice, wished) => prepared,
+        prepared = async {
+            if !wished {
+                let _ = tokio::time::timeout(AWAY, is_back()).await;
+            }
+            Talk::prepare(choice, wished).await
+        } => prepared,
     };
     let mut talk = prepared?;
     let answer = tokio::select! {
@@ -776,6 +787,16 @@ impl Talk {
     async fn close(self) {
         end_session(&self.portal, &self.session).await;
     }
+}
+
+/// Returns when the portal runs, or when there is no telling. Does not start it.
+async fn is_back() -> zbus::Result<()> {
+    let bus = connect().await?;
+    let names = DBusProxy::new(&bus).await?;
+    while !names.name_has_owner(PORTAL.try_into()?).await? {
+        tokio::time::sleep(AWAY_STEP).await;
+    }
+    Ok(())
 }
 
 /// The portal, if it can do this.

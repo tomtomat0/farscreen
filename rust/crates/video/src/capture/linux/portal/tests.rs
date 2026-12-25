@@ -834,6 +834,26 @@ fn a_look_does_not_start_a_portal_that_has_gone() {
     assert!(!started.exists());
 }
 
+/// Nor to go on with what was sent before the dialog that ended with it.
+#[test]
+fn a_start_that_nobody_wished_for_gives_a_portal_that_has_gone_time() {
+    let desktop = Desktop::new();
+    keep_token(Choice::Last, Some("old"));
+    let started = desktop.portal_ends();
+    let capture = open_again(Choice::Last);
+    assert!(!within(3000, || started.exists()));
+    // Whoever gives up meanwhile does not wait for it.
+    let asked = Instant::now();
+    drop(capture);
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    assert!(!started.exists());
+
+    // It comes back only for this if it does not come by itself.
+    let _capture = open_again(Choice::Last);
+    assert!(!within(8000, || started.exists()));
+    assert!(within(6000, || started.exists()));
+}
+
 /// The dialog of wlroots is open before "Start".
 #[test]
 fn the_end_of_the_portal_ends_an_early_dialog_too() {
