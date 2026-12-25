@@ -25,7 +25,7 @@ mod windows;
 #[cfg(target_os = "linux")]
 use self::linux::{Entry, entries_of};
 #[cfg(target_os = "linux")]
-pub(crate) use self::linux::{Kind, factory_of, gone, kind_of};
+pub(crate) use self::linux::{Kind, busy, factory_of, gone, kind_of};
 #[cfg(windows)]
 use self::windows::{Entry, entries_of};
 #[cfg(windows)]
@@ -102,6 +102,11 @@ fn catalog(ids: Vec<AdapterId>) -> Arc<Catalog> {
         entries,
         made,
     });
+    #[cfg(target_os = "linux")]
+    if busy().is_some() {
+        // Not worth keeping: those that are late can be back at any moment.
+        return catalog;
+    }
     let mut known = KNOWN.lock();
     if known.catalog.as_ref().is_none_or(|old| old.made <= made) {
         known.catalog = Some(Arc::clone(&catalog));

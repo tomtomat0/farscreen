@@ -92,7 +92,7 @@ impl Session {
         let attempts = {
             let mut st = self.st.borrow_mut();
             st.ever_active = true;
-            st.still = None;
+            st.drop_still();
             let plan = st.delivery.as_ref().and_then(|d| d.kind.plan());
             st.only_sound = plan.is_some_and(|p| p.video.is_none());
             // Unless the user has wished for something else meanwhile, or has yet to answer the
@@ -235,12 +235,15 @@ impl Session {
         }
     }
 
-    /// The sound alone has ended, and the desktop may ask before there is a picture: nothing is sent until then.
+    /// The sound alone has ended, or the receiver has just come back, and the desktop may ask before there is
+    /// a picture: nothing is sent until then.
     fn waits_for_picture(&self, plan: &LivePlan) {
         let waits = {
             let st = self.st.borrow();
             let shown = matches!(st.state, SessionState::Active | SessionState::Paused);
-            shown && plan.portal().is_some() && st.before == Some(SourceSpec::Audio)
+            let ended = shown && st.before == Some(SourceSpec::Audio);
+            let back = st.state == SessionState::Reconnecting && st.before.is_some();
+            st.delivery.is_none() && plan.portal().is_some() && (ended || back)
         };
         if waits {
             self.set(SessionState::Connecting, None);
@@ -339,39 +342,90 @@ impl Session {
         plan: LivePlan,
         media: Option<u64>,
     ) -> Result<()> {
+        // The picture at which the user has paused, before one from another pipeline.
+        let still = match media {
+            None => self.take_still(&plan),
+            Some(_) => None,
+        };
+        let kept = still.is_some();
+        let next = match still {
+            Some(still) => still,
+            None => self.open_stream(plan, media).await?,
+        };
+        let id = next.id;
+        let is_hls = (next.kind.plan()).is_some_and(|p| matches!(p.format, LiveFormat::Hls { .. }));
+        // Loading replaces whatever the receiver plays; only other kinds of sessions end first.
+        let realtime = (self.st.borrow().delivery.as_ref()).is_some_and(|d| d.kind.is_realtime());
+        if realtime {
+            self.release_delivery();
+        }
+        let old = self.st.borrow_mut().pending.replace(next);
+        if let Some(old) = old {
+            self.dispose(old);
+        }
+        let pending = OnDrop(Some(|| self.drop_pending(id)));
+        self.load_stream(receiver, id).await?;
+        pending.disarm();
+        let next = self.st.borrow_mut().pending.take();
+        match next {
+            // The desktop may still ask what it shall show next.
+            Some(next) if kept => self.replace(next),
+            Some(next) => self.install(next),
+            None => {}
+        }
+        if media.is_some() {
+            self.start_player(id);
+        }
+        let mut st = self.st.borrow_mut();
+        st.transport = Some(match is_hls {
+            true => TransportKind::Hls,
+            false => TransportKind::LiveHttp,
+        });
+        // HLS waits for whole segments, whatever else the receiver could do.
+        st.latency = Some(match is_hls {
+            true => LatencyClass::Seconds,
+            false => receiver.capabilities.live_latency,
+        });
+        Ok(())
+    }
+
+    /// What was kept for the receiver, if it is still paused and `plan` is for the same source.
+    fn take_still(&self, plan: &LivePlan) -> Option<Delivery> {
+        let mut st = self.st.borrow_mut();
+        let shows = |d: &Delivery| match &d.kind {
+            Kind::Stream { lease, .. } => st.same_source(&lease.plan(), plan),
+            _ => false,
+        };
+        if (st.still.as_ref()).is_some_and(|d| st.is_paused_at(d) && shows(d)) {
+            return st.still.take();
+        }
+        // It is what the receiver goes back to if the user declines `plan`.
+        if st.asked || st.before.is_none() {
+            st.drop_still();
+        }
+        None
+    }
+
+    /// A stream for `plan`, shared with others that want the same.
+    async fn open_stream(self: &Rc<Self>, plan: LivePlan, media: Option<u64>) -> Result<Delivery> {
         let me = Rc::downgrade(self);
         let holder = Holder {
             id: self.number,
             wanted: Rc::new(move || me.upgrade().and_then(|me| me.wanted_key())),
         };
-        let (paused, still) = {
-            let mut st = self.st.borrow_mut();
-            let paused = media.is_none() && st.starts_paused();
-            let still = (st.still.take())
-                .filter(|lease| paused && lease.is_still())
-                .map(|lease| (lease.plan(), lease))
-                .filter(|(shown, _)| st.same_source(shown, &plan));
-            (paused, still)
-        };
-        let (plan, lease) = match still {
-            // The picture at which the user has paused, before one from another pipeline.
-            Some(still) => still,
-            None => {
-                let acquiring = self.svc.streams.acquire(plan.clone(), holder, paused);
-                let lease = within(self.start_limit(&plan), acquiring, || {
-                    failure(ErrorCode::Internal, "The live stream could not be started.")
-                })
-                .await
-                .map_err(|e| start_error(e, &plan))?;
-                (plan, lease)
-            }
-        };
+        self.waits_for_picture(&plan);
+        let paused = media.is_none() && self.st.borrow().starts_paused();
+        let acquiring = self.svc.streams.acquire(plan.clone(), holder, paused);
+        let lease = within(self.start_limit(&plan), acquiring, || {
+            failure(ErrorCode::Internal, "The live stream could not be started.")
+        })
+        .await
+        .map_err(|e| start_error(e, &plan))?;
         let id = self.svc.next_number();
         let events = lease
             .events()
             .forward(&self.mailbox, move |e| Msg::Stream(id, e));
-        let format = plan.format.clone();
-        let next = Delivery {
+        Ok(Delivery {
             id,
             media,
             frozen: paused,
@@ -386,46 +440,16 @@ impl Session {
             },
             forward: vec![events],
             rtc_wait: None,
-        };
-        // Loading replaces whatever the receiver plays; only other kinds of sessions end first.
-        let realtime = (self.st.borrow().delivery.as_ref()).is_some_and(|d| d.kind.is_realtime());
-        if realtime {
-            self.release_delivery();
-        }
-        let old = self.st.borrow_mut().pending.replace(next);
-        if let Some(old) = old {
-            self.dispose(old);
-        }
-        let pending = OnDrop(Some(|| self.drop_pending(id)));
-        self.load_stream(receiver, id).await?;
-        pending.disarm();
-        let next = self.st.borrow_mut().pending.take();
-        if let Some(next) = next {
-            self.install(next);
-        }
-        if media.is_some() {
-            self.start_player(id);
-        }
-        let mut st = self.st.borrow_mut();
-        st.transport = Some(match format {
-            LiveFormat::Hls { .. } => TransportKind::Hls,
-            _ => TransportKind::LiveHttp,
-        });
-        // HLS waits for whole segments, whatever else the receiver could do.
-        st.latency = Some(match format {
-            LiveFormat::Hls { .. } => LatencyClass::Seconds,
-            _ => receiver.capabilities.live_latency,
-        });
-        Ok(())
+        })
     }
 
     fn drop_pending(&self, id: u64) {
         let pending = {
             let mut st = self.st.borrow_mut();
             match st.pending.as_ref() {
-                Some(d) if d.id == id && st.starts_paused() && d.is_still() => {
+                Some(d) if d.id == id && st.is_paused_at(d) => {
                     // For the next try.
-                    st.still = st.pending.take().and_then(Delivery::into_still);
+                    st.still = st.pending.take();
                     return;
                 }
                 Some(d) if d.id == id => st.pending.take(),

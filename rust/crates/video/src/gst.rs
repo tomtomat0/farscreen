@@ -1,11 +1,12 @@
 //! Small GStreamer helpers.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use gstreamer as gst;
 use gstreamer::glib;
 use gstreamer::prelude::*;
+use parking_lot::Mutex;
 
 use crate::device::Device;
 use crate::error::{Result, VideoError};
@@ -99,15 +100,28 @@ fn within(property: &glib::ParamSpec, number: i64) -> i64 {
     number
 }
 
+/// Pipelines that did not shut down in time, by name. Each is there as long as its thread.
+static HANGING: Mutex<Vec<(String, Weak<()>)>> = Mutex::new(Vec::new());
+
+/// How many pipelines with this name still try to shut down.
+pub(crate) fn hanging(name: &str) -> usize {
+    let mut hanging = HANGING.lock();
+    hanging.retain(|(_, thread)| thread.strong_count() > 0);
+    hanging.iter().filter(|(other, _)| other == name).count()
+}
+
 /// Ends a pipeline. A driver or a service that never returns must not hang the whole app, so another
 /// thread does it, which is left behind after `limit`.
 pub(crate) fn shut(pipeline: &gst::Pipeline, name: &str, limit: Duration) {
     let ending = pipeline.clone();
     let (running, ended) = crossbeam_channel::bounded::<()>(0);
+    let alive = Arc::new(());
+    let hangs = Arc::downgrade(&alive);
     let thread = std::thread::Builder::new().name("farscreen-close".into());
     let thread = thread.spawn(move || {
         let _ = ending.set_state(gst::State::Null);
         drop(ending);
+        drop(alive);
         drop(running);
     });
     match thread {
@@ -117,6 +131,7 @@ pub(crate) fn shut(pipeline: &gst::Pipeline, name: &str, limit: Duration) {
                 let _ = thread.join();
             } else {
                 tracing::error!(name, "this did not shut down");
+                HANGING.lock().push((name.to_owned(), hangs));
             }
         }
         Err(err) => {

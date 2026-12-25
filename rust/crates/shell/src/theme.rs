@@ -8,7 +8,7 @@ mod linux;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub(crate) use self::linux::{FRAMED, gtk_is_dark};
+pub(crate) use self::linux::{FRAMED, gtk_is_dark, is_panel_unknown};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {

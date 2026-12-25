@@ -16,6 +16,8 @@ const PAUSES: [Duration; 5] = [
 /// When there is nothing else to change to, go on trying this often and this long.
 const LAST_PAUSE: Duration = Duration::from_secs(10);
 const LAST_RESORT: Duration = Duration::from_secs(120);
+/// The same where the computer is too busy, which passes by itself.
+const BUSY: Duration = Duration::from_secs(600);
 /// Failures further apart than this have nothing to do with each other.
 const FORGIVE: Duration = Duration::from_secs(60);
 /// When to look whether a graphics card that was given up is back. Every attempt costs a few
@@ -43,6 +45,8 @@ pub(crate) struct Situation {
     pub any_worked: bool,
     /// There is another one to try.
     pub others: bool,
+    /// It failed because the computer is too busy.
+    pub busy: bool,
 }
 
 #[derive(Debug)]
@@ -83,7 +87,8 @@ impl Recovery {
             self.attempts = 0;
             return Plan::Next;
         }
-        if situation.any_worked && now.since(first) < LAST_RESORT {
+        let limit = if situation.busy { BUSY } else { LAST_RESORT };
+        if situation.any_worked && now.since(first) < limit {
             self.attempts = 0;
             return Plan::StartOver(LAST_PAUSE);
         }
@@ -106,6 +111,7 @@ mod tests {
         worked: true,
         any_worked: true,
         others: true,
+        busy: false,
     };
 
     fn at(ms: u64) -> Timestamp {
@@ -138,6 +144,7 @@ mod tests {
             worked: false,
             any_worked: false,
             others: true,
+            busy: false,
         };
         assert_eq!(recovery.failed(at(0), new), Plan::Next);
         let last = Situation {
@@ -157,6 +164,20 @@ mod tests {
         assert_eq!(end, Plan::GiveUp);
         let last = *tries.last().unwrap();
         assert!((120_000..140_000).contains(&last), "{last}");
+        // A computer that is too busy gets more time, but not a start.
+        let busy = Situation {
+            busy: true,
+            ..alone
+        };
+        let (tries, _) = run(&mut Recovery::default(), busy, 0);
+        let last = *tries.last().unwrap();
+        assert!((600_000..620_000).contains(&last), "{last}");
+        let start = Situation {
+            worked: false,
+            any_worked: false,
+            ..busy
+        };
+        assert_eq!(Recovery::default().failed(at(0), start), Plan::GiveUp);
     }
 
     #[test]

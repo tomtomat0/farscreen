@@ -71,6 +71,9 @@ const NO_ENCODER: &str = "This computer cannot encode video.";
 const NO_ENCODER: &str = "This computer cannot encode video. Install an H.264 encoder for GStreamer: \
                           gstreamer1-plugin-openh264 on Fedora, gstreamer1.0-plugins-ugly on Debian \
                           and Ubuntu.";
+/// The encoders are there, but did not answer in time.
+#[cfg(target_os = "linux")]
+const BUSY: &str = "This computer is too busy to encode video right now. Try again in a moment.";
 #[cfg(target_os = "linux")]
 const DECLINED: &str = "Sharing the screen was declined in your desktop's dialog. Choose a device \
                         to be asked again.";
@@ -83,6 +86,10 @@ const NEEDS_DIALOG: &str = "Your desktop would have to ask you again what to sha
 #[cfg(target_os = "linux")]
 const ASLEEP: &str = "The part of your desktop that shares the screen (xdg-desktop-portal) does not work \
                       right now. Log out and in again.";
+
+/// The portal stands still for up to a minute at times, and nothing is missing then.
+#[cfg(target_os = "linux")]
+const NO_ANSWER: &str = "Your desktop does not answer right now. Try again in a minute.";
 
 #[cfg(target_os = "linux")]
 const INTERRUPTED: &str = "The connection to the picture of your desktop was interrupted.";
@@ -127,6 +134,7 @@ pub(crate) fn share_ended(failure: Option<&VideoError>) -> FarscreenError {
             | VideoError::NeedsDialog
             | VideoError::Missing(_)
             | VideoError::Asleep
+            | VideoError::NoAnswer(_)
             | VideoError::CaptureUnsupported),
         ) => return video_error(error.clone()),
         Some(error @ VideoError::Interrupted(_)) => {
@@ -153,12 +161,17 @@ pub(crate) fn video_error(error: VideoError) -> FarscreenError {
         VideoError::SourceGone => return source_gone().with_source(error),
         VideoError::CaptureUnsupported => (ErrorCode::Unsupported, UNSUPPORTED),
         VideoError::NoEncoder(_) => (ErrorCode::Unsupported, NO_ENCODER),
+        // `Internal`, because it may work soon.
+        #[cfg(target_os = "linux")]
+        VideoError::Busy(_) => (ErrorCode::Internal, BUSY),
         #[cfg(target_os = "linux")]
         VideoError::Refused => (ErrorCode::SourceGone, DECLINED),
         #[cfg(target_os = "linux")]
         VideoError::NeedsDialog => (ErrorCode::SourceGone, NEEDS_DIALOG),
         #[cfg(target_os = "linux")]
         VideoError::Asleep => (ErrorCode::Unsupported, ASLEEP),
+        #[cfg(target_os = "linux")]
+        VideoError::NoAnswer(_) => (ErrorCode::Unsupported, NO_ANSWER),
         #[cfg(target_os = "linux")]
         VideoError::Missing(what) => return missing(what).with_source(error),
         _ => (ErrorCode::Internal, "The capture failed."),
@@ -392,6 +405,19 @@ mod tests {
         ] {
             assert!(error.message.contains(part), "{}", error.message);
         }
+        assert!(!crate::can_encode(Ok(Vec::new())));
+    }
+
+    /// The computer only stood still. Then there is nothing to install.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_computer_is_not_one_without_an_encoder() {
+        let busy = VideoError::Busy("x264 (x264enc)".into());
+        assert!(crate::can_encode(Err(busy.clone())));
+        let error = video_error(busy);
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(error.message.contains("too busy"), "{}", error.message);
+        assert!(!error.message.contains("nstall"), "{}", error.message);
     }
 
     /// Sessions try `Internal` again. After the desktop's dialog nothing may be tried again, but what
@@ -420,6 +446,11 @@ mod tests {
                 Some(VideoError::Asleep),
                 ErrorCode::Unsupported,
                 "Log out and in again",
+            ),
+            (
+                Some(VideoError::NoAnswer("timed out".into())),
+                ErrorCode::Unsupported,
+                "does not answer right now. Try again in a minute",
             ),
             (
                 Some(VideoError::Interrupted("PipeWire has closed it".into())),

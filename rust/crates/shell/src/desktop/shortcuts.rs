@@ -13,6 +13,8 @@
 //! - What the user chooses gets a new name when the old one is used up. When the desktop refuses it, the
 //!   keys from before go on working, and the settings go back to them.
 //! - A dialog of GNOME can be answered after Farscreen has quit. The next start takes what was allowed then.
+//! - Farscreen can end at any moment of a change, and the settings have the new keys by then. So every choice
+//!   is noted at once. The next start takes the new keys when the desktop has them, and else the old ones.
 //! - While a dialog is open, no other request is made and its session stays: a second dialog confuses,
 //!   and an answer to a dialog without a session makes GNOME's portal crash. What the user chooses
 //!   meanwhile is asked for after the answer, which then counts only as far as it is still wanted.
@@ -52,7 +54,8 @@ use crate::{
     hotkey::{Hotkey, SAME_KEYS, accelerator, is_shifted_character, portal_trigger, read_trigger},
 };
 use file::{
-    is_asked, is_told, note_asked, note_gone, note_taken, note_told, note_works, noted_entry, taken,
+    asked_name, is_told, note_asked, note_chosen, note_followed, note_given, note_gone,
+    note_refused, note_taken, note_told, note_works, noted_entry, taken,
 };
 pub(super) use portal::Link;
 use portal::{Answer, Change, Front, Kind, Known, Pressed, Refusal, Signals, Watch};
@@ -91,6 +94,8 @@ const DECLINED: &str = "it was not allowed";
 const NOT_ON_PLASMA: &str = "KDE Plasma does not pass on Shift with a digit or Plus";
 const NOT_ON_LAYOUT: &str = "KDE Plasma does not find this key with your keyboard layout";
 const STOPPED: &str = "the desktop stopped asking";
+const OTHERS: &str = "the desktop has other keys for it";
+const FOLLOWED: &str = "Settings show them now";
 const OTHER_KEYS: &str = "choose other keys in Settings";
 
 /// KWin looks for the character that Shift makes of a key, such as `@`, and takes the digit without a word.
@@ -320,6 +325,7 @@ async fn serve_all(
         wish,
         ends: 0,
     };
+    me.desk.note_choice(&me.wish);
     loop {
         let ended = match me.connect().await {
             Ok((front, signals)) => {
@@ -428,7 +434,7 @@ impl Shortcuts {
                     }
                 }
                 newer = self.wanted.recv() => {
-                    self.wish.take(newer.ok_or(Ended)?);
+                    self.desk.hear(&mut self.wish, newer.ok_or(Ended)?);
                     return Ok(());
                 }
             }
@@ -455,7 +461,7 @@ impl Shortcuts {
         }
         while self.wish.chosen.is_empty() {
             tokio::select! {
-                newer = self.wanted.recv() => self.wish.take(newer.ok_or(Ended)?),
+                newer = self.wanted.recv() => self.desk.hear(&mut self.wish, newer.ok_or(Ended)?),
                 _ = next_change(&mut self.watch) => {}
             }
         }
@@ -550,7 +556,7 @@ impl Shortcuts {
                             tell(shell, refused(*id, what, "answer its dialog first").1);
                         }
                     }
-                    wish.take(newer);
+                    desk.hear(wish, newer);
                     is_old = true;
                 }
                 change = next_change(watch) => {
@@ -623,7 +629,7 @@ impl Shortcuts {
         loop {
             tokio::select! {
                 newer = self.wanted.recv() => {
-                    self.wish.take(newer.ok_or(Ended)?);
+                    self.desk.hear(&mut self.wish, newer.ok_or(Ended)?);
                     return Ok(None);
                 }
                 Some(key) = signals.pressed.next() => press(shell, front, &key),
@@ -658,6 +664,26 @@ impl Shortcuts {
 }
 
 impl Desk {
+    /// The settings are saved a moment later, and the program can end at any time after that. So the notes
+    /// are first.
+    fn hear(&self, wish: &mut Wish, newer: Wish) {
+        self.note_choice(&newer);
+        wish.take(newer);
+    }
+
+    fn note_choice(&self, wish: &Wish) {
+        let mut chosen = wish.keys.clone();
+        chosen.retain(|(id, _)| wish.chosen.contains(id));
+        note_chosen(&self.known, &chosen);
+        // What was said about these keys before is no news of those that work until now.
+        for (id, key) in chosen {
+            let before = noted_entry(&self.known, id);
+            if before.is_some_and(|(_, keys)| keys != portal_trigger(&key)) {
+                note_works(&self.known, id);
+            }
+        }
+    }
+
     /// Makes the shortcuts of the desktop those of the wish, as far as it lets us. It is asked for what
     /// it has taken already, which needs no question, and for the chosen ones. The others wait.
     async fn bind(
@@ -683,6 +709,9 @@ impl Desk {
     ) -> Option<Bound> {
         let Wish { keys, chosen, .. } = wish;
         // Without a session the notes tell what the desktop took.
+        if before.is_none() {
+            note_followed(&self.known, keys);
+        }
         let before = before.cloned().unwrap_or_else(|| Bound {
             entries: taken(&self.known, keys),
             ..Bound::default()
@@ -705,9 +734,9 @@ impl Desk {
         // Those of a dialog that was answered after the last run.
         let gnome = (!waiting.is_empty()).then(|| (self.gnome)()).flatten();
         let (late, waiting) = found_in(&gnome, waiting);
-        // The program ended during the dialog about them.
-        let (cut, waiting): (Keys, Keys) =
-            (waiting.iter()).partition(|key| is_asked(&self.known, key));
+        // The program or the portal ended before the answer about them.
+        let (mut cut, waiting): (Keys, Keys) =
+            (waiting.iter()).partition(|key| asked_name(&self.known, key).is_some());
         self.wait(waiting, news);
         if asked.is_empty()
             && late.is_empty()
@@ -728,24 +757,44 @@ impl Desk {
             Ok(()) => (self.memory(front).await, front.kind()),
             Err(_) => (None, front.kind()),
         };
+        // The same keys as before were chosen once more, under a new name. Others that the desktop has for
+        // that name count only where these do not work any more.
+        let has_keys = |e: &Entry| {
+            let mut known = memory.iter().flatten();
+            known.any(|(name, shown)| *name == e.name && !shown.is_empty())
+        };
+        let given = |e: Entry| match self.given(&(e.id, e.key), &memory) {
+            Some(given) if given.key == e.key => Some(given),
+            Some(_) if !has_keys(&e) => {
+                cut.push((e.id, e.key));
+                None
+            }
+            _ => Some(e),
+        };
+        let had = had.into_iter().filter_map(given).collect();
         let mut had = self.still_there(had, &memory, news);
         // It is another desktop when its settings do not have them now.
         let (late, waiting) = found_in(&memory, late.iter().map(|e| (e.id, e.key)).collect());
         had.extend(late);
         self.wait(waiting, news);
-        // GNOME's dialog is still there, and its answer counts at a later start.
-        let before_cut = |(id, _): &(u16, Hotkey)| match kind {
-            Kind::Plasma => self.older(*id, &memory, keys),
-            _ => None,
-        };
-        let (cut, waiting): (Keys, Keys) = cut.iter().partition(|key| before_cut(key).is_some());
+        let (mut old, mut lost, mut waiting) = (Vec::new(), Vec::<Lost>::new(), Keys::new());
+        for key in &cut {
+            let (id, wished) = *key;
+            let others = || keys.iter().filter(|key| !cut.contains(key));
+            if let Some(entry) = self.given(key, &memory) {
+                if entry.key != wished {
+                    lost.push((id, OTHERS, FOLLOWED));
+                }
+                had.push(entry);
+            } else if let Some(entry) = self.older(key, kind, &memory, others()) {
+                lost.push((id, STOPPED, ASK_AGAIN));
+                old.push(entry.clone());
+                had.push(entry);
+            } else {
+                waiting.push(*key);
+            }
+        }
         self.wait(waiting, news);
-        let mut old: Vec<Entry> = cut.iter().filter_map(before_cut).collect();
-        had.extend(old.iter().cloned());
-        let mut lost: Vec<Lost> = cut
-            .iter()
-            .map(|(id, _)| (*id, STOPPED, ASK_AGAIN))
-            .collect();
         if asked.is_empty() && lost.is_empty() {
             return self.bind_known(front, started, had, &memory, news).await;
         }
@@ -770,9 +819,6 @@ impl Desk {
             // Plasma forgets at the answer what it is not asked for, also when that is no.
             if kind == Kind::Plasma {
                 entries.extend(kept.iter().cloned());
-                let mut asked = asked.clone();
-                asked.retain(|(id, _)| kept.iter().any(|e| e.id == *id));
-                note_asked(&self.known, &asked);
             }
             let first = entries.len();
             entries.extend((asked.iter()).map(|(id, key)| self.name(*id, *key, &memory)));
@@ -780,7 +826,6 @@ impl Desk {
                 Ok(()) => self.ask(front, entries, first).await,
                 Err(refusal) => Err(refusal),
             };
-            note_asked(&self.known, &Keys::new());
             let refusal = match answer {
                 Ok((entries, answer)) if first == had.len() && lost.is_empty() => {
                     return Some(self.accept(entries, &answer, chosen, kind, news));
@@ -799,6 +844,9 @@ impl Desk {
                 .filter(|(id, _)| !had.iter().any(|e| e.id == *id));
             let lose: Keys = lose.copied().collect();
             note_told(&self.known, &lose);
+            if refusal == Refusal::Declined {
+                note_refused(&self.known, &lose);
+            }
             lost.extend(lose.iter().map(|(id, _)| match refusal {
                 Refusal::Declined => (*id, DECLINED, ASK_AGAIN),
                 Refusal::Failed => (*id, "the desktop refused it", by_hand(*id)),
@@ -817,18 +865,40 @@ impl Desk {
         }
         let mut rest = News::new();
         let bound = (self.bind_known(front, started, had, &memory, &mut rest)).await;
-        note_asked(&self.known, &Keys::new());
         news.extend(lost_news(&lost, &old, bound.as_ref(), rest));
         bound
     }
 
+    /// What the desktop has given for these keys while nobody listened, which can be other ones.
+    fn given(&self, wished: &(u16, Hotkey), memory: &Option<Known>) -> Option<Entry> {
+        let (id, key) = *wished;
+        let name = asked_name(&self.known, wished)?;
+        let mut memory = memory.iter().flatten();
+        let (_, shown) = memory.find(|(known, shown)| *known == name && !shown.is_empty())?;
+        let key = read_trigger(shown).unwrap_or(key);
+        // It was not asked for a name from before.
+        let is_new = noted_entry(&self.known, id).is_none_or(|(before, _)| before != name);
+        (is_new || key == wished.1).then_some(Entry { id, name, key })
+    }
+
     /// The shortcut as the desktop still has it from before a change that nobody has allowed. Not when the
-    /// `keys` are those of the other one now.
-    fn older(&self, id: u16, memory: &Option<Known>, keys: &Keys) -> Option<Entry> {
+    /// keys are those of one of the `others`.
+    fn older<'a>(
+        &self,
+        wished: &(u16, Hotkey),
+        kind: Kind,
+        memory: &Option<Known>,
+        mut others: impl Iterator<Item = &'a (u16, Hotkey)>,
+    ) -> Option<Entry> {
+        let (id, _) = *wished;
         let (name, _) = noted_entry(&self.known, id)?;
+        // GNOME's dialog is still there, and its answer counts at a later start.
+        if kind == Kind::Gnome && asked_name(&self.known, wished).as_ref() != Some(&name) {
+            return None;
+        }
         let (_, shown) = memory.iter().flatten().find(|(known, _)| *known == name)?;
         let key = read_trigger(shown)?;
-        let is_free = !keys.iter().any(|(_, wished)| *wished == key);
+        let is_free = !others.any(|(_, other)| *other == key);
         is_free.then_some(Entry { id, name, key })
     }
 
@@ -936,6 +1006,7 @@ impl Desk {
         entries: Vec<Entry>,
         had: usize,
     ) -> Result<(Vec<Entry>, Answer), Refusal> {
+        note_asked(&self.known, &entries[had..]);
         let answer = front.bind(&entries, true).await?;
         // It knows a name from an earlier time and has asked nobody.
         let is_stale = |(entry, shown): (&Entry, &Option<String>)| {
@@ -951,6 +1022,7 @@ impl Desk {
         };
         let renewed: Vec<Entry> = entries.iter().enumerate().map(renewed).collect();
         front.start().await?;
+        note_asked(&self.known, &renewed[had..]);
         let second = front.bind(&renewed, true).await?;
         let mut shown = renewed.iter().zip(&second.shown).skip(had);
         if !second.at_once || !shown.any(is_stale) {
@@ -963,6 +1035,7 @@ impl Desk {
         };
         let entries: Vec<Entry> = entries.into_iter().enumerate().map(plain).collect();
         front.start().await?;
+        note_asked(&self.known, &entries[had..]);
         let answer = front.bind(&entries, true).await?;
         Ok((entries, answer))
     }
@@ -1033,6 +1106,7 @@ impl Desk {
             }
         }
         note_taken(&self.known, &bound.entries);
+        note_given(&self.known, &bound.entries);
         for entry in &bound.entries {
             if bound.working.contains(&entry.id) {
                 note_works(&self.known, entry.id);

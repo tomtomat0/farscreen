@@ -487,7 +487,10 @@ impl Inner {
                     .ok_or_else(|| ShellError::Asset(image.to_owned()))
                     .and_then(|ico| Picture::for_tray(image, &ico));
                 match read {
-                    Ok(pictures) => {
+                    Ok(mut pictures) => {
+                        if theme::is_panel_unknown() {
+                            pictures.iter_mut().for_each(Picture::outline);
+                        }
                         let pictures = Arc::new(pictures);
                         let mut all = self.system.pictures.borrow_mut();
                         all.insert(image, pictures.clone());

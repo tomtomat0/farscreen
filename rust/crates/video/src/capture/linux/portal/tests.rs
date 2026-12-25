@@ -34,12 +34,13 @@ static TURN: Mutex<()> = Mutex::new(());
 const REQUEST: &str = "org.freedesktop.portal.Request";
 const SESSION: &str = "org.freedesktop.portal.Session";
 
-/// Knows no services, so that the portal of this computer is never started.
+/// Knows no services but those that a test puts there, so that the portal of this computer is never started.
 const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
   <type>session</type>
-  <listen>ADDRESS</listen>
+  <listen>unix:path=FOLDER/bus</listen>
+  <servicedir>FOLDER/services</servicedir>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -72,6 +73,8 @@ struct Manners {
     broken: bool,
     /// It is there, but does not get to answering.
     busy: bool,
+    /// The same, but only for what begins a session.
+    frozen: bool,
     /// Before it says what it offers.
     delay: Duration,
     /// How often it cannot begin a session.
@@ -99,10 +102,11 @@ impl Desktop {
         let turn = TURN.lock();
         let folder = std::env::temp_dir().join(format!("farscreen-desktop-{}", next_id()));
         let folder = folder.with_extension(std::process::id().to_string());
-        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(folder.join("services")).unwrap();
         let address = format!("unix:path={}/bus", folder.display());
         let config = folder.join("bus.conf");
-        std::fs::write(&config, BUS_CONFIG.replace("ADDRESS", &address)).unwrap();
+        let place = folder.to_str().unwrap();
+        std::fs::write(&config, BUS_CONFIG.replace("FOLDER", place)).unwrap();
         let mut daemon = Command::new("dbus-daemon")
             .args([
                 "--nofork",
@@ -144,6 +148,22 @@ impl Desktop {
 
     fn answers(&self, answer: Answer) {
         self.manners.lock().answer = answer;
+    }
+
+    /// The portal ends. From then on this file appears when somebody has it started again.
+    fn portal_ends(&self) -> PathBuf {
+        let started = self.folder.join("started");
+        let service = format!(
+            "[D-BUS Service]\nName={PORTAL}\nExec=/usr/bin/touch {}\n",
+            started.display()
+        );
+        std::fs::write(self.folder.join("services/portal.service"), service).unwrap();
+        self.runtime.as_ref().unwrap().block_on(async {
+            let daemon = zbus::fdo::DBusProxy::new(&self.bus).await.unwrap();
+            daemon.reload_config().await.unwrap();
+            self.bus.release_name(PORTAL).await.unwrap();
+        });
+        started
     }
 
     /// Waits for what the portal is told next.
@@ -350,6 +370,10 @@ async fn reply(
                 ("AvailableCursorModes", Value::from(7u32)),
             ]);
             let _ = bus.reply(&header, &all).await;
+        }
+        "CreateSession" if manners.lock().frozen => {
+            let name = "org.freedesktop.DBus.Error.NoReply";
+            bus.reply_error(&header, name, &"too late").await.unwrap();
         }
         "CreateSession" => {
             bus.reply(&header, &request).await.unwrap();
@@ -736,9 +760,17 @@ fn a_portal_that_is_only_slow_is_not_called_missing() {
     desktop.manners.lock().busy = true;
     let failure = end(&open(Choice::Last));
     assert!(
-        matches!(failure, Some(VideoError::System { .. })),
+        matches!(failure, Some(VideoError::NoAnswer(_))),
         "{failure:?}"
     );
+    // Where nobody was asked, what was shared before can be tried again.
+    keep_token(Choice::Last, Some("old"));
+    let failure = end(&open_again(Choice::Last));
+    assert!(
+        matches!(failure, Some(VideoError::Interrupted(_))),
+        "{failure:?}"
+    );
+    assert!(has_last());
     let late = std::io::Error::from(std::io::ErrorKind::TimedOut);
     assert!(is_slow(&late.into()));
     assert!(!is_slow(&zbus::Error::InterfaceNotFound));
@@ -759,6 +791,34 @@ fn the_end_of_the_portal_ends_the_wait() {
     let capture = open(Choice::Last);
     let missing = end(&capture).unwrap().to_string();
     assert!(missing.contains("xdg-desktop-portal"), "{missing}");
+}
+
+/// When the desktop ends, a portal that begins anew would be in the way of that.
+#[test]
+fn nobody_starts_the_portal_again_to_say_goodbye() {
+    let desktop = Desktop::new();
+    let capture = open(Choice::Last);
+    desktop.hears("select 3 token - persist 2 cursor 2");
+    desktop.hears("start");
+    let started = desktop.portal_ends();
+    assert!(matches!(end(&capture), Some(VideoError::System { .. })));
+    assert!(!started.exists(), "for the end of the session");
+    drop(capture);
+
+    // The same in the moment before the end of the portal is known.
+    let desktop = {
+        drop(desktop);
+        Desktop::new()
+    };
+    let runtime = runtime().unwrap();
+    let talk = runtime.block_on(Talk::prepare(Choice::New, true)).unwrap();
+    let started = desktop.portal_ends();
+    runtime.block_on(talk.cancel());
+    assert!(!started.exists(), "for the end of the dialog");
+
+    // Whoever wants to share does start it.
+    let _capture = open(Choice::Last);
+    assert!(within(5000, || started.exists()));
 }
 
 /// The dialog of wlroots is open before "Start".
@@ -810,6 +870,29 @@ fn a_desktop_without_a_portal_is_told_apart() {
     runtime.block_on(bus.release_name(PORTAL)).unwrap();
     assert!(within(3000, || offer().is_some()));
     assert_eq!(offer(), Some(None));
+}
+
+/// It would be said that the portal has to be installed, or that there is no extra screen.
+#[test]
+fn a_portal_that_stands_still_is_not_taken_for_a_missing_one() {
+    let desktop = Desktop::new();
+    desktop.manners.lock().busy = true;
+    assert!(!within(500, || offer().is_some()));
+    desktop.manners.lock().busy = false;
+    assert!(within(3000, || offer().is_some()));
+    assert!(offer().unwrap().is_some());
+}
+
+/// Also while the desktop's part of it is only just woken. Logging out would not help then.
+#[test]
+fn a_portal_that_stands_still_is_not_taken_for_one_that_does_not_work() {
+    let desktop = Desktop::new();
+    desktop.manners.lock().frozen = true;
+    for asleep in [false, true] {
+        desktop.manners.lock().asleep = asleep;
+        let err = end(&open(Choice::Last));
+        assert!(matches!(err, Some(VideoError::NoAnswer(_))), "{err:?}");
+    }
 }
 
 fn spec(choice: Choice) -> PipelineSpec {
@@ -1517,6 +1600,38 @@ fn shared(log: &Log) -> usize {
         .iter()
         .filter(|e| matches!(e, VideoEvent::SourceShared(..)));
     shared.count()
+}
+
+/// Until then the receiver sees black. The source may be still, so nothing else would bring the picture.
+#[test]
+#[ignore = "needs PipeWire"]
+fn a_first_picture_that_comes_late_takes_the_place_of_black() {
+    let desktop = Desktop::with_pipewire();
+    for (pacing, late) in [(Pacing::Live, 2500), (Pacing::Constant, 6000)] {
+        let name = format!("late-{late}");
+        let source = Producer::new(&desktop, &name);
+        // Nobody gets this one, see below.
+        source.show(64, 48, GREEN);
+        desktop.answers(Answer::Yes(desktop.node(&name), "one"));
+        let engine = VideoEngine::new();
+        let log = Log::default();
+        let sink = Arc::clone(&log);
+        crate::portal::may_ask(Choice::Last);
+        let spec = PipelineSpec {
+            pacing,
+            ..spec(Choice::Last)
+        };
+        let pipeline = engine.start(spec, move |event| sink.lock().push(event));
+        let pipeline = pipeline.unwrap();
+        assert!(within(5000, || shared(&log) == 1));
+        std::thread::sleep(Duration::from_millis(late));
+        let before = brightness(&log);
+        assert!(is_near(before, 16), "{pacing:?}: {before}");
+        source.show(64, 48, RED);
+        assert!(within(3000, || is_near(brightness(&log), 63)));
+        pipeline.stop();
+        let_go(Choice::Last);
+    }
 }
 
 /// GNOME's extra screen came without any picture once. What was sent before must not go on by its name.

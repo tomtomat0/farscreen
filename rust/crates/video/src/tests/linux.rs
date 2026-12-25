@@ -72,6 +72,67 @@ pub(super) fn paint_noise(running: &AtomicBool, tell: &Sender<isize>) {
     }
 }
 
+/// Encoders that do not answer in time are there all the same, and the next try finds them.
+#[test]
+#[ignore = "holds up every encoder"]
+fn a_computer_that_stands_still_is_not_taken_for_one_without_encoders() {
+    let engine = VideoEngine::new();
+    let mut spec = spec(None);
+    spec.encoder = EncoderChoice::Software;
+    crate::faults::hold_events(true);
+    crate::catalog::forget();
+    let log = super::Log::default();
+    let sink = Arc::clone(&log);
+    let add = move |event| sink.lock().push((Instant::now(), event));
+    let pipeline = engine.start(spec.clone(), add).unwrap();
+    let failed = within(40_000, || failure(&log).is_some());
+    crate::faults::hold_events(false);
+    assert!(failed);
+    let (_, err) = failure(&log).unwrap();
+    assert!(matches!(err, VideoError::Busy(_)), "{err}");
+    pipeline.stop();
+    // Those that were tested come back within a moment.
+    pause(3000);
+    let (pipeline, _) = start(&engine, spec);
+    pipeline.stop();
+}
+
+/// Every encoder that hangs keeps threads and pictures, on a computer that is short of both.
+#[test]
+#[ignore = "takes a minute"]
+fn a_computer_that_stands_still_does_not_collect_hanging_encoders() {
+    let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    let engine = VideoEngine::new();
+    let mut spec = spec(None);
+    spec.encoder = EncoderChoice::Software;
+    let (pipeline, log) = start(&engine, spec.clone());
+    crate::faults::hold_events(true);
+    pause(35_000);
+    let before = threads();
+    pause(25_000);
+    let after = threads();
+    // Not even a test, so this is over at once.
+    let other = super::Log::default();
+    let sink = Arc::clone(&other);
+    let add = move |event| sink.lock().push((Instant::now(), event));
+    let second = engine.start(spec.clone(), add).unwrap();
+    let is_busy = || matches!(failure(&other), Some((_, VideoError::Busy(_))));
+    let is_busy = within(3000, is_busy);
+    crate::faults::hold_events(false);
+    second.stop();
+    assert!(is_busy);
+    // The next start finds them again, whatever was listed before.
+    pause(500);
+    start(&engine, spec).0.stop();
+    assert!(after <= before, "{before} threads, then {after}");
+    assert!(failure(&log).is_none());
+    // All come back, and the picture goes on.
+    let count = frames(&log).len();
+    assert!(within(20_000, || frames(&log).len() > count + 10));
+    assert!(within(5000, || threads() < before));
+    pipeline.stop();
+}
+
 /// White, yellow, cyan, green, magenta, red, blue and black, and what BT.709 with limited range
 /// makes of them.
 const BARS: [(u32, [u8; 3]); 8] = [

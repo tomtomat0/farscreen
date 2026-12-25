@@ -265,12 +265,18 @@ impl VideoEngine {
     /// Every H.264 encoder of this computer in the order `EncoderChoice::Auto` tries them for
     /// `source`. The first call in a process can take more than a second, because Windows wakes
     /// every graphics card for it, and on Linux each encoder is tried out; without it that second
-    /// is part of the first start. Later calls take a few milliseconds.
+    /// is part of the first start. Later calls take a few milliseconds. Where the computer is only too
+    /// busy for its encoders, this fails with `VideoError::Busy`.
     pub fn encoders(source: Option<CaptureTarget>) -> Result<Vec<EncoderInfo>> {
         let _runtime = Runtime::enter()?;
         let adapters = adapters()?;
         let home = adapter_of(source, &adapters).map(|adapter| adapter.id);
-        Ok(catalog::encoders(&adapters, home))
+        let found = catalog::encoders(&adapters, home);
+        #[cfg(target_os = "linux")]
+        if let Some(busy) = catalog::busy().filter(|_| found.is_empty()) {
+            return Err(busy);
+        }
+        Ok(found)
     }
 
     /// Closes the encoder that a stopped pipeline may have left for the next one, and waits up to

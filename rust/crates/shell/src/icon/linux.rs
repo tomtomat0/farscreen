@@ -5,6 +5,8 @@ use crate::error::{Result, ShellError};
 
 /// Sizes that trays ask for, up to twice the usual ones.
 const TRAY_SIZES: [i32; 5] = [16, 22, 24, 32, 48];
+/// The ink of the icons for light panels.
+const OUTLINE: [f32; 3] = [22.0, 24.0, 29.0];
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Picture {
@@ -63,6 +65,36 @@ impl Picture {
         })
     }
 
+    /// Draws a dark line around a light picture, which hides on dark ground and shows it on light ground.
+    pub fn outline(&mut self) {
+        // One pixel for the usual sizes, and more for bigger ones.
+        let line = (self.width / 24).max(1);
+        let (width, height, from) = (self.width, self.height, self.rgba.clone());
+        let alpha = |x: i32, y: i32| match (0..width).contains(&x) && (0..height).contains(&y) {
+            true => f32::from(from[((y * width + x) * 4 + 3) as usize]) / 255.0,
+            false => 0.0,
+        };
+        for (at, pixel) in self.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (at as i32 % width, at as i32 / width);
+            let mut near = 0.0f32;
+            for (dx, dy) in (-line..=line).flat_map(|dx| (-line..=line).map(move |dy| (dx, dy))) {
+                let far = f32::hypot(dx as f32, dy as f32) - line as f32;
+                near = near.max(alpha(x + dx, y + dy) * (1.0 - far).clamp(0.0, 1.0));
+            }
+            // The picture lies on the line.
+            let own = alpha(x, y);
+            let all = own + near * (1.0 - own);
+            if all == 0.0 {
+                continue;
+            }
+            for (colour, dark) in pixel.iter_mut().zip(OUTLINE) {
+                let mixed = f32::from(*colour) * own + dark * (all - own);
+                *colour = (mixed / all).round() as u8;
+            }
+            pixel[3] = (all * 255.0).round() as u8;
+        }
+    }
+
     /// As a StatusNotifierItem has it: ARGB in network byte order.
     pub fn argb(&self) -> Vec<u8> {
         let mut data = self.rgba.clone();
@@ -105,5 +137,37 @@ mod tests {
         assert!(picture.rgba[4..].iter().all(|b| *b == 0));
         assert_eq!(picture.argb()[..4], [a, r, g, b]);
         assert!(Picture::for_tray("test", b"no icon").is_err());
+    }
+    /// On a light panel only the line is seen, on a dark one only the picture.
+    #[test]
+    fn an_outlined_picture_is_seen_on_every_ground() {
+        for (size, line) in [(22, 1), (24, 1), (48, 2)] {
+            // White from here to the end of the middle row.
+            let start = 8;
+            let mut rgba = vec![0; (size * size * 4) as usize];
+            let row = size / 2 * size;
+            for x in start..size {
+                let at = ((row + x) * 4) as usize;
+                rgba[at..at + 4].fill(255);
+            }
+            let (width, height) = (size, size);
+            let mut picture = Picture {
+                width,
+                height,
+                rgba,
+            };
+            picture.outline();
+            let pixel = |x: i32, y: i32| &picture.rgba[((y * size + x) * 4) as usize..][..4];
+            assert_eq!(pixel(size - 1, size / 2), [255; 4]);
+            for near in [(start - line, size / 2), (size - 1, size / 2 - line)] {
+                assert_eq!(pixel(near.0, near.1), [22, 24, 29, 255], "{size}");
+            }
+            for far in [
+                (start - line - 1, size / 2),
+                (size - 1, size / 2 + line + 1),
+            ] {
+                assert_eq!(pixel(far.0, far.1), [0; 4], "{size}");
+            }
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! The sessions with fakes of everything they talk to. Nothing here touches the network.
 
+mod cut;
 mod live;
 mod media;
 mod mirror;

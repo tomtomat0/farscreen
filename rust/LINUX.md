@@ -30,7 +30,7 @@ named here. The rules in "Port rules" bind everybody who changes a crate that ha
 | Screen capture, X11 | XCB through `x11rb`: RandR monitors and top-level windows, MIT-SHM images, XFixes pointer. Ids `screen:<hash of output and EDID>` and `window:<XID>`. `sources::resolve` waits 0.3 s for the server, which another program may hold for itself, and then answers from memory |
 | Screen capture, Wayland | xdg-desktop-portal ScreenCast (`ashpd`) and PipeWire (GStreamer's `pipewiresrc`). The desktop's own dialog picks, so there is no list of windows. See "Portal sources" |
 | Which one | Wayland when `XDG_SESSION_TYPE=wayland` or `WAYLAND_DISPLAY` is set, else X11. `FARSCREEN_CAPTURE=x11` or `portal` overrides |
-| H.264 | GStreamer. Order: `vah264enc`/`vah264lpenc`, `nvh264enc`, `vaapih264enc`, then `x264enc`, `openh264enc`. An encoder counts only after it has encoded a test picture. One of a card that never comes back from that is not tried again; one in software is, as soon as its test has ended, because then the whole computer stood still. Bitrate changes and key frames on request while running |
+| H.264 | GStreamer. Order: `vah264enc`/`vah264lpenc`, `nvh264enc`, `vaapih264enc`, then `x264enc`, `openh264enc`. An encoder counts only after it has encoded a test picture. One of a card that never comes back from that is not tried again; one in software is, as soon as its test has ended, because then the whole computer stood still. As long as one in software is late, the error is `VideoError::Busy` and never the advice to install an encoder, and a pipeline that worked goes on trying for ten minutes instead of two. No more than three of one encoder hang at a time (`MAX_HANGING`); until one of them ends, it is not even tested. Bitrate changes and key frames on request while running |
 | AAC | GStreamer: `fdkaacenc`, `avenc_aac`, `voaacenc`, whichever is there; the encoder delay is taken off like on Windows |
 | JPEG | the crate `jpeg-encoder` |
 | Files played by us | ffmpeg only, through media's decoder (5.2, point 4). `codec::FileReader` reads only AIFF on Linux and answers `Unsupported` for everything else. The packages depend on ffmpeg. The setting "Convert files a device cannot play" does not switch this off, as nothing else decodes here |
@@ -38,7 +38,7 @@ named here. The rules in "Port rules" bind everybody who changes a crate that ha
 | Conversions | ffmpeg; order: nvenc, qsv, vaapi, amf, libx264, libopenh264, and one counts only after a test encode. The files are in `$XDG_CACHE_HOME/farscreen/convert` (else `~/.cache`), mode 0700, not in `/tmp`, which is often in memory |
 | Silence this computer | On PipeWire the mute switch of the output, as its monitor is taken before that. On PulseAudio, whose monitor follows the switch, an output of our own that leads nowhere (`farscreen_silent`) becomes the default. A marker file says which, so that the next start can undo it after a crash |
 | Clock | `CLOCK_MONOTONIC` for `Timestamp`, the same clock as `Instant` |
-| Tray | StatusNotifierItem over D-Bus (`ksni`). GNOME shows it only with an extension; without a tray host the panel opens as an ordinary window and closing it does not quit without saying so. It has pictures of its own (`tray-linux-*.ico`), for light and dark panels |
+| Tray | StatusNotifierItem over D-Bus (`ksni`). GNOME shows it only with an extension; without a tray host the panel opens as an ordinary window and closing it does not quit without saying so. It has pictures of its own (`tray-linux-*.ico`), for light and dark panels. XFCE, MATE and others do not tell the colour of their panel, so there the light one gets a dark line around it |
 | Windows and pages | GTK 3 and WebKitGTK 4.1. WebKitGTK is loaded when the first window opens, ended some time after the last one is hidden. Through GModule and not `dlopen`: that and GStreamer's loading of plugins would wait for each other for ever. Where it is missing, a GTK dialog names the package. Where the panel has a title bar, its page leaves out the pin and its own close button |
 | Hotkeys | X11: `XGrabKey` for the key that has the letter in the layout that the user has switched to. Wayland: the GlobalShortcuts portal where it exists. A portal that comes later is asked then. `shell/desktop-shortcuts` keeps what the desktop took and what the user was told. See "Shortcuts on Wayland" |
 | Remote input | X11: XTEST. Wayland: the RemoteDesktop portal, whose permission the user gives once. Refused while logind says that the screen is locked. GNOME drops characters that the keyboard layout has no key for and types another one for those that need Shift with AltGr, so there both are left out and named on the phone and in the panel (`input/linux/layout.rs`). GNOME says which layout is active only after the user has switched, and only while IBus runs; until then, after a layout was removed and added again or "one layout per window" was switched off while Farscreen runs, and where each window has its own, a character that another layout would turn into something else is left out too, and one that another layout lacks is typed and named. GNOME and KDE apply Caps Lock to what they type for us, so letters are turned around while its light in `/sys/class/leds` is on, unless the option `grp_led:caps` lets that light show the layout. KDE does so only for characters of the active layout, which its settings and its D-Bus list tell together (without a `kxkbrc`, the list and the `XKB_DEFAULT_*` of the session), and KWin 6.6.0 to 6.6.5 for none; before 6.6.0 it leaves out what that layout lacks (`input/linux/kwin.rs`) |
@@ -78,12 +78,15 @@ already: a start after Farscreen was ended meanwhile asks for it again, and afte
 is stored again, so that the next start sends nothing else.
 
 Sound alone is no share. A browser page gets nothing while the dialog is open and is named as connecting with the
-wish, while a receiver that fetches a stream keeps the sound. After a refusal the sound goes on for both
-(`back_to_sound` in sessions).
+wish, while a receiver that fetches a stream keeps the sound. After a refusal the sound goes on for both.
+The same way back (`go_back` in sessions) is for a receiver that has lost its connection, and with it the pipeline,
+while the dialog was open: after a refusal it takes up the source from before, without a dialog, and ends only if the
+desktop has stopped that. An answer in the dialog of another receiver counts for one that is still away, too.
 
 What is paused never shows the screen as it is now (every system): a change of the sound waits for the end of the
-pause, and a receiver that comes back gets its still stream again or a new one that starts black. The new one also
-where a dialog was open, which closes with the old. Where others get the same stream live, the paused receiver itself
+pause, and a receiver that comes back gets its still stream again or a new one that starts black. While a
+dialog is open, the still stream stays only if another receiver waits for the same dialog. Else the dialog closes with
+the connection and opens again with the next, and the new stream is black, also after a refusal. Where others get the same stream live, the paused receiver itself
 stands still and loads nothing until it goes on. One that refuses to pause goes on live, and the command says so.
 Choosing once more what is sent already ends no pause, also when "something new" is then called `screen:portal`. If
 that takes back a wish whose dialog is open, the picture turns black. So does that of a receiver that is paused only
@@ -108,6 +111,12 @@ the portal names. An empty picture that comes meanwhile is held back for a secon
 for as long as that portal does not run, and only a session starts it, so 0 is no refusal.
 
 While any dialog is open, the end of the session or of the portal ends the wait, as no answer would come.
+Whatever only says goodbye to a service (the portal, the screen saver) carries `NoAutoStart`: D-Bus would start one
+that has gone, in the middle of the end of the desktop.
+
+The portal can stand still for more than a minute without a crash. That is `VideoError::NoAnswer`, told as "does not
+answer right now", and what the portal offers then counts as not known yet, not as missing. The file dialog and
+remote input say the same then (`is_slow` in platform).
 
 When PipeWire ends, `pipewiresrc` does not say so, so the capture watches the connection itself. The
 end is then `VideoError::Interrupted` and not `SourceGone`: nobody has stopped anything, so engine
@@ -145,10 +154,13 @@ digits of a French keyboard, and letters where there is only a Russian layout. A
 takes what it finds in dconf with the wanted keys. The state lists the shortcuts that do not work
 (`idleShortcuts`), and Settings says so beside their keys.
 
-Plasma's dialog ends with Farscreen, and the settings have the new keys by then. So the notes say which keys
-were asked for in place of others (`asked`), and the next start goes back to the old ones. GNOME and Plasma
-give the same keys to both shortcuts and call one of them. The one that has them already keeps them, and the
-other one is refused.
+Plasma's dialog ends with Farscreen, and the settings have the new keys by then. The program can end at any
+moment of a change, so each choice is in the notes (`asked`) before anything else happens, also one that waits
+behind a dialog, and the id is added before the desktop is asked for it. The next start looks that id up: with
+keys the answer was yes, and else it goes back to the old keys and says so. In GNOME it goes back only when no
+dialog can be open. The line goes when the desktop has given the keys, or when a start finds the old ones in
+the settings. The file is replaced as a whole. GNOME and Plasma give the same keys to both shortcuts and call
+one of them. The one that has them already keeps them, and the other one is refused.
 
 The desktops, X11 and Windows look for the letter and not for its place, so Settings record the letter that
 the layout gives (`characterOf` in `src/ui/logic.ts`). Where that is no Latin one, the place on an American
@@ -221,4 +233,4 @@ CI builds on Ubuntu 22.04 for its glibc. The PipeWire 0.3 there cannot play the 
 `VideoError`, `CodecError`, `AudioError`, `RtcError` and `ShellError` keep their variants. Where the
 Windows variant carries a `windows::core::Error`, Linux has `System { what: &'static str, detail:
 String }` (`cfg(target_os = "linux")`), and `Device(String)` in `AudioError`.
-`VideoError::Refused`, `NeedsDialog`, `Missing` and `Interrupted` exist on Linux only.
+`VideoError::Refused`, `NeedsDialog`, `Missing`, `NoAnswer`, `Interrupted` and `Busy` exist on Linux only.

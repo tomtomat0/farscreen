@@ -10,6 +10,7 @@ use super::{EncoderInfo, forget};
 use crate::device::AdapterId;
 use crate::encoder;
 use crate::error::{Result, VideoError, catch};
+use crate::media::hanging;
 
 /// How long an encoder may take for its test picture. The first use of a sleeping graphics card
 /// takes about a second.
@@ -18,6 +19,12 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// Encoders that did not come back from their test. Trying again would only hang one more thread. Those in
 /// software are taken out again when they do come back: then it was the computer that stood still.
 static STUCK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Encoders in software whose last test took too long. They are there all the same.
+static LATE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// How many of one encoder in software may hang at the same time. Each keeps threads and pictures, and one more
+/// would only hang as well on a computer that stands still.
+const MAX_HANGING: usize = 3;
 
 /// Encoders of one kind have the same settings. In the order in which they are tried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -86,8 +93,24 @@ pub(crate) fn factory_of(info: &EncoderInfo) -> &str {
     name.rsplit_once('(').map_or(name, |(_, factory)| factory)
 }
 
+/// The error for a list without encoders, where only the computer is too busy for them.
+pub(crate) fn busy() -> Option<VideoError> {
+    LATE.lock().first().cloned().map(VideoError::Busy)
+}
+
+fn note_late(name: &str, is_late: bool) {
+    let mut late = LATE.lock();
+    late.retain(|late| late != name);
+    if is_late {
+        late.push(name.to_owned());
+    }
+}
+
 /// The error for an encoder that is not in the list any more, or for a list without any.
 pub(crate) fn gone(name: &str) -> VideoError {
+    if let Some(busy) = busy() {
+        return busy;
+    }
     let known = |factory| gst::ElementFactory::find(factory).is_some();
     VideoError::NoEncoder(if known("x264enc") || known("openh264enc") {
         format!("{name} is gone")
@@ -145,6 +168,10 @@ fn passes(
     if STUCK.lock().iter().any(|stuck| stuck == name) {
         return false;
     }
+    if !info.is_hardware() && hanging(name) >= MAX_HANGING {
+        note_late(name, true);
+        return false;
+    }
     let (sender, result) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let software = (!info.is_hardware()).then(|| name.clone());
     let thread = std::thread::Builder::new()
@@ -177,6 +204,10 @@ fn passes(
         }
         result
     });
+    if !info.is_hardware() {
+        let stalled = matches!(result, None | Some(Err(VideoError::EncoderStalled(_))));
+        note_late(name, stalled);
+    }
     match result {
         Some(Ok(())) => true,
         Some(Err(err)) => {
@@ -264,6 +295,7 @@ mod tests {
             Ok(())
         };
         assert!(!passes(&hanging, limit, hang));
+        assert!(!LATE.lock().contains(&hanging.name));
         assert!(since.elapsed() < Duration::from_secs(1));
         // Not even asked, also later.
         assert!(!passes(&hanging, limit, || unreachable!()));
@@ -281,8 +313,10 @@ mod tests {
             let _ = wait.recv();
             Err(VideoError::EncoderStalled("slow".into()))
         };
+        let is_late = || LATE.lock().contains(&soon.name);
         assert!(!passes(&soon, limit, hang));
         assert!(!passes(&soon, limit, || unreachable!()));
+        assert!(is_late() && matches!(gone("slow"), VideoError::Busy(_)));
         let since = Timestamp::now();
         drop(go_on);
         let end = std::time::Instant::now() + Duration::from_secs(5);
@@ -293,12 +327,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let relisted = |since| KNOWN.lock().wanted.is_some_and(|wanted| wanted >= since);
         assert!(relisted(since));
+        assert!(is_late(), "until the next test");
         assert!(passes(&soon, limit, || Ok(())));
+        assert!(!is_late());
         // One that gives up by itself.
         let since = Timestamp::now();
         let stalled = || Err(VideoError::EncoderStalled("slow".into()));
         assert!(!passes(&soon, limit, stalled));
-        assert!(relisted(since));
+        assert!(relisted(since) && is_late());
         assert!(passes(&soon, limit, || Ok(())));
+        // One that is broken.
+        let broken = || Err(VideoError::BadPicture("test"));
+        assert!(!passes(&soon, limit, broken) && !is_late());
     }
 }

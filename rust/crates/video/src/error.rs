@@ -31,6 +31,10 @@ pub enum VideoError {
     #[cfg(target_os = "linux")]
     #[error("the desktop's part of the portal does not work")]
     Asleep,
+    /// The portal is there, but took too long to answer. It can stand still for more than a minute.
+    #[cfg(target_os = "linux")]
+    #[error("the desktop's portal did not answer in time: {0}")]
+    NoAnswer(String),
     /// Somebody said no in the desktop's own dialog.
     #[cfg(target_os = "linux")]
     #[error("sharing the screen was not allowed")]
@@ -49,6 +53,11 @@ pub enum VideoError {
     SourceGone,
     #[error("the encoder {0} accepted no frames or returned none for too long")]
     EncoderStalled(String),
+    /// There are encoders in software, but they did not answer in time. They only get that slow with the
+    /// whole computer, so another try later helps.
+    #[cfg(target_os = "linux")]
+    #[error("the encoder {0} did not answer in time, so this computer is too busy")]
+    Busy(String),
     #[error("no H.264 encoder works on this computer (last error: {0})")]
     NoEncoder(String),
     /// A producer made a mistake, see [`FrameFeed`](crate::FrameFeed).
@@ -68,6 +77,14 @@ impl VideoError {
             Self::Windows { source, .. } => Some(source.code()),
             _ => None,
         }
+    }
+
+    /// The computer is too slow for its encoders at the moment.
+    pub(crate) fn is_busy(&self) -> bool {
+        #[cfg(windows)]
+        return false;
+        #[cfg(target_os = "linux")]
+        return matches!(self, Self::Busy(_));
     }
 
     /// An encoder that says this will never work, however often it is asked. That is what NVIDIA's

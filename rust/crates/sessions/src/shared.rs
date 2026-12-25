@@ -295,10 +295,9 @@ impl StreamLease {
         self.entry.asked.get()
     }
 
-    /// It repeats the picture at which it was paused, and nobody else watches it. Not while the desktop
-    /// asks what it shall show next: that ends with whoever wants to know.
+    /// It repeats the picture at which it was paused, and nobody else watches it.
     pub fn is_still(&self) -> bool {
-        self.entry.paused.get() && !self.asked() && self.sole() && self.stream().is_some()
+        self.entry.paused.get() && self.sole() && self.stream().is_some()
     }
 
     /// What the stream shows, also when that has changed since the holder last heard of it.

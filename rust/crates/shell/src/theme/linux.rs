@@ -20,7 +20,7 @@ impl Theme {
                 ThemeChoice::Light => false,
                 ThemeChoice::System => dark,
             },
-            dark_taskbar: dark || !follows_scheme(&desktop),
+            dark_taskbar: dark || panel(&desktop) != Panel::LikeWindows,
             choice,
         }
     }
@@ -41,12 +41,32 @@ impl Theme {
     }
 }
 
-/// Whether the panel with the tray is light on a light desktop. That of GNOME is always black, and
-/// most others are dark unless the user changes them; nobody can be asked.
-fn follows_scheme(desktop: &str) -> bool {
-    desktop
-        .split(':')
-        .any(|d| matches!(d, "KDE" | "LXQt" | "Budgie" | "X-Cinnamon"))
+/// The panel with the tray.
+#[derive(Debug, PartialEq)]
+enum Panel {
+    /// Light on a light desktop.
+    LikeWindows,
+    Black,
+    /// The panels of XFCE and MATE have the colours of their theme or of the user, whatever the windows have,
+    /// and nobody can be asked.
+    Unknown,
+}
+
+fn panel(desktop: &str) -> Panel {
+    let is = |names: &[&str]| desktop.split(':').any(|d| names.contains(&d));
+    if is(&["KDE", "LXQt", "Budgie", "X-Cinnamon"]) {
+        Panel::LikeWindows
+    } else if is(&["GNOME"]) {
+        Panel::Black
+    } else {
+        Panel::Unknown
+    }
+}
+
+/// Whether the tray icon has to be seen on light and dark ground alike.
+pub(crate) fn is_panel_unknown() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    panel(&desktop) == Panel::Unknown
 }
 
 /// Without the portal, dark is what the theme of GTK says.
@@ -73,7 +93,11 @@ mod tests {
         ] {
             assert_eq!(Theme::new(choice, system).dark, dark, "{choice:?} {system}");
         }
-        assert!(follows_scheme("KDE"));
-        assert!(!follows_scheme("ubuntu:GNOME") && !follows_scheme(""));
+        assert_eq!(panel("KDE"), Panel::LikeWindows);
+        assert_eq!(panel("Budgie:GNOME"), Panel::LikeWindows);
+        assert_eq!(panel("ubuntu:GNOME"), Panel::Black);
+        for desktop in ["XFCE", "MATE", "sway", ""] {
+            assert_eq!(panel(desktop), Panel::Unknown);
+        }
     }
 }

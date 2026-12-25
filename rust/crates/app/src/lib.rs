@@ -80,6 +80,13 @@ struct Ready {
 /// Runs Farscreen and returns the exit code.
 pub fn run() -> i32 {
     #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        use std::io::Write;
+        // Who asks may not wait for the answer, and `println` would panic then.
+        let _ = writeln!(std::io::stdout(), "Farscreen {VERSION}");
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
     linux::set_up_memory();
     let args = Args::parse(std::env::args().skip(1));
     let profile = Profile::new(&args);

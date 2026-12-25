@@ -6,6 +6,7 @@ use std::time::Duration;
 use zbus::connection::Builder;
 use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
+use zbus::proxy::MethodFlags;
 use zbus::{Connection, Proxy};
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
@@ -48,6 +49,22 @@ pub(crate) async fn portal_version(bus: &Connection, interface: &str) -> zbus::R
     portal_property(bus, interface, "version").await
 }
 
+/// What to say when the portal stands still, which it can do for more than a minute.
+pub(crate) const NO_ANSWER: &str = "Your desktop does not answer right now. Try again in a minute.";
+
+/// Whether a service that is there did not answer in time, or not at all.
+pub(crate) fn is_slow(err: &zbus::Error) -> bool {
+    use zbus::fdo::Error::{NoReply, TimedOut, Timeout};
+    match err {
+        zbus::Error::InputOutput(err) => err.kind() == io::ErrorKind::TimedOut,
+        zbus::Error::FDO(err) => matches!(**err, NoReply(_) | TimedOut(_) | Timeout(_)),
+        zbus::Error::MethodError(name, ..) => ["NoReply", "TimedOut", "Timeout"]
+            .iter()
+            .any(|end| name.as_str().strip_prefix("org.freedesktop.DBus.Error.") == Some(end)),
+        _ => false,
+    }
+}
+
 /// A number among the properties of a portal interface.
 pub(crate) async fn portal_property(
     bus: &Connection,
@@ -58,6 +75,15 @@ pub(crate) async fn portal_property(
     let proxy = Proxy::new(bus, PORTAL, PORTAL_PATH, "org.freedesktop.DBus.Properties").await?;
     let value: zbus::zvariant::OwnedValue = proxy.call("Get", &(interface, name)).await?;
     Ok(u32::try_from(value)?)
+}
+
+/// Closes the session with this path. Never starts a portal that has gone: when the desktop ends, that would
+/// be in the way.
+pub(crate) async fn end_session(bus: &Connection, path: &str) -> zbus::Result<()> {
+    let session = Proxy::new(bus, PORTAL, path, "org.freedesktop.portal.Session").await?;
+    let flags = MethodFlags::NoAutoStart.into();
+    let closed = session.call_with_flags::<_, _, ()>("Close", flags, &());
+    closed.await.map(drop)
 }
 
 /// Waits until the program that owns `name` now has gone. Create it before the call whose answer

@@ -1055,6 +1055,16 @@ impl Worker {
         let info = self.current.clone();
         let name = info.as_ref().map(|info| info.name.clone());
         let name = name.unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let err = match err {
+            // Nothing but the computer holds up one in software. Where others are late, it holds up all.
+            VideoError::EncoderStalled(name)
+                if info.as_ref().is_some_and(|i| !i.is_hardware()) || catalog::busy().is_some() =>
+            {
+                VideoError::Busy(name)
+            }
+            err => err,
+        };
         tracing::warn!(%err, encoder = name, "video encoding failed");
         self.counters.restarts.fetch_add(1, Ordering::Relaxed);
         self.leave(route);
@@ -1065,6 +1075,7 @@ impl Worker {
             worked: self.worked.contains(&name),
             any_worked: !self.worked.is_empty(),
             others: (self.lineup.iter()).any(|info| info.name != name && !given_up(info)),
+            busy: err.is_busy(),
         };
         let now = Timestamp::now();
         match self.recovery.failed(now, situation) {
@@ -1096,6 +1107,7 @@ impl Worker {
             Plan::GiveUp => {
                 return Err(match err {
                     VideoError::NoEncoder(_) => err,
+                    err if err.is_busy() => err,
                     err => VideoError::NoEncoder(err.to_string()),
                 });
             }

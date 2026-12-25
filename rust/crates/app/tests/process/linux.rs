@@ -116,6 +116,24 @@ fn without_a_display_the_program_says_so_and_ends() {
     assert!(log(data.path()).contains("shut down"));
 }
 
+/// Before anything else, so a copy that runs hears nothing of it either.
+#[test]
+fn the_version_is_told_without_a_display() {
+    let home = TempFolder::new();
+    let mut command = Command::new(EXE);
+    command.arg("--version").current_dir(home.path());
+    bare(&mut command);
+    for name in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
+        command.env(name, home.path());
+    }
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(said, format!("Farscreen {}\n", env!("CARGO_PKG_VERSION")));
+    assert_eq!((output.status.code(), &*output.stderr), (Some(0), &b""[..]));
+    let made = std::fs::read_dir(home.path()).unwrap().count();
+    assert_eq!(made, 0, "nothing was written");
+}
+
 /// Only a held lock means that another copy runs.
 #[test]
 fn a_data_folder_that_cannot_be_used_is_named() {

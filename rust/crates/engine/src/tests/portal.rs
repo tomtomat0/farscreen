@@ -21,6 +21,7 @@ use farscreen_core::{
 };
 use farscreen_model::{ErrorCode, PortalSource, SourceSpec};
 use farscreen_video::portal::Choice;
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zbus::message::Header;
@@ -415,6 +416,35 @@ async fn a_refusal_ends_the_start_at_once_and_nobody_is_asked_again() {
     }
     let units = engine.client.inspect(|backend| backend.units()).await;
     assert!(units.unwrap().is_empty());
+    engine.stop_all().await;
+}
+
+/// Nothing is missing then, and nobody has said no.
+#[tokio::test(flavor = "local")]
+async fn a_portal_that_stands_still_is_named_as_that() {
+    if !inside("a_portal_that_stands_still_is_named_as_that") {
+        return;
+    }
+    let bus = connection::Builder::session().unwrap();
+    let bus = bus.name("org.freedesktop.portal.Desktop").unwrap();
+    let bus = bus.build().await.unwrap();
+    let mut calls = zbus::MessageStream::from(&bus);
+    tokio::task::spawn_local(async move {
+        while let Some(Ok(call)) = calls.next().await {
+            if call.message_type() == zbus::message::Type::MethodCall {
+                let (call, late) = (call.header(), "org.freedesktop.DBus.Error.NoReply");
+                bus.reply_error(&call, late, &"too late").await.unwrap();
+            }
+        }
+    });
+    let engine = engine();
+    for _ in 0..2 {
+        for which in PortalSource::ALL {
+            let (code, text) = error_of(begin(&engine, *which)).await;
+            assert_eq!(code, ErrorCode::Unsupported);
+            assert!(text.contains("does not answer right now"), "{text}");
+        }
+    }
     engine.stop_all().await;
 }
 

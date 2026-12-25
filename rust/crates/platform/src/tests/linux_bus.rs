@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::linux::awake::Inhibitors;
+use crate::linux::bus::end_session;
 use crate::linux::firewall::Reader;
 use crate::linux::open::XdgOpen;
 use crate::linux::picker::PortalDialog;
@@ -16,7 +17,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, fdo, interface};
 
-const PORTAL: &str = "org.freedesktop.portal.Desktop";
+pub const PORTAL: &str = "org.freedesktop.portal.Desktop";
 pub const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 
 pub type Calls = Arc<Mutex<Vec<String>>>;
@@ -161,6 +162,47 @@ async fn the_computer_and_the_screen_stay_awake_until_the_request_is_dropped() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut locks = locks.lock().unwrap();
     assert!(locks.iter_mut().all(|lock| !is_held(lock)));
+}
+
+/// When the desktop ends, its services go before Farscreen does, and one that begins anew would be in the
+/// way of that.
+#[tokio::test(flavor = "local")]
+async fn nothing_is_started_again_to_say_goodbye() {
+    let (bus, services, log, _locks) = awake(false).await;
+    let path = "/org/freedesktop/ScreenSaver";
+    let server = services.object_server();
+    server.at(path, Saver(log.clone())).await.unwrap();
+    let name = "org.freedesktop.ScreenSaver";
+    services.request_name(name).await.unwrap();
+    let request = inhibitors(&bus).request(true).unwrap();
+    until("both", || calls(&log).len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let saver = bus.can_start(name).await;
+    services.release_name(name).await.unwrap();
+    drop(request);
+    let portal = bus.can_start(PORTAL).await;
+    let session = format!("{PORTAL_PATH}/session/1_2/some");
+    let closed = end_session(&services, &session).await;
+    assert!(closed.is_err(), "there is no portal");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!saver.exists(), "to give the cookie back");
+    assert!(!portal.exists(), "to end the session");
+
+    // With a portal the session does end.
+    let ends = Closes(log.clone());
+    server.at(session.as_str(), ends).await.unwrap();
+    services.request_name(PORTAL).await.unwrap();
+    end_session(&bus.connect().await, &session).await.unwrap();
+    assert!(calls(&log).contains(&"session closed".into()));
+}
+
+struct Closes(Calls);
+
+#[interface(name = "org.freedesktop.portal.Session")]
+impl Closes {
+    fn close(&self) {
+        note(&self.0, "session closed");
+    }
 }
 
 #[tokio::test(flavor = "local")]
@@ -628,4 +670,29 @@ pub async fn emit_closed(bus: &Connection, session: &str) {
         .emit("org.freedesktop.portal.Session", "Closed", &details)
         .await
         .unwrap();
+}
+
+/// A portal that is there and does not get to answering, as if every call had taken too long.
+pub async fn frozen_portal(bus: &PrivateBus) -> tokio::task::JoinHandle<()> {
+    use futures_util::StreamExt;
+    let portal = bus.connect().await;
+    let mut calls = zbus::MessageStream::from(&portal);
+    portal.request_name(PORTAL).await.unwrap();
+    tokio::spawn(async move {
+        while let Some(Ok(call)) = calls.next().await {
+            if call.message_type() == zbus::message::Type::MethodCall {
+                let (call, name) = (call.header(), "org.freedesktop.DBus.Error.NoReply");
+                portal.reply_error(&call, name, &"too late").await.unwrap();
+            }
+        }
+    })
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_portal_that_stands_still_is_not_called_missing_by_the_file_dialog() {
+    let bus = PrivateBus::start();
+    let _portal = frozen_portal(&bus).await;
+    let error = PortalDialog(bus.bus()).pick(None).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert!(error.message.contains("does not answer"), "{error:?}");
 }

@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use zbus::{
-    Connection, fdo, interface,
+    Connection, Proxy, fdo, interface,
     message::Header,
     zvariant::{OwnedObjectPath, Value},
 };
@@ -81,7 +81,8 @@ impl Bus {
         let text = format!(
             r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
              "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-            <busconfig><type>session</type><listen>unix:tmpdir={}</listen><auth>EXTERNAL</auth>
+            <busconfig><type>session</type><listen>unix:tmpdir={0}</listen>
+            <servicedir>{0}</servicedir><auth>EXTERNAL</auth>
             <policy context="default"><allow send_destination="*" eavesdrop="true"/>
             <allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"#,
             folder.0.display()
@@ -135,6 +136,16 @@ enum User {
     Edits(&'static str),
     /// Does nothing until [`Mock::decide`].
     Waits,
+}
+
+impl User {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cancels(_) => "no",
+            Self::Edits(_) => "other",
+            Self::Waits => "open",
+        }
+    }
 }
 
 /// A dialog that is open: the session, what was asked for, and the request to answer.
@@ -582,6 +593,14 @@ impl Mock {
         self.tell_changes(bus, news).await;
     }
 
+    /// The keys of this shortcut in the open session.
+    fn has(&self, id: u16) -> Option<String> {
+        let known = self.0.lock().unwrap();
+        let mut names = known.open.iter().flat_map(|(_, names)| names);
+        let name = names.find(|name| Entry::id_of(name) == Some(id))?;
+        known.keys.get(name).filter(|k| !k.is_empty()).cloned()
+    }
+
     async fn tell_changes(&self, bus: &Connection, news: Vec<(String, About)>) {
         for (session, about) in news {
             let news = (OwnedObjectPath::try_from(session).unwrap(), about);
@@ -725,6 +744,9 @@ async fn without_a_note_nobody_is_asked_until_the_user_chooses() {
     work.await.unwrap();
 }
 
+/// What the notes say and the desktop has, before and after each step of the program.
+type Steps = Arc<Mutex<Vec<(String, HashMap<String, String>)>>>;
+
 /// A program with a mock of the desktop.
 struct Scene {
     shell: ShellHandle,
@@ -733,6 +755,7 @@ struct Scene {
     portal: Connection,
     file: PathBuf,
     work: tokio::task::JoinHandle<()>,
+    steps: Steps,
     /// Settings say of these that they do not work.
     off: Mutex<HashSet<u16>>,
     bus: Bus,
@@ -748,7 +771,8 @@ impl Scene {
         let mock = Mock(Arc::new(Mutex::new(known)), Arc::default());
         let portal = mock.start(&bus).await;
         let shell = ShellHandle::default();
-        let (wants, work) = Self::program(&shell, &mock, &bus, &file).await;
+        let steps = Steps::default();
+        let (wants, work) = Self::program(&shell, &mock, &bus, &file, &steps).await;
         wants.send(wish(at_start, &[])).unwrap();
         Some(Self {
             shell,
@@ -757,6 +781,7 @@ impl Scene {
             portal,
             file,
             work,
+            steps,
             off: Mutex::default(),
             bus,
             _folder: folder,
@@ -768,6 +793,7 @@ impl Scene {
         mock: &Mock,
         bus: &Bus,
         file: &std::path::Path,
+        steps: &Steps,
     ) -> (mpsc::UnboundedSender<Wish>, tokio::task::JoinHandle<()>) {
         let (wants, wanted) = mpsc::unbounded_channel();
         let desktop = mock.0.clone();
@@ -784,13 +810,29 @@ impl Scene {
             })
         };
         let (link, file) = (Some(bus.link().await), file.to_owned());
-        let work = serve_all(shell.clone(), link, file, Arc::new(gnome), wanted);
+        let work = serve_all(shell.clone(), link, file.clone(), Arc::new(gnome), wanted);
+        let (mut work, desktop, steps) = (Box::pin(work), mock.0.clone(), steps.clone());
+        let note = move || {
+            let notes = std::fs::read_to_string(&file).unwrap_or_default();
+            let now = (notes, desktop.lock().unwrap().keys.clone());
+            let mut steps = steps.lock().unwrap();
+            if steps.last() != Some(&now) {
+                steps.push(now);
+            }
+        };
+        let work = std::future::poll_fn(move |context| {
+            note();
+            let polled = work.as_mut().poll(context);
+            note();
+            polled
+        });
         (wants, tokio::spawn(work))
     }
 
     /// The program ends and starts again with these in its settings.
     async fn restart(&mut self, at_start: &[&str]) {
-        let (wants, work) = Self::program(&self.shell, &self.mock, &self.bus, &self.file).await;
+        let (shell, mock, steps) = (&self.shell, &self.mock, &self.steps);
+        let (wants, work) = Self::program(shell, mock, &self.bus, &self.file, steps).await;
         self.wants = wants;
         std::mem::replace(&mut self.work, work).await.unwrap();
         self.off.lock().unwrap().clear();
@@ -800,6 +842,13 @@ impl Scene {
             known.front.clear();
         }
         self.wants.send(wish(at_start, &[])).unwrap();
+    }
+
+    /// Nothing can be written after this.
+    async fn kill(&mut self) {
+        let work = std::mem::replace(&mut self.work, tokio::spawn(async {}));
+        work.abort();
+        assert!(work.await.unwrap_err().is_cancelled());
     }
 
     /// What the program does in the time after this: `!1 reason`, `?1`, `1=keys`, `1 keeps keys`,
@@ -1522,10 +1571,15 @@ async fn a_dialog_whose_portal_ends_does_not_come_again() {
             s.portal = s.mock.start(&s.bus).await;
         }
         let heard = s.hears().await;
-        assert!(is_refused(&heard, &[1, 2], "stopped asking"), "{heard:?}");
-        assert_eq!(s.dialogs(), 1);
+        let words = "stopped asking";
+        assert!(is_refused(&heard[..3], &[1, 2, 2], words), "{heard:?}");
+        // The desktop was not asked about the second yet.
+        assert!(heard[2].ends_with("goes on working"), "{heard:?}");
+        assert_eq!(heard[3..], [keeps(2, H)]);
+        assert_eq!((s.dialogs(), s.off()), (1, vec![1]));
         assert!(!s.mock.0.lock().unwrap().crashed);
-        assert_eq!(s.choose(&[P, J], &[1], None).await, [works(1, P)]);
+        let heard = s.choose(&[P, H], &[1], None).await;
+        assert_eq!(heard, [works(2, H), works(1, P)]);
         assert_eq!(s.dialogs(), 2);
     }
 }
@@ -1966,9 +2020,330 @@ async fn a_change_that_the_end_cut_off_leaves_the_old_keys_on_plasma() {
     assert_eq!(heard[1..], [works(2, H), keeps(1, F)]);
     assert_eq!((s.dialogs(), s.bound(), s.off()), (1, vec![1, 2], vec![]));
     assert_eq!(s.press(ONE).await, ["press 1"]);
-    // Only once: these keys can be in the settings for another reason later.
+    // The settings may not have followed before the next end.
+    s.restart(&[P, H]).await;
+    assert_eq!(s.hears().await, heard);
+    s.restart(&[F, H]).await;
+    assert_eq!(s.hears().await, [works(1, F), works(2, H)]);
+    // Now these keys are in the settings for another reason.
     s.restart(&[P, H]).await;
     assert_eq!(s.hears().await, ["?1".to_owned(), works(2, H)]);
+}
+
+/// Only the first one is asked about, and the settings have new keys for both.
+#[tokio::test(flavor = "current_thread")]
+async fn a_change_that_waited_behind_a_dialog_leaves_the_old_keys() {
+    for desktop in [gnome, kde] {
+        for quits in [false, true] {
+            let known = desktop(ONE, TWO);
+            let is_gnome = known.back == "gnome";
+            let test = format!("behind-{}-{quits}", known.back);
+            let Some(mut s) = Scene::start(&test, known, BOTH, &[F, H]).await else {
+                return;
+            };
+            assert_eq!(s.hears().await, [works(1, F), works(2, H)]);
+            assert!(s.choose(&[P, H], &[1], Some(User::Waits)).await.is_empty());
+            let heard = s.choose(&[P, J], &[2], None).await;
+            assert!(is_refused(&heard, &[2], "still asks"), "{heard:?}");
+            let mut heard = if quits {
+                s.restart(&[P, J]).await;
+                s.hears().await
+            } else {
+                s.end_front().await;
+                s.portal = s.mock.start(&s.bus).await;
+                let mut heard = s.hears().await;
+                let rest = heard.split_off(2);
+                assert!(is_refused(&heard, &[1, 2], ASK_AGAIN), "{heard:?}");
+                rest
+            };
+            if is_gnome && quits {
+                assert_eq!(heard.remove(0), "?1");
+            }
+            let back: &[u16] = if is_gnome { &[2] } else { &[1, 2] };
+            let rest = heard.split_off(back.len());
+            assert!(is_refused(&heard, back, "goes on working"), "{heard:?}");
+            let kept = [keeps(1, F), keeps(2, H)];
+            assert_eq!(rest, kept[kept.len() - back.len()..]);
+            assert_eq!((s.dialogs(), s.off().is_empty()), (1, !is_gnome));
+            assert!(!s.mock.0.lock().unwrap().crashed);
+            if !is_gnome {
+                assert_eq!(s.press(ONE).await, ["press 1"]);
+            } else if quits {
+                // The dialog is still there.
+                s.decide(None);
+                s.restart(&[P, H]).await;
+                let mut heard = s.hears().await;
+                heard.sort();
+                assert_eq!(heard, [works(1, P), works(2, H)]);
+            }
+            let heard = s.press(TWO).await;
+            assert!(heard.contains(&"press 2".to_owned()), "{heard:?}");
+        }
+    }
+}
+
+/// The desktop has the new keys then. It is the program that ends before the answer comes, or the portal.
+#[tokio::test(flavor = "current_thread")]
+async fn a_yes_that_nobody_heard_counts_on_plasma() {
+    for (one, portal_ends) in [(ONE, false), ("", false), (ONE, true)] {
+        let mut known = kde(one, TWO);
+        known.keys.retain(|_, keys| !keys.is_empty());
+        let (notes, old) = match one {
+            "" => ("taken\n2 CTRL+SHIFT+h\n", ""),
+            _ => (BOTH, F),
+        };
+        let test = format!("unheard-{}-{portal_ends}", one.len());
+        let Some(mut s) = Scene::start(&test, known, notes, &[old, H]).await else {
+            return;
+        };
+        s.hears().await;
+        assert!(s.choose(&[P, H], &[1], Some(User::Waits)).await.is_empty());
+        s.decide(None);
+        if portal_ends {
+            s.end_front().await;
+            s.portal = s.mock.start(&s.bus).await;
+        } else {
+            s.kill().await;
+            s.restart(&[P, H]).await;
+        }
+        let mut heard = s.hears().await;
+        if portal_ends {
+            assert!(is_refused(&heard[..1], &[1], ASK_AGAIN), "{heard:?}");
+            heard.remove(0);
+        }
+        heard.sort();
+        assert_eq!(heard, [works(1, P), works(2, H)]);
+        assert_eq!((s.dialogs(), s.off()), (1, vec![]));
+        assert_eq!(s.press(P).await, ["press 1"]);
+        assert_eq!(s.press(TWO).await, ["press 2"]);
+    }
+}
+
+/// The program is killed after every step of two changes, the second behind the dialog of the first. The
+/// desktop has kept its part. After the next start each shortcut works with the new keys, or with the old
+/// ones and a word about that. Only where the dialog is still open the user has to choose again.
+async fn it_ends_at_any_moment(desktop: fn(&str, &str) -> Known, user: Option<User>) {
+    let back = desktop(ONE, TWO).back;
+    let test = format!("moments-{}-{back}", user.map_or("yes", User::name));
+    let Some(s) = Scene::start(&test, desktop(ONE, TWO), BOTH, &[F, H]).await else {
+        return;
+    };
+    assert_eq!(s.hears().await, [works(1, F), works(2, H)]);
+    // The first is before the program hears of the choice, long before the settings are saved.
+    let steps = |s: &Scene| {
+        s.steps
+            .lock()
+            .unwrap()
+            .drain(..)
+            .skip(1)
+            .collect::<Vec<_>>()
+    };
+    steps(&s);
+    s.mock.0.lock().unwrap().next = user;
+    s.wants.send(wish(&[P, H], &[1])).unwrap();
+    sleep(Duration::from_millis(300)).await;
+    let mut moments = vec![([P, H], steps(&s))];
+    s.wants.send(wish(&[P, J], &[2])).unwrap();
+    s.hears().await;
+    moments.push(([P, J], steps(&s)));
+    // Settings that were not saved yet.
+    let unsaved = moments[0].1.first().cloned();
+    moments.push(([F, H], unsaved.into_iter().collect()));
+    drop(s);
+    for (settings, steps) in moments {
+        assert!(!steps.is_empty(), "{settings:?}");
+        for (at, (notes, keys)) in steps.into_iter().enumerate() {
+            let known = Known {
+                keys: keys.clone(),
+                ..desktop("", "")
+            };
+            let s = Scene::start(&test, known, &notes, &settings).await.unwrap();
+            let heard = s.hears().await;
+            let about = format!("{settings:?} {at}: {notes}{keys:?} {heard:?}");
+            assert_eq!(s.dialogs(), 0, "{about}");
+            for (id, wished) in (1..).zip(settings) {
+                let works = s.mock.has(id).map(|keys| read(&keys).unwrap());
+                let is_told =
+                    |sign: &str| heard.iter().any(|h| h.starts_with(&format!("{sign}{id}")));
+                match works {
+                    Some(key) if key == wished.parse().unwrap() => {
+                        assert!(!s.off().contains(&id), "{about}");
+                    }
+                    // The user has typed these in the dialog, and Settings show them.
+                    Some(key) if heard.contains(&format!("{id}={}", accelerator(&key))) => {
+                        assert_eq!(key, K.parse().unwrap(), "{about}");
+                    }
+                    Some(key) => {
+                        assert!(is_told("!"), "{about}");
+                        let keeps = format!("{id} keeps {}", accelerator(&key));
+                        assert!(heard.contains(&keeps), "{about}");
+                    }
+                    None => {
+                        let (_, asked) = notes.split_once("asked").unwrap();
+                        let is_asked = asked.contains(&format!("\n{id}."));
+                        assert!(back == "gnome" && is_asked, "{about}");
+                        assert!(is_told("?") && s.off().contains(&id), "{about}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plasma_and_yes_at_any_moment() {
+    it_ends_at_any_moment(kde, None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plasma_and_no_at_any_moment() {
+    it_ends_at_any_moment(kde, Some(User::Cancels(2))).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plasma_and_other_keys_at_any_moment() {
+    it_ends_at_any_moment(kde, Some(User::Edits("Ctrl+Shift+k"))).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn plasma_and_no_answer_at_any_moment() {
+    it_ends_at_any_moment(kde, Some(User::Waits)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gnome_and_yes_at_any_moment() {
+    it_ends_at_any_moment(gnome, None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gnome_and_no_at_any_moment() {
+    it_ends_at_any_moment(gnome, Some(User::Cancels(2))).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gnome_and_other_keys_at_any_moment() {
+    it_ends_at_any_moment(gnome, Some(User::Edits("Ctrl+Shift+k"))).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn gnome_and_no_answer_at_any_moment() {
+    it_ends_at_any_moment(gnome, Some(User::Waits)).await;
+}
+
+/// The user changes the first shortcut twice, `gap` ms apart, and the program is killed after every step.
+/// The shortcut then works with the keys of the settings, or with others and a word about that.
+async fn it_ends_between_two_choices(user: Option<User>, gap: u64, second: &'static str) {
+    let test = format!("twice-{}-{gap}", user.map_or("yes", User::name));
+    let Some(s) = Scene::start(&test, kde(ONE, TWO), BOTH, &[F, H]).await else {
+        return;
+    };
+    s.hears().await;
+    s.mock.0.lock().unwrap().next = user;
+    let steps = || s.steps.lock().unwrap().drain(..).collect::<Vec<_>>();
+    let mut moments = Vec::new();
+    for (key, wait) in [(P, gap), (second, 0)] {
+        s.wants.send(wish(&[key, H], &[1])).unwrap();
+        // Until the program has heard of it, the settings are those from before.
+        let noted = format!("{}\n", portal_trigger(&key.parse().unwrap()));
+        let has_heard = |(notes, _): &(String, _)| {
+            let asked = notes.split_once("asked\n");
+            asked.is_some_and(|(_, asked)| asked.contains(&noted))
+        };
+        let is_noted = async {
+            while !s.steps.lock().unwrap().iter().any(has_heard) {
+                sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), is_noted).await.unwrap();
+        let heard = steps().into_iter().skip_while(|step| !has_heard(step));
+        let mut heard: Vec<_> = heard.collect();
+        match wait {
+            0 => drop(s.hears().await),
+            _ => sleep(Duration::from_millis(wait)).await,
+        }
+        heard.extend(steps());
+        moments.push((key, heard));
+    }
+    for (key, steps) in moments {
+        assert!(!steps.is_empty(), "{key}");
+        for (at, (notes, keys)) in steps.into_iter().enumerate() {
+            let known = Known {
+                keys: keys.clone(),
+                ..kde("", "")
+            };
+            let s = Scene::start(&test, known, &notes, &[key, H]).await.unwrap();
+            let heard = s.hears().await;
+            let about = format!("{key} {at}: {notes}{keys:?} {heard:?}");
+            let has = s.mock.has(1).map(|keys| read(&keys).unwrap());
+            let is_told = heard.iter().any(|h| h.starts_with("!1"));
+            assert!(has.is_some(), "{about}");
+            assert!(has == key.parse().ok() || is_told, "{about}");
+            assert_eq!(s.dialogs(), 0, "{about}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_choices_before_the_dialog_is_there_at_any_moment() {
+    it_ends_between_two_choices(Some(User::Waits), 15, K).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn another_choice_behind_the_dialog_and_yes_at_any_moment() {
+    it_ends_between_two_choices(None, 400, K).await;
+    // Back to the keys that worked all the time.
+    it_ends_between_two_choices(None, 401, F).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn another_choice_behind_the_dialog_and_no_at_any_moment() {
+    it_ends_between_two_choices(Some(User::Cancels(2)), 400, K).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn another_choice_behind_the_dialog_and_other_keys_at_any_moment() {
+    it_ends_between_two_choices(Some(User::Edits("Ctrl+Shift+j")), 400, F).await;
+}
+
+/// The user has typed other keys in the dialog, and those from before do not work any more.
+#[tokio::test(flavor = "current_thread")]
+async fn other_keys_that_nobody_heard_of_count_where_the_old_ones_are_gone() {
+    for before in ["", ONE] {
+        let mut known = kde(before, TWO);
+        known.keys.insert("1.5".into(), "Ctrl+Shift+j".into());
+        let notes = format!("{BOTH}asked\n1.5 CTRL+SHIFT+f\n");
+        let test = format!("typed-{}", before.len());
+        let Some(s) = Scene::start(&test, known, &notes, &[F, H]).await else {
+            return;
+        };
+        let heard = s.hears().await;
+        let wanted = if before.is_empty() { J } else { F };
+        assert!(heard.contains(&works(2, H)), "{heard:?}");
+        let has = s.mock.has(1).map(|keys| read(&keys).unwrap());
+        assert_eq!(has, wanted.parse().ok(), "{heard:?}");
+        let is_told = heard.iter().any(|h| h.starts_with("!1"));
+        assert_eq!(is_told, before.is_empty(), "{heard:?}");
+        assert_eq!((s.dialogs(), s.off()), (0, vec![]));
+    }
+}
+
+/// No kill, but an ordinary end while the dialog about the first of two choices is open.
+#[tokio::test(flavor = "current_thread")]
+async fn a_choice_that_was_corrected_at_once_leaves_the_old_keys() {
+    let Some(mut s) = Scene::start("corrected", kde(ONE, TWO), BOTH, &[F, H]).await else {
+        return;
+    };
+    s.hears().await;
+    s.mock.0.lock().unwrap().next = Some(User::Waits);
+    s.wants.send(wish(&[P, H], &[1])).unwrap();
+    sleep(Duration::from_millis(20)).await;
+    s.wants.send(wish(&[K, H], &[1])).unwrap();
+    s.hears().await;
+    assert_eq!(s.dialogs(), 1);
+    s.restart(&[K, H]).await;
+    let heard = s.hears().await;
+    assert!(heard.contains(&keeps(1, F)), "{heard:?}");
+    assert_eq!(s.press(ONE).await, ["press 1"]);
 }
 
 /// The first one takes its keys back when its change is refused, and the user gave them away meanwhile.
@@ -2052,4 +2427,44 @@ async fn the_older_of_two_dialogs_can_be_answered_last() {
         assert_eq!((s.dialogs(), s.bound()), (0, vec![1, 2]));
         s.restart(&[F, H]).await;
     }
+}
+
+/// At the end of the desktop it would start again and hold up the next one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_portal_that_is_gone_does_not_start_for_a_farewell() {
+    let folder = Folder::new("farewell");
+    let started = folder.0.join("started");
+    let service = format!(
+        "[D-BUS Service]\nName={PORTAL}\nExec=/usr/bin/touch {}\n",
+        started.display()
+    );
+    std::fs::write(folder.0.join("portal.service"), service).unwrap();
+    let Some(bus) = Bus::start(&folder) else {
+        return;
+    };
+    let mock = Mock::default();
+    let portal = mock.start(&bus).await;
+    let link = bus.link().await;
+    let watch = Watch::start(&link.bus).await.unwrap();
+    let gnome: Memory = Arc::new(|| None);
+    let front = Front::connect(&link, &watch, &gnome).await;
+    let Ok((front, _signals)) = front else {
+        panic!("no portal");
+    };
+    assert!(front.start().await.is_ok());
+    let session = front.path().unwrap();
+    front.close().await;
+    assert!(mock.0.lock().unwrap().open.is_empty(), "{session} stays");
+
+    assert!(front.start().await.is_ok());
+    portal.close().await.unwrap();
+    front.close().await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(!started.exists());
+    // Another call does start it.
+    let asked = Proxy::new(&link.bus, PORTAL, PORTAL_PATH, SHORTCUTS);
+    let asked = asked.await.unwrap();
+    let asked = asked.get_property::<u32>("version");
+    let _ = timeout(Duration::from_secs(1), asked).await;
+    assert!(started.exists());
 }

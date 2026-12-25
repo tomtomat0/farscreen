@@ -1,6 +1,8 @@
 //! Remote input through a RemoteDesktop portal of our own.
 
-use super::bus::{Calls, Options, PORTAL_PATH, answer, calls, emit_closed, request_path};
+use super::bus::{
+    Calls, Options, PORTAL, PORTAL_PATH, answer, calls, emit_closed, frozen_portal, request_path,
+};
 use super::*;
 use crate::input::linux::caps::CapsLock;
 use crate::input::linux::chars::char_key;
@@ -1217,5 +1219,51 @@ async fn a_desktop_without_the_portal_is_tried_again_later_without_asking_anybod
     tokio::time::sleep(Duration::from_millis(300)).await;
     input.handle(&key(RemoteKey::Escape));
     until("the key", || s.sent().len() == 2).await;
+    drop(input.close());
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_portal_that_stands_still_is_not_called_missing() {
+    let s = Setup::new(Some(0)).await;
+    s.services.release_name(PORTAL).await.unwrap();
+    let portal = frozen_portal(&s.bus).await;
+    let (input, deps) = s.input();
+    input.handle(&key(RemoteKey::Enter));
+    until("the notice", || !deps.notices.list().is_empty()).await;
+    let notices = deps.notices.list();
+    assert!(notices[0].text.contains("does not answer"), "{notices:?}");
+    // It is tried again as before.
+    portal.abort();
+    let _ = portal.await;
+    s.services.request_name(PORTAL).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    input.handle(&key(RemoteKey::Enter));
+    until("the key", || s.sent().len() == 2).await;
+    drop(input.close());
+}
+
+struct Closes(Calls);
+
+#[interface(name = "org.freedesktop.portal.Session")]
+impl Closes {
+    fn close(&self) {
+        self.0.lock().unwrap().push("session closed".into());
+    }
+}
+
+#[tokio::test(flavor = "local")]
+async fn switching_off_closes_the_session_of_the_portal() {
+    let s = Setup::new(Some(0)).await;
+    let (input, _deps) = s.input();
+    input.handle(&key(RemoteKey::Enter));
+    until("the key", || s.sent().len() == 2).await;
+    let path = s.session.lock().unwrap().clone();
+    let server = s.services.object_server();
+    server
+        .at(path.as_str(), Closes(s.calls.clone()))
+        .await
+        .unwrap();
+    switch_off(&input).await;
+    until("the end", || s.count("session closed") == 1).await;
     drop(input.close());
 }

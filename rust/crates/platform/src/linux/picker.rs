@@ -1,6 +1,6 @@
 //! The file dialog: the FileChooser portal, which every desktop provides in its own look.
 
-use super::bus::{Bus, PORTAL, portal_version, watch_owner};
+use super::bus::{Bus, NO_ANSWER, PORTAL, is_slow, portal_version, watch_owner};
 use crate::seams::Picker;
 use ashpd::WindowIdentifier;
 use ashpd::desktop::ResponseError;
@@ -31,7 +31,8 @@ impl Picker for PortalDialog {
 async fn pick(bus: Bus, owner: Option<isize>) -> Result<Vec<PathBuf>, FarscreenError> {
     let missing = |e: zbus::Error| {
         tracing::warn!("no portal for a file dialog: {e}");
-        FarscreenError::new(ErrorCode::Unsupported, NO_PORTAL)
+        let text = if is_slow(&e) { NO_ANSWER } else { NO_PORTAL };
+        FarscreenError::new(ErrorCode::Unsupported, text)
     };
     let bus = bus.connect().await.map_err(missing)?;
     portal_version(&bus, "org.freedesktop.portal.FileChooser")

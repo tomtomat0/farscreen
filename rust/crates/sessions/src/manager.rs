@@ -2,7 +2,7 @@
 
 use crate::plan::LIVE_SETTINGS;
 use crate::queue::{CurrentMedia, Member, QueuePlayer};
-use crate::session::{Host, Services, Session, SessionTimeouts, Waited};
+use crate::session::{Host, Services, Session, SessionTimeouts, Waited, portal};
 use farscreen_core::{
     BaseDeps, Drivers, EngineClient, Events, Lease, LiveStreamService, MediaLibrary,
     ReceiverRegistry, RegistryEvent, Result, SourcesService, Task, spawn_logged, spawn_scoped,
@@ -73,13 +73,6 @@ fn still_listed(source: &SourceSpec, sources: &[CaptureSource]) -> bool {
     match (display, &listed.display_id) {
         (Some(wanted), Some(listed)) => wanted == listed,
         _ => true,
-    }
-}
-
-fn portal(which: PortalSource) -> SourceSpec {
-    SourceSpec::Display {
-        source_id: which.id().to_owned(),
-        display_id: None,
     }
 }
 
@@ -237,9 +230,11 @@ impl Sessions {
     /// One name for everything that the desktop shares now. Where receivers get different things, it is
     /// the one with which the desktop asks each time, so that the next start sends nothing unasked.
     fn shared(&self) -> Option<SourceSpec> {
-        let shared: Vec<_> = (self.all_sessions().iter())
-            .filter_map(|s| s.shared())
-            .collect();
+        let sessions = self.all_sessions();
+        self.one_name(sessions.iter().filter_map(|s| s.shared()).collect())
+    }
+
+    fn one_name(&self, shared: Vec<SourceSpec>) -> Option<SourceSpec> {
         let first = shared.first()?;
         if shared.iter().all(|s| s.is_same(first)) {
             return Some(first.clone());
@@ -660,6 +655,11 @@ impl Sessions {
         }
         let sources = self.svc.sources.refresh().await;
         let told = (self.checking.borrow_mut().remove(&id)).unwrap_or_default();
+        if source.portal().is_some() && told.iter().all(|(_, running)| !running) {
+            for (session, _) in &told {
+                self.declined(session, &source);
+            }
+        }
         let affected: Vec<Rc<Session>> = (self.all_sessions().into_iter())
             // Those that wait for the desktop hear its answer themselves, and may go on.
             .filter(|s| s.desired().is_same(&source) && !s.is_asked())
@@ -719,6 +719,15 @@ impl Sessions {
             *self.selected.borrow_mut() = None;
             self.ensure_selection();
             self.notify();
+        }
+    }
+
+    /// The user has declined `wish` in the dialog that `session` waited for.
+    fn declined(&self, session: &Session, wish: &SourceSpec) {
+        for s in self.all_sessions() {
+            if s.number != session.number {
+                s.declined(wish);
+            }
         }
     }
 
@@ -1115,9 +1124,15 @@ impl Host for Sessions {
     }
 
     fn shows_instead(&self, session: &Session, wish: &SourceSpec, declined: bool) {
+        if declined {
+            self.declined(session, wish);
+        }
         // What the pages name, and what the next start sends, is what is sent now. Without a picture that is
         // the sound.
-        let now = self.shared().unwrap_or_else(|| session.desired());
+        let sessions = self.all_sessions();
+        let shared = |s: &Rc<Session>| s.shared().or_else(|| s.shared_soon());
+        let now = self.one_name(sessions.iter().filter_map(shared).collect());
+        let now = now.unwrap_or_else(|| session.desired());
         if same_source(self.wish().as_ref(), Some(wish)) {
             self.select(now.clone());
         }
@@ -1134,14 +1149,31 @@ impl Host for Sessions {
         self.notify();
     }
 
-    fn asks_again(&self, session: &Rc<Session>) {
+    fn agreed(&self, session: &Session, wish: &SourceSpec) {
+        for s in self.all_sessions() {
+            if s.number != session.number {
+                s.agreed(wish);
+            }
+        }
+    }
+
+    fn asks_elsewhere(&self, session: &Session) -> bool {
         let wish = session.desired();
-        // Together with another receiver there is still a dialog, or the picture already.
-        let shown =
-            |s: &Rc<Session>| s.desired().is_same(&wish) && (s.is_delivering() || s.is_working());
+        // Sound alone needs no dialog, and one that is away as well has none.
+        let asks = |s: &Rc<Session>| {
+            let starts = s.is_working() && s.connected();
+            s.desired().is_same(&wish)
+                && !s.only_sound()
+                && (s.is_delivering() || starts || s.is_asked())
+        };
         let others = self.all_sessions();
-        if !(others.iter()).any(|s| !Rc::ptr_eq(s, session) && shown(s)) {
-            self.svc.engine.source_chosen(&wish);
+        (others.iter()).any(|s| s.number != session.number && asks(s))
+    }
+
+    fn asks_again(&self, session: &Rc<Session>) {
+        // Together with another receiver there is still a dialog, or the picture already.
+        if !self.asks_elsewhere(session) {
+            self.svc.engine.source_chosen(&session.desired());
         }
     }
 

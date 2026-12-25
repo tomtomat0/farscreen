@@ -366,16 +366,17 @@ impl Drop for Server {
     }
 }
 
-/// A message bus that only this test knows. It starts no services by itself.
+/// A message bus that only this test knows. It starts no services but those of `can_start`.
 struct PrivateBus {
     _server: Server,
-    _folder: TempFolder,
+    folder: TempFolder,
     address: String,
 }
 
 impl PrivateBus {
     fn start() -> Self {
         let folder = TempFolder::new();
+        std::fs::create_dir(folder.path().join("services")).unwrap();
         let config = folder.path().join("bus.conf");
         let text = BUS_CONFIG.replace("FOLDER", folder.path().to_str().unwrap());
         std::fs::write(&config, text).unwrap();
@@ -385,9 +386,24 @@ impl PrivateBus {
         let (server, address) = Server::start(command);
         Self {
             _server: server,
-            _folder: folder,
+            folder,
             address,
         }
+    }
+
+    /// From now on this file appears when somebody has the service `name` started.
+    async fn can_start(&self, name: &str) -> PathBuf {
+        let started = self.folder.path().join(format!("{name}.started"));
+        let service = format!(
+            "[D-BUS Service]\nName={name}\nExec=/usr/bin/touch {}\n",
+            started.display()
+        );
+        let folder = self.folder.path().join("services");
+        std::fs::write(folder.join(format!("{name}.service")), service).unwrap();
+        let bus = self.connect().await;
+        let daemon = zbus::fdo::DBusProxy::new(&bus).await.unwrap();
+        daemon.reload_config().await.unwrap();
+        started
     }
 
     fn bus(&self) -> crate::linux::bus::Bus {
@@ -404,6 +420,7 @@ const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bu
 <busconfig>
   <type>session</type>
   <listen>unix:tmpdir=FOLDER</listen>
+  <servicedir>FOLDER/services</servicedir>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>

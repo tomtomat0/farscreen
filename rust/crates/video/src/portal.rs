@@ -271,6 +271,19 @@ pub(crate) async fn look(bus: &Connection) -> zbus::Result<Offer> {
     })
 }
 
+/// Whether a portal that is there did not answer in time, or not at all.
+pub(crate) fn is_slow(err: &zbus::Error) -> bool {
+    use zbus::fdo::Error::{NoReply, TimedOut, Timeout};
+    match err {
+        zbus::Error::InputOutput(err) => err.kind() == io::ErrorKind::TimedOut,
+        zbus::Error::FDO(err) => matches!(**err, NoReply(_) | TimedOut(_) | Timeout(_)),
+        zbus::Error::MethodError(name, ..) => ["NoReply", "TimedOut", "Timeout"]
+            .iter()
+            .any(|end| name.as_str().strip_prefix("org.freedesktop.DBus.Error.") == Some(end)),
+        _ => false,
+    }
+}
+
 /// The last answer of the portal.
 struct Known {
     /// None when there was no answer or no such portal.
@@ -331,7 +344,10 @@ fn look_now() {
             let bus = connect().await?;
             look(&bus).await
         });
-        offer.context(WHAT)
+        match offer {
+            Err(err) if is_slow(&err) => Err(VideoError::NoAnswer(err.to_string())),
+            offer => offer.context(WHAT),
+        }
     };
     let offer = catch("the look at the portal", ask).and_then(|offer| offer);
     if let Err(err) = &offer {
@@ -339,10 +355,15 @@ fn look_now() {
     }
     let mut look = LOOK.lock();
     look.asking = None;
-    look.known = Some(Known {
-        offer: offer.ok(),
-        at: Instant::now(),
-    });
+    if let Err(VideoError::NoAnswer(_)) = offer {
+        // One that stands still is not missing. What it offers is as unknown as before.
+        look.known.take_if(|known| known.offer.is_none());
+    } else {
+        look.known = Some(Known {
+            offer: offer.ok(),
+            at: Instant::now(),
+        });
+    }
     drop(look);
     LOOKED.notify_all();
 }

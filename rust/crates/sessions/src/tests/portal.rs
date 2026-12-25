@@ -15,16 +15,16 @@ use farscreen_model::{
 use std::rc::Rc;
 use std::time::Duration;
 
-const DECLINED: &str = "Sharing the screen was declined.";
+pub(super) const DECLINED: &str = "Sharing the screen was declined.";
 
-fn portal(which: PortalSource) -> SourceSpec {
+pub(super) fn portal(which: PortalSource) -> SourceSpec {
     SourceSpec::Display {
         source_id: which.id().into(),
         display_id: None,
     }
 }
 
-fn world() -> World {
+pub(super) fn world() -> World {
     let w = World::new();
     w.auto_rtc();
     let listed = PortalSource::ALL.iter().map(|which| CaptureSource {
@@ -38,12 +38,12 @@ fn world() -> World {
     w
 }
 
-fn state(w: &World, id: &str) -> Option<SessionState> {
+pub(super) fn state(w: &World, id: &str) -> Option<SessionState> {
     w.session(id).map(|s| s.state)
 }
 
 /// The source that the engine was asked for in its pipeline `n`.
-fn asked(w: &World, n: usize) -> String {
+pub(super) fn asked(w: &World, n: usize) -> String {
     match &*w.engine.pipelines.borrow()[n].input.borrow() {
         EngineInput::Desktop { source_id, .. } => source_id.clone(),
         other => panic!("{other:?}"),
@@ -51,7 +51,7 @@ fn asked(w: &World, n: usize) -> String {
 }
 
 /// The picture of "page" ends, and trying again does not help.
-async fn fail_for_good(w: &World) {
+pub(super) async fn fail_for_good(w: &World) {
     let text = "The encoder failed.";
     for _ in 0..SessionTimeouts::default().backoff.len() {
         w.engine.start_answers.fail(ErrorCode::Internal, text);
@@ -63,7 +63,7 @@ async fn fail_for_good(w: &World) {
     .await;
 }
 
-fn stopped(code: ErrorCode, text: &str) -> PipelineEvent {
+pub(super) fn stopped(code: ErrorCode, text: &str) -> PipelineEvent {
     PipelineEvent::Stopped(Some(Rc::new(FarscreenError::new(code, text))))
 }
 
@@ -86,7 +86,7 @@ async fn a_refusal_ends_the_session_with_its_reason_and_asks_nobody_again() {
 
 /// Whether it is said that sending has ended by itself. Not with Info on Linux: that is only seen in
 /// the panel, which may be closed.
-fn is_told(w: &World, text: &str) -> bool {
+pub(super) fn is_told(w: &World, text: &str) -> bool {
     let level = match cfg!(target_os = "linux") {
         true => NoticeLevel::Warning,
         false => NoticeLevel::Info,
@@ -379,12 +379,12 @@ async fn leaving_while_the_dialog_is_open_is_no_choice_either() {
     assert_eq!(w.sessions.selected_source(), Some(new));
 }
 
-const CHOSEN: PortalSource = PortalSource::Chosen;
-const NEW: PortalSource = PortalSource::New;
-const EXTRA: PortalSource = PortalSource::Virtual;
+pub(super) const CHOSEN: PortalSource = PortalSource::Chosen;
+pub(super) const NEW: PortalSource = PortalSource::New;
+pub(super) const EXTRA: PortalSource = PortalSource::Virtual;
 
 /// The desktop's dialog is over: the pipeline shows `now`, and not `declined`.
-fn shows(now: PortalSource, declined: Option<PortalSource>) -> Shown {
+pub(super) fn shows(now: PortalSource, declined: Option<PortalSource>) -> Shown {
     Shown {
         source_id: now.id().into(),
         instead_of: declined.map(|which| which.id().into()),
@@ -408,7 +408,7 @@ async fn change(w: &World, n: usize, to: PortalSource) {
 }
 
 /// What the pages, the settings and the device `id` are said to show.
-fn named(w: &World, id: &str) -> [Option<PortalSource>; 3] {
+pub(super) fn named(w: &World, id: &str) -> [Option<PortalSource>; 3] {
     let state = w.base.state.snapshot();
     let stored = w.base.store.value("selectedSource");
     let stored = stored.map(|v| serde_json::from_value::<SourceSpec>(v).unwrap());
@@ -420,7 +420,7 @@ fn named(w: &World, id: &str) -> [Option<PortalSource>; 3] {
     ]
 }
 
-fn went_back(w: &World) -> usize {
+pub(super) fn went_back(w: &World) -> usize {
     let told = |n: &&Notice| n.text == WENT_BACK && n.level == NoticeLevel::Warning;
     w.notices().iter().filter(told).count()
 }
@@ -471,7 +471,7 @@ async fn after_an_accepted_change_everything_names_the_new_source() {
 }
 
 /// Presses the button that pauses or resumes.
-async fn pause(w: &World, id: &str, paused: bool) {
+pub(super) async fn pause(w: &World, id: &str, paused: bool) {
     let receiver_id = id.into();
     let command = match paused {
         true => Command::SessionPause { receiver_id },

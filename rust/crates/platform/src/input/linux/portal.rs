@@ -11,7 +11,9 @@ use super::kwin::Kwin;
 use super::layout::{Keyboard, Watch};
 use crate::input::map::Step;
 use crate::input::worker::{Reports, Sink};
-use crate::linux::bus::{Bus, PORTAL, portal_version, watch_owner};
+use crate::linux::bus::{
+    Bus, NO_ANSWER, PORTAL, end_session, is_slow, portal_version, watch_owner,
+};
 use crate::linux::lock::{LOCKED, is_locked};
 use ashpd::PortalError;
 use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
@@ -311,6 +313,8 @@ enum Failure {
     Locked,
     /// Before the user could be asked.
     Early(String),
+    /// The same, because the portal did not answer in time.
+    NoAnswer(String),
     Refused,
     /// The user was or may have been asked.
     Late(String),
@@ -407,6 +411,10 @@ async fn serve(
         Err(Failure::Early(e)) => {
             tracing::warn!("the desktop offers no remote input: {e}");
             return failed(settings.timing.retry, MISSING);
+        }
+        Err(Failure::NoAnswer(e)) => {
+            tracing::warn!("the portal does not answer: {e}");
+            return failed(settings.timing.retry, NO_ANSWER);
         }
         Err(Failure::Refused) => {
             tracing::info!(
@@ -511,7 +519,14 @@ struct Link {
 impl Link {
     async fn open(settings: &Settings) -> Result<Self, Failure> {
         let timing = settings.timing;
-        let early = |e: &dyn std::fmt::Display| Failure::Early(e.to_string());
+        let early = |e: ashpd::Error| match &e {
+            ashpd::Error::Zbus(slow) | ashpd::Error::Portal(PortalError::ZBus(slow))
+                if is_slow(slow) =>
+            {
+                Failure::NoAnswer(e.to_string())
+            }
+            _ => Failure::Early(e.to_string()),
+        };
         let late = |e: &dyn std::fmt::Display| Failure::Late(e.to_string());
         // Desktops refuse remote control then, which must not count as a refusal by the user.
         if is_locked(&settings.system, Duration::ZERO).await {
@@ -530,8 +545,8 @@ impl Link {
         });
         let prepared = prepared.await;
         let (portal, session, mut closed, bus) = match prepared {
-            Ok(prepared) => prepared.map_err(|e| early(&e))?,
-            Err(_) => return Err(early(&"no answer in time")),
+            Ok(prepared) => prepared.map_err(early)?,
+            Err(_) => return Err(Failure::NoAnswer("nothing in time".into())),
         };
         // Here the desktop shows its dialog.
         let start = portal.start(&session, None, Default::default());
@@ -639,7 +654,11 @@ impl Link {
     }
 
     async fn close(self) {
-        let closing = tokio::time::timeout(Duration::from_secs(2), self.session.close());
+        // `Session::close` would start a portal that has gone.
+        let path = serde_json::to_value(&*self.session).unwrap_or_default();
+        let path = path.as_str().unwrap_or_default();
+        let closing = end_session(self.portal.connection(), path);
+        let closing = tokio::time::timeout(Duration::from_secs(2), closing);
         if let Ok(Err(e)) = closing.await {
             tracing::debug!("could not close the remote input session: {e}");
         }

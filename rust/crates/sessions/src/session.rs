@@ -149,6 +149,10 @@ pub(crate) trait Host {
     /// `session` shows something else than the user wished for with `wish`. `declined`: because the
     /// desktop's dialog was closed without that choice, or nobody answered it.
     fn shows_instead(&self, session: &Session, wish: &SourceSpec, declined: bool);
+    /// The desktop shares what `session` wished for.
+    fn agreed(&self, session: &Session, wish: &SourceSpec);
+    /// Another receiver waits for the same dialog as `session`, or shows already what was chosen there.
+    fn asks_elsewhere(&self, session: &Session) -> bool;
     /// The connection of `session` was lost while the desktop asked about its wish, and with it the dialog.
     /// Now it starts again.
     fn asks_again(&self, session: &Rc<Session>);
@@ -209,13 +213,6 @@ impl Delivery {
     /// A stream of its own that repeats the picture at which it was paused.
     fn is_still(&self) -> bool {
         self.media.is_none() && matches!(&self.kind, Kind::Stream { lease, .. } if lease.is_still())
-    }
-
-    fn into_still(self) -> Option<StreamLease> {
-        match self.kind {
-            Kind::Stream { lease, .. } => Some(lease),
-            _ => None,
-        }
     }
 
     /// Whether loading may show the receiver more than what it has now. Not where it is paused on its own,
@@ -363,7 +360,8 @@ struct State {
     /// What the desktop shared last for this receiver, or the sound alone that it got, while `desired` was
     /// not shown yet. The receiver still gets it as long as there is a delivery.
     before: Option<SourceSpec>,
-    /// The delivery was switched to `desired`, and the desktop may still ask about that.
+    /// The delivery, or what is kept in `still`, was switched to `desired`, and the desktop may still ask
+    /// about that.
     asked: bool,
     /// The pause ends once the desktop shares what is wished for now, and stays if it does not.
     unpause: bool,
@@ -384,7 +382,7 @@ struct State {
     /// A stream that the receiver is loading; the delivery before stays until it is there.
     pending: Option<Delivery>,
     /// What was paused when the receiver was lost. It gets the same picture again, and not a newer one.
-    still: Option<StreamLease>,
+    still: Option<Delivery>,
     media: Option<MediaProgress>,
 
     closed: bool,
@@ -433,6 +431,18 @@ impl State {
     /// The user has paused what is delivered next. Not so what they have chosen since.
     fn starts_paused(&self) -> bool {
         self.paused && !self.unpause
+    }
+
+    /// Whether `d` is the picture at which the user has paused, for a receiver that comes back. Also while
+    /// the desktop asks whether something else shall follow.
+    fn is_paused_at(&self, d: &Delivery) -> bool {
+        self.paused && (self.asked || !self.unpause) && d.is_still()
+    }
+
+    fn drop_still(&mut self) {
+        if self.still.take().is_some() {
+            self.asked &= self.delivery.is_some();
+        }
     }
 
     /// Whether `next` shows the source of `old`, which may have got another name since, see `plan_source`.
@@ -499,6 +509,13 @@ pub(crate) struct Session {
     st: RefCell<State>,
     mailbox: EventSender<Msg>,
     ended: watch::Sender<bool>,
+}
+
+pub(crate) fn portal(which: PortalSource) -> SourceSpec {
+    SourceSpec::Display {
+        source_id: which.id().to_owned(),
+        display_id: None,
+    }
 }
 
 /// The error of something that was given up.
@@ -706,6 +723,17 @@ impl Session {
         st.still_shown().or(shown).cloned()
     }
 
+    /// The same for one that takes its picture up again, by the name that the desktop has for it then.
+    pub fn shared_soon(&self) -> Option<SourceSpec> {
+        let st = self.st.borrow();
+        let away = st.delivery.is_none() && !st.only_sound;
+        let back = away && st.resuming && st.state != SessionState::Error;
+        let Some(PlanSource::Desktop { source_id }) = st.plan_source().filter(|_| back) else {
+            return None;
+        };
+        PortalSource::of(&source_id).map(portal)
+    }
+
     /// The receiver still gets something else than the current wish, about which the desktop may ask.
     pub fn is_changing(&self) -> bool {
         self.st.borrow().still_shown().is_some()
@@ -848,23 +876,31 @@ impl Session {
             if st.closed {
                 return;
             }
-            let shown = (st.wish_shown && st.delivery.is_some()).then(|| st.desired.clone());
+            // One that is only away for a moment would show it again.
+            let shows = st.delivery.is_some() || st.state == SessionState::Reconnecting;
+            let shown = (st.wish_shown && shows).then(|| st.desired.clone());
             let asks = |s: &SourceSpec| s.portal().is_some();
             let before = st.before.take().or(shown);
             let again = before.as_ref().is_some_and(|s| is_again(s, &source));
             // Everything else shows up at once.
-            let returns = |s: &SourceSpec| asks(s) || *s == SourceSpec::Audio;
-            st.before = before.filter(|s| returns(s) && asks(&source));
+            let stays = |s: &SourceSpec| asks(s) || *s == SourceSpec::Audio;
+            st.before = before.filter(|s| stays(s) && asks(&source));
             st.unpause = st.paused && !again && st.before.is_some();
             st.paused &= again || st.unpause;
-            st.wish_shown &= st.desired.is_same(&source);
+            // What a receiver that is away takes up again is no change, for which the dialog had to open anew.
+            let returns = again && st.delivery.is_none();
+            if returns {
+                st.before = None;
+            }
+            st.wish_shown = returns || st.wish_shown && st.desired.is_same(&source);
             // Of a file, that says nothing about a screen.
             st.only_sound &= asks(&st.desired);
             st.desired = source;
-            st.resuming = false;
+            st.resuming = returns;
             st.attempts = 0;
-            if !st.starts_paused() {
-                st.still = None;
+            // For a refusal it stays, but not the question about an earlier wish.
+            if !st.paused || st.unpause && st.asked {
+                st.drop_still();
             }
         }
         self.apply();
@@ -976,6 +1012,7 @@ impl Session {
         // Not at the failure itself: what showed the dialog until then may still be about to end, and
         // would open another one.
         if self.before().is_some()
+            && !self.is_asked()
             && let Some(host) = self.host()
         {
             host.asks_again(self);
@@ -1296,8 +1333,8 @@ impl Session {
             desired,
             SourceSpec::Display { .. } | SourceSpec::Window { .. }
         );
-        if error.code == ErrorCode::SourceGone && self.back_to_sound() {
-            // Whoever waits for the wish hears when the sound is there again.
+        if error.code == ErrorCode::SourceGone && self.go_back() {
+            // Whoever waits for the wish hears when that is there again.
             return;
         }
         if error.code == ErrorCode::SourceGone && desktop {
@@ -1316,24 +1353,68 @@ impl Session {
         self.settle(Err(error));
     }
 
-    /// The desktop shares nothing for the wish, but there was sound alone before it, which needs nobody's
-    /// answer. Returns whether that goes on. A pipeline that shows something goes back by itself, but the one
-    /// with the sound may be gone.
-    fn back_to_sound(&self) -> bool {
-        let wish = {
+    /// The desktop shares nothing for the wish, but something was sent before it. Returns whether that goes
+    /// on. A pipeline that shows something goes back by itself, but it may have gone with the connection, or
+    /// was only for the sound. Sound needs nobody's answer. A picture is taken up as after any other failure:
+    /// without a dialog, and not if the desktop has stopped it meanwhile.
+    fn go_back(&self) -> bool {
+        let (wish, lost) = {
             let mut st = self.st.borrow_mut();
-            let Some(before) = st.before.take_if(|s| *s == SourceSpec::Audio) else {
+            let Some(before) = st.before.take() else {
                 return false;
             };
+            let picture = before.portal().is_some();
+            let now = match before.portal() {
+                // What was new then is what was chosen last by now.
+                Some(PortalSource::New) => portal(PortalSource::Chosen),
+                _ => before,
+            };
             st.unpause = false;
-            st.resuming = false;
-            std::mem::replace(&mut st.desired, before)
+            (st.resuming, st.wish_shown) = (picture, picture);
+            let wish = std::mem::replace(&mut st.desired, now);
+            (wish, picture && st.delivery.is_none())
         };
-        self.apply();
+        // Without a connection it goes on from there once there is one.
+        if self.connected() {
+            if lost {
+                self.set(SessionState::Reconnecting, None);
+            }
+            self.apply();
+        }
         if let Some(host) = self.host() {
             host.shows_instead(self, &wish, true);
         }
         true
+    }
+
+    /// Whether an answer about `wish` in the dialog of another receiver is one for this, which is away and
+    /// hears of it no other way. It would open the dialog once more.
+    fn waits_for(&self, wish: &SourceSpec) -> bool {
+        let st = self.st.borrow();
+        let hears = st.delivery.is_some() || st.asked;
+        let over = st.closed || st.state == SessionState::Error;
+        !hears && !over && st.desired.is_same(wish) && st.before.is_some()
+    }
+
+    pub fn declined(&self, wish: &SourceSpec) {
+        if self.waits_for(wish) {
+            self.go_back();
+        }
+    }
+
+    pub fn agreed(&self, wish: &SourceSpec) {
+        if self.connected() || !self.waits_for(wish) {
+            return;
+        }
+        let mut st = self.st.borrow_mut();
+        if !st.before.take().is_some_and(|s| is_again(&s, wish)) {
+            // The picture of something else, which must not go on under the new name.
+            st.drop_still();
+        }
+        (st.wish_shown, st.resuming) = (true, true);
+        if std::mem::take(&mut st.unpause) {
+            st.paused = false;
+        }
     }
 
     fn handle_failure(self: &Rc<Self>, error: &FarscreenError) {
@@ -1393,7 +1474,7 @@ impl Session {
         let has_media = {
             let mut st = self.st.borrow_mut();
             st.transport = None;
-            st.still = None;
+            st.drop_still();
             if let Some(m) = st.media.as_mut().filter(|m| m.outcome == Outcome::Running) {
                 // This receiver no longer plays the item: its last report must not speak for
                 // the queue.
@@ -1518,11 +1599,15 @@ impl Session {
     }
 
     fn on_stream(self: &Rc<Self>, id: u64, event: Option<LiveStreamEvent>) {
-        let known = {
+        let (known, still) = {
             let st = self.st.borrow();
-            let installed = st.delivery.as_ref().is_some_and(|d| d.id == id);
-            installed || st.pending.as_ref().is_some_and(|d| d.id == id)
+            let is = |d: &Option<Delivery>| d.as_ref().is_some_and(|d| d.id == id);
+            (is(&st.delivery) || is(&st.pending), is(&st.still))
         };
+        if still {
+            self.on_still(id, event);
+            return;
+        }
         if !known {
             return;
         }
@@ -1570,6 +1655,21 @@ impl Session {
                 let error = failure(ErrorCode::Internal, "The live stream stopped.");
                 self.capture_ended(id, Some(&error));
             }
+        }
+    }
+
+    /// Nobody fetches the stream `id` that is kept for a receiver. Only what the desktop says counts, and
+    /// its end when the desktop was asked: that is no answer to wait for.
+    fn on_still(self: &Rc<Self>, id: u64, event: Option<LiveStreamEvent>) {
+        match event {
+            Some(LiveStreamEvent::Shows(shown)) => self.on_shown(id, &shown),
+            Some(LiveStreamEvent::Ended(Some(e)))
+                if e.code == ErrorCode::SourceGone && self.is_asked() =>
+            {
+                self.capture_ended(id, Some(&e));
+            }
+            Some(LiveStreamEvent::Ended(_)) | None => self.st.borrow_mut().drop_still(),
+            Some(_) => {}
         }
     }
 
@@ -1637,7 +1737,14 @@ impl Session {
             _ => None,
         };
         let asked = st.asked;
-        let Some(d) = st.delivery.as_mut().filter(|d| d.id == id) else {
+        // Without a delivery, it was kept for a receiver that is away or just loads it again.
+        let away = st.delivery.is_none();
+        let kept = [st.pending.as_mut(), st.still.as_mut()];
+        let kept = kept.into_iter().flatten().filter(|_| away);
+        let Some(d) = (st.delivery.as_mut().into_iter())
+            .chain(kept)
+            .find(|d| d.id == id)
+        else {
             return;
         };
         let Some(plan) = d.kind.plan_mut() else {
@@ -1646,6 +1753,7 @@ impl Session {
         let planned = plan.source_id().map(str::to_owned);
         let followed = plan.follow(shown, asked);
         let mut instead = None;
+        let mut agreed = None;
         if followed {
             st.asked = false;
         }
@@ -1653,6 +1761,8 @@ impl Session {
         if followed && wanted.as_ref() == Some(&shown.source_id) {
             let before = st.before.take();
             st.wish_shown = true;
+            st.resuming |= away;
+            agreed = before.is_some().then(|| st.desired.clone());
             if std::mem::take(&mut st.unpause) && shown.instead_of.is_none() {
                 st.paused = false;
                 let reply = None;
@@ -1675,7 +1785,7 @@ impl Session {
             instead = Some(std::mem::replace(&mut st.desired, now));
             st.before = None;
             st.unpause = false;
-            st.resuming = false;
+            st.resuming = away;
             st.wish_shown = true;
         } else if st.desired.portal().is_some() {
             // Another change is under way already.
@@ -1685,6 +1795,12 @@ impl Session {
         match (instead, self.host()) {
             (Some(wish), Some(host)) => {
                 host.shows_instead(self, &wish, shown.instead_of.is_some());
+            }
+            (None, Some(host)) => {
+                if let Some(wish) = agreed {
+                    host.agreed(self, &wish);
+                }
+                self.changed();
             }
             _ => self.changed(),
         }
@@ -1977,26 +2093,39 @@ impl Session {
     // ---- deliveries -----------------------------------------------------------------------------
 
     fn install(&self, d: Delivery) {
-        let old = {
+        let agreed = {
             let mut st = self.st.borrow_mut();
             // It has started, so the desktop shares the source already.
-            (st.before, st.asked) = (None, false);
-            st.delivery.replace(d)
+            st.asked = false;
+            let changed = st.before.take().is_some() && !st.apply;
+            // Sound alone needs no answer, so it is none for others.
+            let shares = d.kind.plan().is_some_and(|plan| plan.portal().is_some());
+            (changed && shares).then(|| st.desired.clone())
         };
+        self.replace(d);
+        if let (Some(wish), Some(host)) = (agreed, self.host()) {
+            host.agreed(self, &wish);
+        }
+    }
+
+    fn replace(&self, d: Delivery) {
+        let old = self.st.borrow_mut().delivery.replace(d);
         if let Some(old) = old {
             self.dispose(old);
         }
     }
 
-    /// The receiver is lost, but may come back: a stream that is paused stays until then.
+    /// The receiver is lost, but may come back: a stream that is paused stays until then. While the desktop
+    /// asks what it shall show next, only where the dialog is open for another receiver as well. Else it goes
+    /// with the connection.
     fn keep_still(&self) {
-        let mut st = self.st.borrow_mut();
-        if !st.starts_paused() {
+        if self.is_asked() && !self.host().is_some_and(|h| h.asks_elsewhere(self)) {
             return;
         }
-        if let Some(d) = st.delivery.take_if(|d| d.is_still()) {
-            (st.asked, st.stats) = (false, None);
-            st.still = d.into_still();
+        let mut st = self.st.borrow_mut();
+        if st.delivery.as_ref().is_some_and(|d| st.is_paused_at(d)) {
+            st.still = st.delivery.take();
+            st.stats = None;
         }
     }
 
@@ -2004,8 +2133,10 @@ impl Session {
     fn release_delivery(&self) -> bool {
         let old = {
             let mut st = self.st.borrow_mut();
-            st.asked = false;
-            st.delivery.take()
+            let old = st.delivery.take();
+            // What is kept may still wait for the answer.
+            st.asked &= old.is_none();
+            old
         };
         let fetched = old.as_ref().is_some_and(|d| d.kind.is_fetched());
         if let Some(old) = old {

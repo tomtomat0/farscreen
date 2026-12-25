@@ -25,7 +25,9 @@ use ashpd::desktop::screencast::{
 };
 use ashpd::desktop::{PersistMode, Response, ResponseError, Session};
 use ashpd::enumflags2::BitFlags;
-use ashpd::zbus::zvariant::Value;
+use ashpd::zbus::proxy::MethodFlags;
+use ashpd::zbus::zvariant::serialized::Context;
+use ashpd::zbus::zvariant::{LE, ObjectPath, Value, to_bytes};
 use ashpd::zbus::{self, Proxy};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -37,7 +39,7 @@ use crate::capture::next_id;
 use crate::clock::Timestamp;
 use crate::error::{Result, VideoError, catch};
 use crate::geometry::Size;
-use crate::portal::{Choice, Offer, PORTAL, connect, keep_token, look, runtime, token};
+use crate::portal::{Choice, Offer, PORTAL, connect, is_slow, keep_token, look, runtime, token};
 
 /// How a desktop recognises this program: the name of its desktop file.
 const APP_ID: &str = "app.farscreen";
@@ -387,7 +389,9 @@ async fn serve(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
     match share(cast, choice, wished).await {
         // Nobody was asked, so this was not an answer. After the end of PipeWire, it and the desktop
         // may need another moment.
-        Err(VideoError::System { detail, .. }) if !wished => Err(VideoError::Interrupted(detail)),
+        Err(VideoError::System { detail, .. } | VideoError::NoAnswer(detail)) if !wished => {
+            Err(VideoError::Interrupted(detail))
+        }
         end => end,
     }
 }
@@ -456,6 +460,14 @@ async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
     end
 }
 
+/// The error for a call to the portal, which may only have taken too long.
+fn call_failed(err: zbus::Error) -> VideoError {
+    match is_slow(&err) {
+        true => VideoError::NoAnswer(err.to_string()),
+        false => failed(err),
+    }
+}
+
 fn failed(detail: impl std::fmt::Display) -> VideoError {
     VideoError::System {
         what: WHAT,
@@ -474,26 +486,15 @@ fn refused(err: ashpd::Error, choice: Choice) -> VideoError {
             VideoError::Refused
         }
         ashpd::Error::Response(ResponseError::Other) => failed("the desktop could not do it"),
+        ashpd::Error::Zbus(err) | ashpd::Error::Portal(PortalError::ZBus(err)) => call_failed(err),
         err => failed(err),
-    }
-}
-
-/// Whether a portal that is there did not answer in time, or not at all.
-fn is_slow(err: &zbus::Error) -> bool {
-    use zbus::fdo::Error::{NoReply, TimedOut, Timeout};
-    match err {
-        zbus::Error::InputOutput(err) => err.kind() == std::io::ErrorKind::TimedOut,
-        zbus::Error::FDO(err) => matches!(**err, NoReply(_) | TimedOut(_) | Timeout(_)),
-        zbus::Error::MethodError(name, ..) => ["NoReply", "TimedOut", "Timeout"]
-            .iter()
-            .any(|end| name.as_str().strip_prefix("org.freedesktop.DBus.Error.") == Some(end)),
-        _ => false,
     }
 }
 
 async fn in_time<T>(work: impl Future<Output = T>) -> Result<T> {
     let done = tokio::time::timeout(PREPARE, work).await;
-    done.map_err(|_| failed("the portal does not answer"))
+    let late = format!("nothing within {} seconds", PREPARE.as_secs());
+    done.map_err(|_| VideoError::NoAnswer(late))
 }
 
 /// Opening blocks until PipeWire answers, so it has a thread of its own.
@@ -765,7 +766,7 @@ impl Talk {
 
     /// Closes the dialog.
     async fn cancel(self) {
-        let closing = self.request.call_method("Close", &());
+        let closing = say_goodbye(&self.request);
         if !matches!(tokio::time::timeout(CLOSE, closing).await, Ok(Ok(_))) {
             tracing::debug!("the dialog could not be closed by itself");
         }
@@ -773,18 +774,17 @@ impl Talk {
     }
 
     async fn close(self) {
-        // Fails when the desktop has closed it.
-        let _ = tokio::time::timeout(CLOSE, self.session.close()).await;
+        end_session(&self.portal, &self.session).await;
     }
 }
 
 /// The portal, if it can do this.
 async fn meet(choice: Choice) -> Result<(Screencast, Offer)> {
-    let bus = connect().await.map_err(failed)?;
+    let bus = connect().await.map_err(call_failed)?;
     let mut offer = look(&bus).await.map_err(|err| {
         tracing::warn!(%err, "no portal");
         match is_slow(&err) {
-            true => failed(err),
+            true => call_failed(err),
             false => VideoError::Missing("xdg-desktop-portal with its part for this desktop"),
         }
     })?;
@@ -797,7 +797,14 @@ async fn meet(choice: Choice) -> Result<(Screencast, Offer)> {
     }
     let portal = Screencast::with_connection(bus).await.map_err(failed)?;
     if offer.is_empty() {
-        offer = woken(&portal).await.unwrap_or(offer);
+        offer = match woken(&portal).await.map_err(|err| refused(err, choice)) {
+            Ok(offer) => offer,
+            Err(late @ VideoError::NoAnswer(_)) => return Err(late),
+            Err(err) => {
+                tracing::info!(%err, "the desktop's part of the portal does not start");
+                offer
+            }
+        };
     }
     match offer.has(choice) {
         true => Ok((portal, offer)),
@@ -808,19 +815,16 @@ async fn meet(choice: Choice) -> Result<(Screencast, Offer)> {
 
 /// The portal offers nothing while the desktop's part of it does not run, as after a crash. A session
 /// starts that part.
-async fn woken(portal: &Screencast) -> Option<Offer> {
-    let session = portal.create_session(Default::default()).await;
-    let session = session
-        .inspect_err(|err| tracing::info!(%err, "the desktop's part of the portal does not start"))
-        .ok()?;
+async fn woken(portal: &Screencast) -> Result<Offer, ashpd::Error> {
+    let session = portal.create_session(Default::default()).await?;
     let until = Instant::now() + WAKE_UP;
-    let mut offer = look(portal.connection()).await.ok()?;
+    let mut offer = look(portal.connection()).await?;
     while offer.is_empty() && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        offer = look(portal.connection()).await.ok()?;
+        offer = look(portal.connection()).await?;
     }
-    let _ = session.close().await;
-    Some(offer)
+    end_session(portal, &session).await;
+    Ok(offer)
 }
 
 /// A new session that knows what is wanted. Most desktops open no dialog yet; those with wlroots do it
@@ -847,14 +851,14 @@ async fn select(
         () = tokio::time::sleep(UNASKED), if !wished => {
             tracing::info!(?choice, "the desktop asks what to share, but nobody has started it");
             keep_token(choice, None);
-            let _ = tokio::time::timeout(CLOSE, session.close()).await;
+            end_session(portal, &session).await;
             return Err(VideoError::NeedsDialog);
         }
     };
     let Err(err) = selected else {
         return Ok(Ok((session, closed)));
     };
-    let _ = session.close().await;
+    end_session(portal, &session).await;
     if matches!(err, ashpd::Error::Response(ResponseError::Cancelled)) && asked.elapsed() < AT_ONCE
     {
         // The portal for wlroots runs a program for this and does not say when there is none.
@@ -892,6 +896,27 @@ async fn watch(
             .unwrap_or(ashpd::Error::NoResponse)),
     }
     Ok(closed)
+}
+
+async fn end_session(portal: &Screencast, session: &Session<Screencast>) {
+    let closing = async {
+        // `Session::close` would start a portal that has gone, and the session does not tell its path.
+        let path = to_bytes(Context::new_dbus(LE, 0), session)?;
+        let (path, _) = path.deserialize::<ObjectPath<'_>>()?;
+        let bus = portal.connection();
+        let session = Proxy::new(bus, PORTAL, path, "org.freedesktop.portal.Session").await?;
+        say_goodbye(&session).await
+    };
+    // Fails when the desktop has closed it.
+    let _ = tokio::time::timeout(CLOSE, closing).await;
+}
+
+/// Closes a session or a dialog. When the desktop ends, the portal may have gone, and starting it again
+/// for this would be in the way of that end.
+async fn say_goodbye(to: &Proxy<'_>) -> zbus::Result<()> {
+    let flags = MethodFlags::NoAutoStart.into();
+    let closed = to.call_with_flags::<_, _, ()>("Close", flags, &()).await;
+    closed.map(drop)
 }
 
 /// The name of the question that is asked next, and what the portal will answer on. The portal

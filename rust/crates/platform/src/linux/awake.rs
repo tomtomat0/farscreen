@@ -172,8 +172,10 @@ impl Saver {
     async fn release(self) {
         let released = async {
             let proxy = self.service.proxy(&self.bus).await?;
+            // A service that has gone holds nothing any more.
+            let flags = MethodFlags::NoAutoStart.into();
             proxy
-                .call::<_, _, ()>(self.service.release, &self.cookie)
+                .call_with_flags::<_, _, ()>(self.service.release, flags, &self.cookie)
                 .await
         };
         if let Err(e) = released.await {

@@ -37,6 +37,7 @@ use farscreen_core::{
 use farscreen_model::{PortalSource, SourceSpec};
 #[cfg(target_os = "linux")]
 use farscreen_video::portal::Choice;
+use farscreen_video::{EncoderInfo, VideoError};
 
 pub use sources::{List, Sources};
 pub use thumbs::{Grab, grab};
@@ -96,19 +97,29 @@ impl Engine {
 
 /// What this computer can do: looking for encoders takes about a second the first time.
 fn probe() -> EngineCapabilities {
-    let video = match farscreen_video::VideoEngine::encoders(None) {
-        Ok(encoders) => !encoders.is_empty(),
-        Err(err) => {
-            tracing::warn!(%err, "no H.264 encoder was found");
-            false
-        }
-    };
+    let video = can_encode(farscreen_video::VideoEngine::encoders(None));
     // Process loopback exists from Windows 10 2004 on, the device's loopback always, and PipeWire
     // and PulseAudio have a monitor of every output: sound can be taken wherever there is a sound
     // device, and its absence shows when a pipeline starts.
     EngineCapabilities {
         video,
         system_audio: true,
+    }
+}
+
+/// This is asked once, so a computer that is only busy now must not count as one without encoders.
+fn can_encode(found: std::result::Result<Vec<EncoderInfo>, VideoError>) -> bool {
+    match found {
+        Ok(encoders) => !encoders.is_empty(),
+        #[cfg(target_os = "linux")]
+        Err(err @ VideoError::Busy(_)) => {
+            tracing::warn!(%err, "the encoders could not be tested");
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, "no H.264 encoder was found");
+            false
+        }
     }
 }
 

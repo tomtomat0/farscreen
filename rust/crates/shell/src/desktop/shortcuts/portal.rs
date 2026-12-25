@@ -39,6 +39,7 @@ pub(super) const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
 /// The names of the back ends begin with this.
 pub(super) const BACK_ENDS: &str = "org.freedesktop.impl.portal.desktop";
 pub(super) const BACK_SHORTCUTS: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
+const SESSION: &str = "org.freedesktop.portal.Session";
 pub(super) const BACK_SESSION: &str = "org.freedesktop.impl.portal.Session";
 
 /// Between two looks at what GNOME remembers, and how many. It may answer before it has written them.
@@ -207,18 +208,20 @@ impl Watch {
     /// and the next front end knows nothing of it.
     pub async fn end_session(&self, path: &str) {
         for (_, owner) in self.running.with_shortcuts() {
-            let close = async {
-                let session = Proxy::new(&self.bus, owner.as_str(), path, BACK_SESSION).await?;
-                let flags = MethodFlags::NoAutoStart.into();
-                session
-                    .call_with_flags::<_, _, ()>("Close", flags, &())
-                    .await
-            };
+            let close = end(&self.bus, &owner, path, BACK_SESSION);
             if let Ok(Err(e)) = timeout(LIMIT, close).await {
                 tracing::debug!(%e, "an old session with the desktop could not be ended");
             }
         }
     }
+}
+
+/// Closes a session. When the desktop ends, the portal can be gone already, and must not start for this.
+async fn end(bus: &Connection, to: &str, path: &str, interface: &str) -> zbus::Result<()> {
+    let session = Proxy::new(bus, to, path, interface).await?;
+    let flags = MethodFlags::NoAutoStart.into();
+    let ended = session.call_with_flags("Close", flags, &()).await;
+    ended.map(|_: Option<()>| ())
 }
 
 impl Running {
@@ -434,8 +437,9 @@ impl Front {
     pub async fn close(&self) {
         self.set_asks(None);
         let open = (self.open.lock().unwrap_or_else(PoisonError::into_inner)).take();
-        if let Some((_, session)) = open {
-            let _ = timeout(START_LIMIT, session.close()).await;
+        if let Some((path, _)) = open {
+            let bus = self.portal.connection();
+            let _ = timeout(START_LIMIT, end(bus, PORTAL, &path, SESSION)).await;
         }
     }
 
