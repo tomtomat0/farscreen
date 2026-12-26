@@ -15,7 +15,7 @@ import { Wire } from '../../src/main/receivers/airplay/wire.ts'
 import { MirrorSession, PtpUnavailable, displayOf, displayRate, mirrorFormat, mirrorPolicy } from '../../src/main/receivers/airplay/mirror/session.ts'
 import type { MirrorOptions } from '../../src/main/receivers/airplay/mirror/session.ts'
 import { codecPayload, parseAvcc, toFourByteLengths } from '../../src/main/receivers/airplay/mirror/stream.ts'
-import { compactTimestamp, timestampMs } from '../../src/main/receivers/airplay/mirror/clock.ts'
+import { compactTimestamp, nowMs, timestampMs } from '../../src/main/receivers/airplay/mirror/clock.ts'
 import { makeAirplayDriver } from '../../src/main/receivers/airplay/index.ts'
 import { MirrorMock, timestampToMs } from './mirror-mock.ts'
 import type { MirrorMockOptions } from './mirror-mock.ts'
@@ -310,12 +310,12 @@ function tone(frames: number, from: number): Buffer {
  */
 async function feedTone(session: MirrorSession, blocks: number, from = 0): Promise<number[]> {
   const written: number[] = []
-  const start = Date.now()
+  const start = nowMs()
   for (let i = 0; i < blocks;) {
-    while (i < blocks && Date.now() >= start + ((i + 1) * 352 * 1000) / 44100) {
+    while (i < blocks && nowMs() >= start + ((i + 1) * 352 * 1000) / 44100) {
       const index = from + i * 352
       session.writeAudio(tone(352, index), { frameIndex: index, frames: 352, silent: false })
-      written.push(Date.now())
+      written.push(nowMs())
       i++
     }
     await new Promise(r => setTimeout(r, 1))
@@ -352,8 +352,10 @@ test('sound, FairPlay receiver: ALAC in AES-128-CBC with the FairPlay key, sync 
     const plays = mock.audioPlayMs(mock.audio[0]!.rtp)!
     assert.ok(Math.abs(plays - (capturedFirst + 150)) < 15, `sound plays ${plays - capturedFirst} ms after capture`)
     // A/V: a picture and the last sample of a sound block captured at the same moment are due at
-    // the same time on the receiver.
-    const at = Date.now()
+    // the same time on the receiver. The moment is that of block 42 on the time line that began with block 2:
+    // the clock would add how long the packets took to arrive, and on Windows Date.now() moves in steps of 16 ms.
+    const at = written[0]! + (40 * 352 * 1000) / 44100
+    await until(() => nowMs() >= at, 'the moment')
     session.write({ ...meta('video', false), captureMs: at }, picture(false, 300))
     session.writeAudio(tone(352, 352 * 42), { frameIndex: 352 * 42, frames: 352, silent: false })
     await until(() => mock.pictures.length === 2 && mock.audio.length === 41, 'picture and sound of one moment')
