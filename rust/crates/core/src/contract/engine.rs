@@ -359,6 +359,12 @@ pub trait EngineClient {
     /// with what is shared already or fails with `SourceGone`. "Something new" opens the dialog
     /// again in any case: at its next start, and at once in pipelines that show it.
     fn source_chosen(&self, _source: &SourceSpec) {}
+    /// The same for what the user picked earlier, when it starts over by itself because the dialog went away
+    /// without an answer. If the desktop's part for it has gone, that is given time, as the whole desktop may
+    /// be ending.
+    fn source_tried_again(&self, source: &SourceSpec) {
+        self.source_chosen(source);
+    }
     /// Nothing starts any more for what the user picked last, so that does not count for a later start.
     fn nothing_chosen(&self) {}
     /// Keeps previews of these sources up to date. Replaces the list given before.

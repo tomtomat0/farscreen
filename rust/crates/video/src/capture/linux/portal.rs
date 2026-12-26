@@ -16,7 +16,7 @@ use std::os::fd::OwnedFd;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use ashpd::PortalError;
@@ -76,7 +76,7 @@ const UNASKED: Duration = Duration::from_secs(4);
 const RETRIES: u32 = 4;
 const RETRY: Duration = Duration::from_millis(500);
 
-/// How long a portal that has gone may stay away until a start that nobody wished for starts it. It mostly goes
+/// How long a portal that has gone may stay away until a start without a click starts it. It mostly goes
 /// with the whole desktop, and would come back in the middle of that. How often to look meanwhile.
 const AWAY: Duration = Duration::from_secs(10);
 const AWAY_STEP: Duration = Duration::from_millis(200);
@@ -102,22 +102,38 @@ static CASTS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 /// What the user chose to send last, if nothing has started for that yet, and since when. There is only one,
 /// so that no click from before counts for a start that nobody wished for. The end of a share takes it
 /// away too: a click from before that must not bring back what the user has just stopped.
-static WISH: Mutex<Option<(Choice, Instant)>> = Mutex::new(None);
+static WISH: Mutex<Option<Wish>> = Mutex::new(None);
+/// How often the user has chosen something, which ends the wait for a portal that has gone.
+static CLICKS: AtomicU32 = AtomicU32::new(0);
 /// The desktop has ended a share, and nobody has started one since. Without the extra screen, then the
 /// extra screen.
 static STOPPED: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+struct Wish {
+    choice: Choice,
+    since: Instant,
+    /// The user chose it earlier, and it only starts over.
+    again: bool,
+}
 
 fn stopped(choice: Choice) -> &'static AtomicBool {
     &STOPPED[usize::from(choice == Choice::Virtual)]
 }
 
-/// See [`crate::portal::may_ask`].
-pub(crate) fn may_ask(choice: Choice) {
+/// See [`crate::portal::may_ask`], and [`crate::portal::may_ask_again`] for `again`.
+pub(crate) fn may_ask(choice: Choice, again: bool) {
+    if !again {
+        CLICKS.fetch_add(1, Ordering::Release);
+    }
     // Whoever starts now joins in, and the wish would be left for a start that nobody wished for. Not so
     // something new, see `let_go`.
     let shared =
         choice != Choice::New && (CASTS.lock().iter()).any(|e| e.users > 0 && e.is_usable(choice));
-    *WISH.lock() = (!shared).then(|| (choice, Instant::now()));
+    *WISH.lock() = (!shared).then(|| Wish {
+        choice,
+        since: Instant::now(),
+        again,
+    });
 }
 
 /// See [`crate::portal::nothing_chosen`].
@@ -125,10 +141,10 @@ pub(crate) fn nothing_chosen() {
     *WISH.lock() = None;
 }
 
-fn take_wish(choice: Choice) -> bool {
+fn take_wish(choice: Choice) -> Option<Wish> {
     let mut wish = WISH.lock();
-    wish.take_if(|(wanted, since)| *wanted == choice || since.elapsed() >= WISH_COUNTS)
-        .is_some_and(|(_, since)| since.elapsed() < WISH_COUNTS)
+    wish.take_if(|wish| wish.choice == choice || wish.since.elapsed() >= WISH_COUNTS)
+        .filter(|wish| wish.since.elapsed() < WISH_COUNTS)
 }
 
 #[cfg(test)]
@@ -205,7 +221,13 @@ impl Cast {
 pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
     // Nobody should have to answer a dialog in vain.
     check_installed()?;
-    let wished = take_wish(choice);
+    let wish = take_wish(choice);
+    let clicks = CLICKS.load(Ordering::Acquire);
+    // Only a click starts a portal that has gone at once.
+    let patience = (wish.as_ref())
+        .is_none_or(|wish| wish.again)
+        .then_some(clicks);
+    let wished = wish.is_some();
     let mut casts = CASTS.lock();
     let mut found = casts.iter().position(|entry| entry.is_usable(choice));
     if found.is_none() && choice == Choice::Last {
@@ -227,7 +249,7 @@ pub(super) fn start(choice: Choice) -> Result<(Arc<Board>, Portal)> {
     std::thread::Builder::new()
         .name("farscreen-portal".into())
         .spawn(move || {
-            let work = || runtime()?.block_on(serve(&own, choice, wished));
+            let work = || runtime()?.block_on(serve(&own, choice, wished, patience));
             let result = catch("the portal thread", work).and_then(|result| result);
             if let Err(err) = &result {
                 tracing::info!(%err, ?choice, "sharing the screen ended");
@@ -390,9 +412,15 @@ impl Drop for Portal {
 }
 
 /// The body of the thread. An error is what the board tells about the end. The dialog may only open
-/// when the user `wished` for this.
-async fn serve(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
-    match share(cast, choice, wished).await {
+/// when the user `wished` for this. With `patience`, a portal that has gone gets time to come by itself, until
+/// the user has clicked more often than that.
+async fn serve(
+    cast: &Arc<Cast>,
+    choice: Choice,
+    wished: bool,
+    patience: Option<u32>,
+) -> Result<()> {
+    match share(cast, choice, wished, patience).await {
         // Nobody was asked, so this was not an answer. After the end of PipeWire, it and the desktop
         // may need another moment.
         Err(VideoError::System { detail, .. } | VideoError::NoAnswer(detail)) if !wished => {
@@ -402,7 +430,12 @@ async fn serve(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
     }
 }
 
-async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
+async fn share(
+    cast: &Arc<Cast>,
+    choice: Choice,
+    wished: bool,
+    patience: Option<u32>,
+) -> Result<()> {
     if !wished {
         if stopped(choice).load(Ordering::Acquire) {
             return Err(VideoError::SourceGone);
@@ -416,8 +449,8 @@ async fn share(cast: &Arc<Cast>, choice: Choice, wished: bool) -> Result<()> {
         // The portal ends what has begun when the connection goes away.
         () = cast.stopped() => return Ok(()),
         prepared = async {
-            if !wished {
-                let _ = tokio::time::timeout(AWAY, is_back()).await;
+            if let Some(clicks) = patience {
+                let _ = tokio::time::timeout(AWAY, is_back(clicks)).await;
             }
             Talk::prepare(choice, wished).await
         } => prepared,
@@ -789,11 +822,14 @@ impl Talk {
     }
 }
 
-/// Returns when the portal runs, or when there is no telling. Does not start it.
-async fn is_back() -> zbus::Result<()> {
+/// Returns when the portal runs, when the user has clicked since, or when there is no telling. Does not start
+/// the portal.
+async fn is_back(clicks: u32) -> zbus::Result<()> {
     let bus = connect().await?;
     let names = DBusProxy::new(&bus).await?;
-    while !names.name_has_owner(PORTAL.try_into()?).await? {
+    while CLICKS.load(Ordering::Acquire) == clicks
+        && !names.name_has_owner(PORTAL.try_into()?).await?
+    {
         tokio::time::sleep(AWAY_STEP).await;
     }
     Ok(())

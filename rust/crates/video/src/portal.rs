@@ -76,7 +76,14 @@ pub fn set_token_file(path: impl Into<PathBuf>) {
 /// [`VideoError::SourceGone`] where the user has stopped sharing in the desktop meanwhile. Only the last
 /// call counts, for one start.
 pub fn may_ask(choice: Choice) {
-    crate::capture::portal::may_ask(choice);
+    crate::capture::portal::may_ask(choice, false);
+}
+
+/// The same for what the user has chosen earlier and what now starts over by itself, as after the end of the
+/// portal or of the connection to a receiver. A portal that has gone then gets some seconds to come by itself:
+/// it mostly goes with the whole desktop, and must not begin anew in the middle of that.
+pub fn may_ask_again(choice: Choice) {
+    crate::capture::portal::may_ask(choice, true);
 }
 
 /// The user has chosen something else, or given up what [`may_ask`] was called for.

@@ -117,8 +117,9 @@ While any dialog is open, the end of the session or of the portal ends the wait,
 Whatever only says goodbye to a service (the portal, the screen saver) carries `NoAutoStart`: D-Bus would start one
 that has gone, in the middle of the end of the desktop. For the same reason the shortcuts give a front end that has
 gone eleven seconds to come by itself (`AWAY`) before they start it with a question, and so does a capture that
-nobody has just chosen, as when the dialog for something else ended with the portal and the old source goes on.
-A portal that begins during the end stays for the next desktop, and may offer nothing there.
+starts without a click: a dialog that ended with the portal and opens again (`source_tried_again`), or the old
+source that goes on. A click ends that wait. A portal that begins during the end stays for the next desktop, and
+may offer nothing there.
 
 The portal can stand still for more than a minute without a crash. That is `VideoError::NoAnswer`, told as "does not
 answer right now", and what the portal offers then counts as not known yet, not as missing. The file dialog and

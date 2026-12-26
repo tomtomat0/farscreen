@@ -75,6 +75,23 @@ pub struct Engine {
 }
 
 impl Engine {
+    #[cfg(target_os = "linux")]
+    fn may_ask(&self, source: &SourceSpec, allow: fn(Choice)) {
+        let Some(portal) = source.portal() else {
+            farscreen_video::portal::nothing_chosen();
+            return;
+        };
+        allow(match portal {
+            PortalSource::Chosen => Choice::Last,
+            PortalSource::New => Choice::New,
+            PortalSource::Virtual => Choice::Virtual,
+        });
+        if portal == PortalSource::New {
+            // In turn with the starts, and without a thread there is nothing to ask again for.
+            self.client.job(RealBackend::ask_again);
+        }
+    }
+
     /// Must be called on the core thread, inside its runtime. Files that need ffmpeg are
     /// refused as `Unsupported`; see [`Engine::with_decoder`].
     pub fn new(options: EngineOptions) -> Rc<Self> {
@@ -143,19 +160,12 @@ impl EngineClient for Engine {
 
     #[cfg(target_os = "linux")]
     fn source_chosen(&self, source: &SourceSpec) {
-        let Some(portal) = source.portal() else {
-            farscreen_video::portal::nothing_chosen();
-            return;
-        };
-        farscreen_video::portal::may_ask(match portal {
-            PortalSource::Chosen => Choice::Last,
-            PortalSource::New => Choice::New,
-            PortalSource::Virtual => Choice::Virtual,
-        });
-        if portal == PortalSource::New {
-            // In turn with the starts, and without a thread there is nothing to ask again for.
-            self.client.job(RealBackend::ask_again);
-        }
+        self.may_ask(source, farscreen_video::portal::may_ask);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_tried_again(&self, source: &SourceSpec) {
+        self.may_ask(source, farscreen_video::portal::may_ask_again);
     }
 
     fn set_preview_sources(&self, sources: &[String], every: Duration, max_width: u32) {

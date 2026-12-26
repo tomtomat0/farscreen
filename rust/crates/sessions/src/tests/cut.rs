@@ -910,6 +910,8 @@ async fn the_first_of_several_that_were_away_asks_again() {
     w.connect("other", None).await;
     open_dialog(&w, EXTRA).await;
     let told = dialogs(&w, EXTRA);
+    let by_itself = || w.engine.tried_again.borrow().len();
+    assert_eq!(by_itself(), 0, "these were clicks");
     let lose = |n: usize| {
         let away = w.browser.connect_answers.hold();
         w.browser.connections.borrow()[n].close(false, "gone");
@@ -924,6 +926,7 @@ async fn the_first_of_several_that_were_away_asks_again() {
     wait(1000).await;
     let again = dialogs(&w, EXTRA);
     assert!(again > told);
+    assert_eq!(by_itself(), 1, "and this was none");
     page.release();
     wait(1000).await;
     assert_eq!(dialogs(&w, EXTRA), again);

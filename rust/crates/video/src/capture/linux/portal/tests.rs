@@ -854,6 +854,21 @@ fn a_start_that_nobody_wished_for_gives_a_portal_that_has_gone_time() {
     assert!(within(6000, || started.exists()));
 }
 
+/// The same for the dialog that ended with the portal and opens again by itself. A click does not wait.
+#[test]
+fn a_dialog_that_opens_again_gives_a_portal_that_has_gone_time() {
+    for choice in Choice::ALL {
+        let desktop = Desktop::new();
+        let started = desktop.portal_ends();
+        crate::portal::may_ask_again(choice);
+        let _waits = open_again(choice);
+        assert!(!within(2000, || started.exists()), "{choice:?}");
+        // On the same thing again, or on something else.
+        crate::portal::may_ask(Choice::New);
+        assert!(within(2000, || started.exists()), "{choice:?}");
+    }
+}
+
 /// The dialog of wlroots is open before "Start".
 #[test]
 fn the_end_of_the_portal_ends_an_early_dialog_too() {
@@ -1607,7 +1622,7 @@ fn going_back_takes_what_is_still_shared_and_no_wish() {
     let shown = go_back(&asked.share).expect("it is shared all the time");
     assert!(is_followed(&source, &shown, Size::new(64, 48), GREEN));
     desktop.hears_nothing(200);
-    assert!(take_wish(Choice::New));
+    assert!(take_wish(Choice::New).is_some());
 }
 
 /// The middle of what a pipeline sends in the end, by its brightness: 63 is red and 16 black.

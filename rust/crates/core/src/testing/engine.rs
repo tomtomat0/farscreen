@@ -37,6 +37,8 @@ pub struct FakeEngine {
     pub preview_sources: RefCell<Vec<String>>,
     /// What the user picked.
     pub chosen: RefCell<Vec<SourceSpec>>,
+    /// Those of them that only started over.
+    pub tried_again: RefCell<Vec<SourceSpec>>,
     /// Something may still start for that.
     pub waits: Cell<bool>,
     asked: Cell<bool>,
@@ -57,6 +59,7 @@ impl FakeEngine {
             }),
             preview_sources: RefCell::default(),
             chosen: RefCell::default(),
+            tried_again: RefCell::default(),
             waits: Cell::new(false),
             asked: Cell::new(false),
             refusing: Cell::new(false),
@@ -136,6 +139,10 @@ impl EngineClient for FakeEngine {
     fn source_chosen(&self, source: &SourceSpec) {
         self.chosen.borrow_mut().push(source.clone());
         self.waits.set(true);
+    }
+    fn source_tried_again(&self, source: &SourceSpec) {
+        self.tried_again.borrow_mut().push(source.clone());
+        self.source_chosen(source);
     }
     fn nothing_chosen(&self) {
         self.waits.set(false);

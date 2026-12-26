@@ -1178,7 +1178,7 @@ impl Host for Sessions {
     fn asks_again(&self, session: &Rc<Session>) {
         // Together with another receiver there is still a dialog, or the picture already.
         if !self.asks_elsewhere(session) {
-            self.svc.engine.source_chosen(&session.desired());
+            self.svc.engine.source_tried_again(&session.desired());
         }
     }
 
